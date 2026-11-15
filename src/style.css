@@ -459,6 +459,53 @@ main {
   font-size: 13px;
   color: #63707c;
 }
+.schedule-row {
+  align-items: flex-start;
+}
+.schedule-controls {
+  flex-wrap: wrap;
+  row-gap: 10px;
+}
+.schedule-controls > select:not(#task-schedule),
+.schedule-controls > input[type="time"] {
+  min-height: 34px;
+  border: 1px solid #cdd4db;
+  background: #fff;
+  padding: 4px 8px;
+  margin-left: 0;
+}
+.schedule-help,
+.schedule-advanced {
+  margin-left: 107px;
+}
+.schedule-advanced {
+  font-size: 13px;
+  color: #63707c;
+}
+.schedule-advanced summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.schedule-advanced > .checkbox-label {
+  margin-top: 12px;
+}
+.advanced-cron {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.advanced-cron .cron-input {
+  width: 190px;
+  padding: 6px 9px;
+  border: 1px solid #cdd4db;
+  border-radius: 4px;
+  background: #fff;
+  font:
+    14px Consolas,
+    monospace;
+}
 .section-label {
   font-size: 15px;
   font-weight: 600;

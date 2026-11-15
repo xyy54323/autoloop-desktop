@@ -13,6 +13,7 @@ import {
 } from "@codemirror/language";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
+import { scheduleOf } from "../shared/schedule.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -242,20 +243,6 @@ async function openAgent(id = null) {
   render();
 }
 
-function scheduleOf(task) {
-  const cron = task?.when.cron;
-  if (!cron) return { mode: "manual", time: "09:00", cron: "" };
-  if (cron === "0 * * * *") return { mode: "hourly", time: "09:00", cron };
-  const daily = /^(\d{1,2}) (\d{1,2}) \* \* \*$/.exec(cron);
-  if (daily)
-    return {
-      mode: "daily",
-      time: `${daily[2].padStart(2, "0")}:${daily[1].padStart(2, "0")}`,
-      cron,
-    };
-  return { mode: "cron", time: "09:00", cron };
-}
-
 function renderTask() {
   const task = currentTask();
   if (selectedTask && !task) selectedTask = null;
@@ -271,7 +258,9 @@ function renderTask() {
     <div class="metadata">
       <div class="meta-row"><span class="meta-label">${icon("agent")}智能体</span><div class="meta-control"><select id="task-agent" aria-label="执行智能体">${db.agents.map((agent) => `<option value="${escape(agent.id)}" ${agent.id === task?.to ? "selected" : ""}>${escape(agent.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
       <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
-      <div class="meta-row"><span class="meta-label">${icon("clock")}执行时间</span><div class="meta-control"><select id="task-schedule" aria-label="执行时间"><option value="manual">手动运行</option><option value="daily">每天</option><option value="hourly">每小时</option><option value="cron">自定义 Cron</option></select><input id="task-time" type="time" aria-label="每日执行时间" value="${schedule.time}"><input class="cron-input" id="task-cron" aria-label="Cron 表达式" placeholder="0 9 * * *" value="${escape(schedule.cron)}"><span class="small-note" id="timezone">北京时间</span></div></div>
+      <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}执行时间</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="执行周期"><option value="manual">手动运行</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
+      <div class="schedule-help small-note" id="monthday-note" hidden>没有所选日期的月份会跳过。</div>
+      <details class="schedule-advanced" id="schedule-advanced"><summary>高级设置</summary><label class="checkbox-label"><input type="checkbox" id="task-custom-cron" ${schedule.mode === "cron" ? "checked" : ""}>使用 Cron 表达式</label><div class="advanced-cron" id="task-cron-fields" hidden><input class="cron-input" id="task-cron" aria-label="Cron 表达式" placeholder="0 9 * * *" value="${escape(schedule.cron)}"><span class="small-note">用于复杂的执行周期</span></div></details>
     </div>
     <div class="section-label">任务内容</div>
     <div id="form-error" class="form-error" hidden></div>
@@ -279,11 +268,27 @@ function renderTask() {
     <div class="editor-foot"><label class="checkbox-label"><input type="checkbox" id="task-resume" ${task?.resume ? "checked" : ""}>沿用上一次会话</label><span>Markdown · Ctrl+S 保存</span></div>
     <div id="task-activity" class="task-activity" ${task ? "" : "hidden"}></div>
   </article>`;
-  $("#task-schedule").value = schedule.mode;
+  $("#task-schedule").value =
+    schedule.mode === "cron" ? "manual" : schedule.mode;
+  $("#task-weekday").value = schedule.weekday;
+  $("#task-monthday").value = schedule.monthday;
+  $("#task-minute").value = schedule.minute;
   const updateSchedule = () => {
-    $("#task-time").hidden = $("#task-schedule").value !== "daily";
-    $("#task-cron").hidden = $("#task-schedule").value !== "cron";
-    $("#timezone").hidden = $("#task-schedule").value === "manual";
+    const advanced = $("#task-custom-cron").checked;
+    const mode = advanced ? "cron" : $("#task-schedule").value;
+    $("#task-schedule").hidden = advanced;
+    $("#custom-schedule-label").hidden = !advanced;
+    $("#task-time").hidden = !["daily", "weekly", "monthly"].includes(mode);
+    $("#task-weekday").hidden = mode !== "weekly";
+    $("#task-monthday").hidden = mode !== "monthly";
+    $("#task-minute").hidden = $("#minute-unit").hidden = mode !== "hourly";
+    $("#timezone").hidden = mode === "manual";
+    $("#monthday-note").hidden =
+      mode !== "monthly" || Number($("#task-monthday").value) <= 28;
+    $("#task-cron-fields").hidden = !advanced;
+    $("#schedule-advanced summary").textContent = advanced
+      ? "高级设置 · 自定义定时"
+      : "高级设置";
   };
   const updateAccess = () => {
     const agent = db.agents.find((item) => item.id === $("#task-agent").value);
@@ -410,8 +415,13 @@ async function saveTask(notify = true) {
     agent: $("#task-agent").value,
     cwd: $("#task-cwd").value,
     prompt: editor.state.doc.toString(),
-    schedule: $("#task-schedule").value,
+    schedule: $("#task-custom-cron").checked
+      ? "cron"
+      : $("#task-schedule").value,
     time: $("#task-time").value,
+    weekday: $("#task-weekday").value,
+    monthday: $("#task-monthday").value,
+    minute: $("#task-minute").value,
     cron: $("#task-cron").value,
     resume: $("#task-resume").checked,
   };

@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { scheduleCron } from "../shared/schedule.mjs";
 
 const exec = promisify(execFile);
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -205,20 +206,13 @@ export class DeskService {
       )
         throw new Error("工作目录不存在，请选择已有文件夹。");
       const prompt = text(input.prompt, "任务内容");
-      let when;
-      if (input.schedule === "manual")
-        when = existing?.when?.source
-          ? existing.when
-          : { source: "local", types: [`desk.${randomUUID().slice(0, 8)}`] };
-      else if (input.schedule === "daily") {
-        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(input.time ?? ""))
-          throw new Error("请选择有效时间。");
-        const [hour, minute] = input.time.split(":").map(Number);
-        when = { cron: `${minute} ${hour} * * *` };
-      } else if (input.schedule === "hourly") when = { cron: "0 * * * *" };
-      else if (input.schedule === "cron")
-        when = { cron: text(input.cron, "Cron 表达式", 100) };
-      else throw new Error("请选择执行时间。");
+      const cron = scheduleCron(input);
+      const when =
+        cron === null
+          ? existing?.when?.source
+            ? existing.when
+            : { source: "local", types: [`desk.${randomUUID().slice(0, 8)}`] }
+          : { cron };
       const value = {
         ...existing,
         name,

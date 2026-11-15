@@ -233,6 +233,9 @@ try {
     ).includes("ui-fixture-secret"),
   );
   await page.screenshot({ path: "artifacts/task.png" });
+  assert.equal(await page.locator("#task-schedule").inputValue(), "daily");
+  assert.equal(await page.locator("#task-time").inputValue(), "09:00");
+  assert.equal(await page.locator("#task-cron").isVisible(), false);
   console.log("PASS initial window, isolated bridge, live task editor");
 
   await page.locator("#add-item").click();
@@ -275,6 +278,63 @@ try {
   assert.equal(
     saved.rules.find((rule) => rule.name === "界面验收").when.cron,
     "30 10 * * *",
+  );
+  await page.locator("#task-schedule").selectOption("weekly");
+  await page.locator("#task-weekday").selectOption("5");
+  await page.locator("#save-task").click();
+  await page.waitForFunction(
+    () => document.querySelector("#dirty-indicator")?.hidden,
+  );
+  saved = JSON.parse(await readFile(ruleFile));
+  assert.equal(
+    saved.rules.find((rule) => rule.name === "界面验收").when.cron,
+    "30 10 * * 5",
+  );
+  assert.equal(await page.locator("#task-weekday").inputValue(), "5");
+  await page.screenshot({ path: "artifacts/weekly-schedule.png" });
+
+  await page.locator("#task-schedule").selectOption("monthly");
+  await page.locator("#task-monthday").selectOption("31");
+  assert(await page.locator("#monthday-note").isVisible());
+  await page.locator("#save-task").click();
+  await page.waitForFunction(
+    () => document.querySelector("#dirty-indicator")?.hidden,
+  );
+  saved = JSON.parse(await readFile(ruleFile));
+  assert.equal(
+    saved.rules.find((rule) => rule.name === "界面验收").when.cron,
+    "30 10 31 * *",
+  );
+  await page.locator("#schedule-advanced summary").click();
+  await page.locator("#task-custom-cron").check();
+  await page.locator("#task-cron").fill("0 9 * * 1-5");
+  await page.locator("#save-task").click();
+  await page.waitForFunction(
+    () => document.querySelector("#dirty-indicator")?.hidden,
+  );
+  assert(await page.locator("#custom-schedule-label").isVisible());
+  assert.equal(await page.locator("#task-cron").isVisible(), false);
+  await page.locator("#task-resume").check();
+  await page.locator("#save-task").click();
+  await page.waitForFunction(
+    () => document.querySelector("#dirty-indicator")?.hidden,
+  );
+  saved = JSON.parse(await readFile(ruleFile));
+  assert.equal(
+    saved.rules.find((rule) => rule.name === "界面验收").when.cron,
+    "0 9 * * 1-5",
+  );
+  await page.locator("#schedule-advanced summary").click();
+  assert.equal(await page.locator("#task-cron").inputValue(), "0 9 * * 1-5");
+  await page.locator("#task-custom-cron").uncheck();
+  await page.locator("#task-schedule").selectOption("daily");
+  await page.locator("#task-time").fill("10:30");
+  await page.locator("#save-task").click();
+  await page.waitForFunction(
+    () => document.querySelector("#dirty-indicator")?.hidden,
+  );
+  console.log(
+    "PASS daily/weekly/monthly pickers and preserved advanced schedules",
   );
   await page.locator("#run-task").click();
   await page.waitForFunction(() =>
