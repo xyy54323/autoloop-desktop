@@ -22,6 +22,7 @@ else {
   app.on("second-instance", () => {
     if (window) {
       if (window.isMinimized()) window.restore();
+      window.show();
       window.focus();
     }
   });
@@ -158,6 +159,7 @@ else {
       window.webContents.on("will-navigate", (event) => event.preventDefault());
       window.once("ready-to-show", () => window.show());
       await window.loadFile(html);
+      window.show();
     })
     .catch((error) => {
       dialog.showErrorBox("Autoloop 启动失败", error.message);

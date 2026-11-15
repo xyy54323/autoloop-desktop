@@ -220,6 +220,10 @@ try {
       document.querySelector("#connection-text")?.textContent ===
       "调度服务已连接",
   );
+  assert.equal(
+    await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()),
+    true,
+  );
   assert.equal(await page.evaluate(() => typeof require), "undefined");
   assert(
     !JSON.stringify(
