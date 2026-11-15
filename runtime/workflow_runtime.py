@@ -1,0 +1,128 @@
+"""Runtime helpers used by the generated, inspectable LangGraph source."""
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+from langgraph.types import interrupt
+
+
+def merge_dict(previous, update):
+    return {**(previous or {}), **(update or {})}
+
+
+def emit(event):
+    print(json.dumps(event, ensure_ascii=False, default=str), file=sys.__stdout__, flush=True)
+
+
+class WorkflowContext:
+    def __init__(self, request):
+        self.request = request
+        self.workflow = request["workflow"]
+        self.fields = {field["name"]: field for field in self.workflow["fields"]}
+        self.current_node = contextvars.ContextVar("workflow_node", default="")
+
+    def render(self, template, state):
+        def value(match):
+            result = state.get(match.group(1), "")
+            return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        return re.sub(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}", value, template)
+
+    def convert(self, field, value):
+        kind = self.fields[field]["type"]
+        if kind == "string":
+            return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                if kind == "list":
+                    value = [value]
+                else:
+                    raise ValueError(f"字段 {field} 需要合法的 {kind} JSON 值")
+        return value
+
+    def validate_update(self, update):
+        if not isinstance(update, dict):
+            raise ValueError("节点必须返回 State 更新对象，如 return {'output': '结果'}")
+        for name, value in update.items():
+            if name not in self.fields:
+                raise ValueError(f"节点写入了未定义的 State 字段：{name}")
+            kind = self.fields[name]["type"]
+            valid = {"string": isinstance(value, str), "number": isinstance(value, (int, float)) and not isinstance(value, bool), "boolean": isinstance(value, bool), "list": isinstance(value, list), "object": isinstance(value, dict)}[kind]
+            if not valid:
+                raise ValueError(f"字段 {name} 的值与 {kind} 类型不一致")
+        return update
+
+    def checked(self, function, node_id):
+        def wrapped(state):
+            emit({"type": "node_start", "node": node_id})
+            token = self.current_node.set(node_id)
+            try:
+                with contextlib.redirect_stdout(sys.stderr):
+                    update = function(state)
+            finally:
+                self.current_node.reset(token)
+            update = self.validate_update(update)
+            emit({"type": "node_end", "node": node_id, "update": update})
+            return update
+        return wrapped
+
+    def agent(self, agent_id, template, output_field, state, inputs):
+        agent = next((item for item in self.request["agents"] if item["id"] == agent_id and item.get("enabled")), None)
+        if not agent:
+            raise ValueError(f"Agent {agent_id} 未接入")
+        prompt = self.render(template, state)
+        if inputs:
+            selected = {name: state.get(name) for name in inputs}
+            prompt += "\n\n本节点输入资料（JSON）：\n" + json.dumps(selected, ensure_ascii=False)
+        signature = hashlib.sha256((self.current_node.get() + "\0" + agent_id + "\0" + prompt).encode()).hexdigest()
+        job = {"agent": agent, "core": self.request["core"], "cwd": self.request["cwd"], "prompt": prompt, "cacheFile": str(Path(self.request["runDirectory"]) / "agent-cache" / f"{signature}.json")}
+        environment = dict(os.environ)
+        environment.pop("ELECTRON_RUN_AS_NODE", None)
+        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        result = subprocess.run([self.request["node"], str(Path(__file__).with_name("agent-call.mjs"))], input=json.dumps(job, ensure_ascii=False), encoding="utf-8", capture_output=True, cwd=self.request["cwd"], env=environment, **kwargs)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip()[-3000:] or "Agent 调用失败")
+        response = json.loads(result.stdout)
+        # Keep protocol events on the original stream even while node prints are redirected.
+        with contextlib.redirect_stdout(sys.__stdout__):
+            emit({"type": "usage", "usage": response.get("usage", {})})
+        update = {output_field: self.convert(output_field, response["text"])}
+        if "messages" in self.fields and self.fields["messages"].get("reducer") == "append" and output_field != "messages":
+            update["messages"] = [{"agent": agent_id, "output": response["text"]}]
+        return update
+
+    def approval(self, node_id, question, options, output_field, state):
+        decision = interrupt({"node": node_id, "title": self.render(question, state)[:200], "text": str(state.get("output", ""))[:4000] or "请选择此步骤的处理方式。", "options": options})
+        if self.fields[output_field]["type"] == "boolean":
+            decision = decision.get("choice") == 0 if isinstance(decision, dict) else bool(decision)
+        elif isinstance(decision, dict):
+            decision = decision.get("chosen", decision.get("text", ""))
+        return {output_field: self.convert(output_field, decision)}
+
+    def route(self, node_id, state):
+        edges = [edge for edge in self.workflow["edges"] if edge["source"] == node_id]
+        fallback = None
+        for edge in edges:
+            condition = edge.get("condition")
+            if not condition:
+                fallback = edge["target"]
+                continue
+            actual, expected, op = state.get(condition["field"]), condition.get("value"), condition["op"]
+            try:
+                matches = {"eq": lambda: actual == expected, "ne": lambda: actual != expected, "contains": lambda: expected in actual, "gt": lambda: actual > expected, "lt": lambda: actual < expected, "truthy": lambda: bool(actual)}[op]()
+            except (TypeError, KeyError):
+                matches = False
+            if matches:
+                return edge["target"]
+        if fallback is None:
+            raise ValueError(f"节点 {node_id} 没有匹配条件，也没有“否则”连线")
+        return fallback

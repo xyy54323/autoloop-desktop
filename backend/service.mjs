@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scheduleCron } from "../shared/schedule.mjs";
+import { Platform } from "./platform.mjs";
 
 const exec = promisify(execFile);
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -76,6 +77,7 @@ export class DeskService {
           throw new Error(error.stderr?.trim() || "配置校验失败。");
         }));
     this.pending = Promise.resolve();
+    this.platform = new Platform(this);
   }
 
   async configuration() {
@@ -132,7 +134,7 @@ export class DeskService {
     }
     return {
       revision,
-      tasks: rules.rules,
+      tasks: rules.rules.map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
       agents: Object.entries(rules.agents).map(([id, agent]) => ({
         id,
         name: agent.name,
@@ -144,6 +146,7 @@ export class DeskService {
       timezone: rules.timezone ?? "Asia/Shanghai",
       state,
       connectionError,
+      platform: await this.platform.snapshot(),
     };
   }
 
@@ -206,6 +209,18 @@ export class DeskService {
       )
         throw new Error("工作目录不存在，请选择已有文件夹。");
       const prompt = text(input.prompt, "任务内容");
+      let to = input.agent;
+      if (input.workflowId) {
+        const platform = await this.platform.read();
+        if (input.workflowId !== "auto" && !platform.workflows.some(entry => entry.id === input.workflowId && entry.published)) throw new Error("请选择已启用的工作流");
+        if (input.workflowId === "auto" && !platform.workflows.some(entry => entry.published)) throw new Error("请先创建并启用至少一个工作流");
+        await this.platform.ensureBridge();
+        const worker = rules.agents[input.agent]?.worker || Object.values(rules.agents)[0]?.worker;
+        to = `desk-task-${hash(name).slice(0, 16)}`;
+        const initialState = input.initialState || (existing && this.platform.workflowOf(existing, rules.agents) === input.workflowId ? this.platform.stateOf(existing, rules.agents) : {});
+        if (!input.initialState) delete initialState.input;
+        rules.agents[to] = this.platform.bridgeAgent(input.workflowId, worker, prompt, initialState);
+      }
       const cron = scheduleCron(input);
       const when =
         cron === null
@@ -217,10 +232,10 @@ export class DeskService {
         ...existing,
         name,
         when,
-        to: input.agent,
+        to,
         cwd,
         prompt,
-        resume: Boolean(input.resume),
+        resume: input.workflowId ? false : Boolean(input.resume),
       };
       if (when.source === "local" && !rules.sources.local)
         rules.sources.local = { name: "本机" };
@@ -330,8 +345,10 @@ export class DeskService {
       reason: text(input.reason, "处理说明", 10000),
     });
   }
-  stop(input) {
-    return this.request(`/v1/runs/${runId(input.id)}/cancel`, {});
+  async stop(input) {
+    const id = runId(input.id), result = await this.request(`/v1/runs/${id}/cancel`, {});
+    await this.platform.markStopped(id);
+    return result;
   }
 
   async runDetails(input) {
@@ -390,4 +407,15 @@ export class DeskService {
         if (agent.use === "dsh" && agent.timeout === 2) agent.timeout = 30;
     });
   }
+
+  getPlatform() { return this.platform.snapshot(); }
+  scanAgents() { return this.platform.scan(); }
+  saveExternal(input) { return this.platform.saveExternal(input); }
+  saveRouter(input) { return this.platform.saveRouter(input); }
+  saveWorkflow(input) { return this.platform.saveWorkflow(input); }
+  deleteWorkflow(input) { return this.platform.deleteWorkflow(input); }
+  workflowCode(input) { return this.platform.code(input); }
+  runWorkflow(input) { return this.platform.runWorkflow(input); }
+  workflowRun(input) { return this.platform.runDetail(input); }
+  runtimeStatus() { return this.platform.runtimeStatus(); }
 }

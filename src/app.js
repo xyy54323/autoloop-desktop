@@ -14,6 +14,7 @@ import {
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { scheduleOf, scheduleCron } from "../shared/schedule.mjs";
+import { createPlatformUI } from "./platform-ui.js";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -25,6 +26,8 @@ const escape = (value) =>
       ],
   );
 const paths = {
+  workflow: '<rect x="1" y="6" width="5" height="6" rx="1"/><rect x="12" y="1" width="5" height="6" rx="1"/><rect x="12" y="11" width="5" height="6" rx="1"/><path d="M6 9h3V4h3M9 9v5h3"/>',
+  router: '<path d="M3 4h12M3 9h12M3 14h12"/><circle cx="6" cy="4" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="7" cy="14" r="2"/>',
   file: '<path d="M10 2H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V7z"/><path d="M10 2v5h5M6 10h6M6 13h4"/>',
   inbox: '<path d="M3 3h12l2 8v5H1v-5zM1 11h5l1 2h4l1-2h5"/>',
   clock: '<circle cx="9" cy="9" r="7"/><path d="M9 5v4l3 2"/>',
@@ -79,7 +82,11 @@ const viewNames = {
   inbox: "待确认",
   history: "运行记录",
   agents: "智能体",
+  workflows: "工作流",
+  scheduler: "调度设置",
 };
+viewNames.agents = "外部 Agent";
+const platformUI = createPlatformUI({ call: (...args) => window.desk.call(...args), escape, icon, toast, getView: () => view, nativeRefresh: () => refresh() });
 const active = (run) => ["claimed", "queued", "unknown"].includes(run.state);
 const stateLabel = (run) =>
   ({
@@ -149,6 +156,10 @@ function setDirty(value = true) {
 }
 
 async function leave() {
+  if (platformUI.known(view)) {
+    try { await platformUI.flush(); return true; }
+    catch (error) { toast(error.message, true); return false; }
+  }
   if (dirty && !persistDraft()) return false;
   await autosaveForm();
   return true;
@@ -202,7 +213,8 @@ function captureTaskInput() {
     revision: formRevision,
     originalName: currentTask()?.name,
     name: $("#task-name").value,
-    agent: $("#task-agent").value,
+    agent: $("#task-agent")?.value || currentTask()?.to || db.agents[0]?.id,
+    workflowId: $("#task-workflow")?.value || undefined,
     cwd: $("#task-cwd").value,
     prompt: editor.state.doc.toString(),
     schedule: $("#task-custom-cron").checked
@@ -213,7 +225,7 @@ function captureTaskInput() {
     monthday: $("#task-monthday").value,
     minute: $("#task-minute").value,
     cron: $("#task-cron").value,
-    resume: $("#task-resume").checked,
+    resume: !$("#task-workflow")?.value && $("#task-resume").checked,
   };
 }
 
@@ -292,7 +304,7 @@ function recoverCommittedDrafts() {
     const matches =
       record.kind === "task"
         ? target.name === input.name.trim() &&
-          target.to === input.agent &&
+          (input.workflowId ? target.workflowId === input.workflowId : target.to === input.agent) &&
           target.cwd === input.cwd.trim() &&
           target.prompt === input.prompt.trim() &&
           Boolean(target.resume) === Boolean(input.resume) &&
@@ -474,6 +486,11 @@ function renderConnection() {
 }
 
 function renderSidebar() {
+  document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === view));
+  $("#section-title").textContent = viewNames[view];
+  $("#window-caption").textContent = viewNames[view];
+  if (platformUI.sidebar(view)) return;
+  $(".search-wrap").hidden = false;
   const query = $("#search").value.trim().toLowerCase();
   let items;
   if (view === "agents") {
@@ -591,7 +608,7 @@ function renderTask() {
     <div class="eyebrow">${task ? "TASK" : "NEW TASK"}</div>
     <input class="document-title-input" id="task-name" aria-label="任务名称" placeholder="未命名任务" value="${escape(fields?.name ?? task?.name ?? "")}" maxlength="100" ${task ? "readonly" : ""}>
     <div class="metadata">
-      <div class="meta-row"><span class="meta-label">${icon("agent")}智能体</span><div class="meta-control"><select id="task-agent" aria-label="执行智能体">${db.agents.map((agent) => `<option value="${escape(agent.id)}" ${agent.id === task?.to ? "selected" : ""}>${escape(agent.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
+      <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}<option value="auto">按调度设置选择</option>${(db.platform?.workflows || []).filter(item => item.published).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
       <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
       <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}执行时间</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="执行周期"><option value="manual">手动运行</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
       <div class="schedule-help small-note" id="monthday-note" hidden>没有所选日期的月份会跳过。</div>
@@ -608,7 +625,7 @@ function renderTask() {
   $("#task-weekday").value = schedule.weekday;
   $("#task-monthday").value = schedule.monthday;
   $("#task-minute").value = schedule.minute;
-  if (fields) $("#task-agent").value = fields.agent;
+  $("#task-workflow").value = fields?.workflowId ?? task?.workflowId ?? (task ? "" : "auto");
   const updateSchedule = () => {
     const advanced = $("#task-custom-cron").checked;
     const mode = advanced ? "cron" : $("#task-schedule").value;
@@ -627,9 +644,8 @@ function renderTask() {
       : "高级设置";
   };
   const updateAccess = () => {
-    const agent = db.agents.find((item) => item.id === $("#task-agent").value);
-    $("#access-note").textContent =
-      agent?.access === "read" ? "只读" : "工作目录可写";
+    $("#access-note").textContent = $("#task-workflow").value === "auto" ? "自动或人工分配，见调度设置" : "";
+    $("#task-resume").closest("label").hidden = Boolean($("#task-workflow").value);
   };
   updateSchedule();
   updateAccess();
@@ -1018,13 +1034,15 @@ function render() {
   if (!db) return;
   editor?.destroy();
   editor = null;
+  platformUI.dispose();
+  $("#content").classList.remove("platform-view");
   renderSidebar();
   renderConnection();
   $("#dirty-indicator").hidden = !dirty;
   if (view === "tasks") renderTask();
   if (view === "inbox") renderInbox();
   if (view === "history") renderHistory();
-  if (view === "agents") renderAgents();
+  if (platformUI.known(view)) platformUI.mount(view);
 }
 
 async function refresh(initial = false) {
@@ -1061,15 +1079,18 @@ async function refresh(initial = false) {
           taskDraftKey = key;
         } else {
           view = "agents";
-          selectedAgent = draft.input.id ?? null;
-          agentDraftKey = key;
+          selectedAgent = undefined;
+          agentDraftKey = null;
         }
-      } else selectedTask = db.tasks[0]?.name ?? null;
+      } else {
+        selectedTask = db.tasks[0]?.name ?? null;
+        if (!db.tasks.length) view = "workflows";
+      }
       render();
     } else {
       renderConnection();
       renderSidebar();
-      if (revisionChanged && !dirty && !busy) render();
+      if (revisionChanged && !dirty && !busy && !platformUI.known(view)) render();
       else if (view === "tasks") renderTaskActivity();
       else if (
         stateChanged &&
@@ -1086,8 +1107,6 @@ async function refresh(initial = false) {
           db.state?.runs.find((run) => run.id === selectedRun)?.state
       )
         renderRecord();
-      else if (stateChanged && view === "agents" && selectedAgent === undefined)
-        renderAgents();
     }
   } catch (error) {
     toast(error.message, true);
@@ -1108,15 +1127,14 @@ document.querySelectorAll(".nav-item").forEach(
       $("#content").scrollTop = 0;
     }),
 );
-$("#add-item").onclick = () => (view === "agents" ? openAgent() : openTask());
+$("#add-item").onclick = () => view === "workflows" ? action(platformUI.add) : openTask();
 $("#search").addEventListener("input", renderSidebar);
 $("#open-settings").onclick = () =>
   action(() => window.desk.call("openFolder"));
 window.desk.onShortcut((type) => {
   if (type === "new-task") openTask();
   else if (type === "save" && view === "tasks") action(saveTask);
-  else if (type === "save" && view === "agents" && selectedAgent !== undefined)
-    action(saveAgent);
+  else if (type === "save" && platformUI.known(view)) action(platformUI.flush);
 });
 document.addEventListener("click", (event) => {
   if (event.target.closest("a")) event.preventDefault();

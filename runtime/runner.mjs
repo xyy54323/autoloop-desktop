@@ -1,0 +1,123 @@
+import { readFile, writeFile, appendFile, mkdir, rename } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomUUID, createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { executeAgent } from "./agent-call.mjs";
+import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const output = event => process.stdout.write(JSON.stringify(event) + "\n");
+const totalUsage = (previous = {}, update = {}) => Object.fromEntries([...new Set([...Object.keys(previous), ...Object.keys(update)])].map(key => [key, (previous[key] || 0) + (typeof update[key] === "number" ? update[key] : 0)]));
+async function atomic(file, data) { const temporary = `${file}.${randomUUID()}.tmp`; await writeFile(temporary, JSON.stringify(data, null, 2), { mode: 0o600 }); await rename(temporary, file); }
+const receipt = (summary, ask) => `${summary}${ask ? `\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] })}\n\`\`\`` : ""}`;
+
+export async function runFlow(options, hooks = {}) {
+  const emit = hooks.emit || output;
+  const callAgent = hooks.callAgent || executeAgent;
+  const session = /^[a-zA-Z0-9_-]{1,80}$/.test(options.session || "") ? options.session : `flow-${randomUUID()}`;
+  const directory = path.join(options.home, "desk/runs", session);
+  await mkdir(directory, { recursive: true });
+  const file = path.join(directory, "run.json");
+  let run;
+  try { run = JSON.parse(await readFile(file, "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
+  let context = { answers: [] };
+  if (options.context) context = JSON.parse(await readFile(options.context, "utf8"));
+  const usage = {};
+  const save = async () => { run.updatedAt = new Date().toISOString(); await atomic(file, run); };
+  const finish = async text => { run.finalText = text; await save(); const result = { type: "final", text, usage: { ...usage } }; emit(result); return result; };
+  emit({ type: "session", sessionId: session });
+  try {
+    if (["done", "cancelled"].includes(run?.status)) { const cached = { type: "final", text: run.finalText || run.summary || "工作流已完成", usage: {}, cached: true }; emit(cached); return cached; }
+    if (!run) {
+      const settings = JSON.parse(await readFile(path.join(options.home, "desk/platform.json"), "utf8"));
+      run = { id: session, createdAt: new Date().toISOString(), status: "routing", workflowId: options.workflow || "auto", catalog: settings.workflows.filter(entry => entry.published).map(entry => entry.published), agents: settings.agents, router: settings.router, input: options.input ?? options.prompt ?? "", initialState: options.initialState || {}, cwd: options.cwd, autoloopRun: Number(process.env.AGENT_AUTOLOOP_RUN) || null };
+      await save();
+    }
+    if (!run.workflow) {
+      if (run.workflowId === "auto") {
+        const answered = (context.answers || []).find(answer => answer.title === "选择工作流");
+        if (answered) {
+          if (run.catalog.length === 1 && answered.choice === 1) { run.status = "cancelled"; run.summary = "已取消本次工作流分配"; return finish(run.summary); }
+          run.workflowId = (Number.isInteger(answered.choice) ? run.catalog[answered.choice] : run.catalog.find(workflow => workflow.name === answered.chosen))?.id || "auto";
+        }
+        if (run.workflowId === "auto" && run.router.mode === "agent") {
+          const agent = run.agents.find(agent => agent.id === run.router.agentId && agent.enabled);
+          if (!agent) throw new Error("调度 Agent 未接入，请在调度设置中选择外部 Agent");
+          const catalog = run.catalog.map(workflow => ({ id: workflow.id, name: workflow.name, description: workflow.description || "" }));
+          const prompt = `${run.router.instruction}\n你只负责分配，不执行任务，不调用工具。不允许修改目录、读取文件或执行业务。\n只能从候选清单选择一个 id。只输出 JSON：{"workflow_id":"候选 id","reason":"原因"}。\n候选清单：${JSON.stringify(catalog)}\n待分配任务：${JSON.stringify(run.input)}`;
+          const result = await callAgent({ agent: { ...agent, access: "read" }, core: options.core, cwd: run.cwd, prompt, cacheFile: path.join(directory, "router-agent.json") });
+          Object.assign(usage, totalUsage(usage, result.usage));
+          const object = result.text.match(/\{[\s\S]*\}/)?.[0];
+          let choice; try { choice = JSON.parse(object); } catch { throw new Error("调度 Agent 没有返回有效的工作流选择"); }
+          if (!run.catalog.some(workflow => workflow.id === choice.workflow_id)) throw new Error("调度 Agent 选择了候选清单之外的工作流");
+          run.workflowId = choice.workflow_id; run.routeReason = String(choice.reason || "").slice(0, 2000);
+        }
+        if (run.workflowId === "auto") {
+          if (!run.catalog.length) throw new Error("没有已启用的工作流");
+          if (run.catalog.length > 5) throw new Error("人工分配最多显示 5 个工作流，请改用调度 Agent 或指定流程");
+          run.status = "waiting"; run.summary = "等待选择工作流";
+          return finish(receipt(run.summary, { title: "选择工作流", text: run.input.slice(0, 3000) || "选择要执行的工作流。", options: [...run.catalog.map(workflow => workflow.name), ...(run.catalog.length === 1 ? ["取消本次执行"] : [])], key: `route-${session}` }));
+        }
+      }
+      run.workflow = run.catalog.find(workflow => workflow.id === run.workflowId);
+      if (!run.workflow) throw new Error("工作流不存在或未启用");
+      const errors = validateWorkflow(run.workflow, run.agents);
+      if (errors.length) throw new Error(errors.join("；"));
+      run.source = generateWorkflowCode(run.workflow);
+      if (run.workflow.fields.some(field => field.name === "input") && run.initialState.input === undefined) run.initialState.input = run.input;
+      await save();
+    }
+    run.autoloopRun = Number(process.env.AGENT_AUTOLOOP_RUN) || run.autoloopRun;
+    const resume = run.interrupt ? (context.answers || []).find(answer => answer.title === run.interrupt.title) : null;
+    if (run.status === "waiting" && run.interrupt && !resume) return finish(run.finalText);
+    const recover = ["running", "failed"].includes(run.status);
+    run.status = "running"; run.error = ""; await save();
+    const request = { workflow: run.workflow, source: run.source, agents: run.agents, core: options.core, node: process.execPath, cwd: run.cwd, session, runDirectory: directory, initialState: run.initialState, recover, ...(resume && { resumeId: run.interrupt.id, resume: { choice: resume.choice, chosen: resume.chosen, text: resume.text } }) };
+    const requestFile = path.join(directory, "request.json"); await atomic(requestFile, request);
+    let finalEvent;
+    await new Promise((resolve, reject) => {
+      const environment = { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", LANGSMITH_TRACING: "false", LANGCHAIN_TRACING_V2: "false" }; delete environment.ELECTRON_RUN_AS_NODE;
+      const child = spawn(options.python || "python", [path.join(here, "graph_runner.py"), requestFile], { cwd: run.cwd, env: environment, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
+      let pending = Promise.resolve(), buffer = "", stderr = "";
+      child.stdout.on("data", chunk => {
+        buffer += chunk.toString();
+        let at;
+        while ((at = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, at); buffer = buffer.slice(at + 1);
+          let event; try { event = JSON.parse(line); } catch { continue; }
+          emit(event);
+          if (event.type === "usage") Object.assign(usage, totalUsage(usage, event.usage));
+          if (event.type === "node_start") run.node = event.node;
+          if (["graph_done", "graph_waiting", "graph_error"].includes(event.type)) finalEvent = event;
+          pending = pending.then(async () => { await appendFile(path.join(directory, "events.jsonl"), JSON.stringify({ ...event, at: new Date().toISOString() }) + "\n", { mode: 0o600 }); await save(); });
+        }
+      });
+      child.stderr.on("data", chunk => { stderr = (stderr + chunk.toString()).slice(-15000); });
+      child.on("error", reject);
+      child.on("close", async code => {
+        try { await pending; if (code !== 0 || !finalEvent || finalEvent.type === "graph_error") throw new Error(finalEvent?.error || stderr || `LangGraph 退出码 ${code}`); resolve(); } catch (error) { reject(error); }
+      });
+    });
+    run.state = finalEvent.state;
+    if (finalEvent.type === "graph_waiting") {
+      run.status = "waiting"; run.interrupt = finalEvent.interrupt; run.summary = "等待人工确认"; await save();
+      const question = run.interrupt;
+      const key = `flow-${createHash("sha256").update(`${session}:${question.id}`).digest("hex").slice(0, 48)}`;
+      return finish(receipt(run.summary, { title: question.title, text: question.text || "请选择此步骤的处理方式。", options: question.options, key }));
+    }
+    run.status = "done"; run.node = ""; run.interrupt = null;
+    run.summary = typeof run.state.output === "string" && run.state.output.trim() ? run.state.output : JSON.stringify(run.state, null, 2);
+    return finish(run.summary);
+  } catch (error) {
+    if (run) { run.status = "failed"; run.error = error.message; await save(); }
+    const result = { type: "final", error: error.message, usage }; emit(result); return result;
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = {}; for (let index = 2; index < process.argv.length; index += 2) args[process.argv[index].slice(2)] = process.argv[index + 1];
+  try { await runFlow({ ...args, initialState: JSON.parse(args.state || "{}") }); }
+  catch (error) { output({ type: "final", error: error.message }); process.exitCode = 1; }
+}

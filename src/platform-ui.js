@@ -1,0 +1,345 @@
+import { EditorState } from "@codemirror/state";
+import { EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { python } from "@codemirror/lang-python";
+import { syntaxHighlighting, defaultHighlightStyle } from "@codemirror/language";
+import { createWorkflow, validateWorkflow, generateWorkflowCode, nodeCode, NODE_TYPES, FIELD_TYPES, OPERATORS } from "../shared/workflows.mjs";
+
+export function createPlatformUI({ call, escape: e, icon, toast, getView, navigate, nativeRefresh }) {
+  const $ = selector => document.querySelector(selector);
+  let data = null, runtime = null, workflow = null, base = null, selectedId = null;
+  let tab = "graph", selected = null, drawer = null, codeEditor = null, expandedAgent = null;
+  let zoom = 1, drag = null, linking = null, connecting = null, dirty = false, saveTimer, saving = Promise.resolve();
+  let activeRun = null, runDetail = null, loading = false;
+  const localKey = "autoloop.workflow-draft.v1";
+  const localSettings = "autoloop.settings-draft.v1";
+  let settingsDraft = null;
+  try { settingsDraft = JSON.parse(localStorage.getItem(localSettings) || "null"); } catch {}
+  const knownViews = ["agents", "workflows", "scheduler"];
+  const connected = () => (data?.agents || []).filter(agent => agent.enabled && agent.installed);
+  const agentOptions = current => connected().map(agent => `<option value="${e(agent.id)}" ${agent.id === current ? "selected" : ""}>${e(agent.name)}</option>`).join("");
+  const stateOptions = current => (workflow?.fields || []).map(field => `<option value="${e(field.name)}" ${field.name === current ? "selected" : ""}>${e(field.name)} · ${e(FIELD_TYPES[field.type])}</option>`).join("");
+  const labels = { agents: "外部 Agent", workflows: "工作流", scheduler: "调度设置" };
+  function status(message, error = false) { const label = $("#platform-save-state"); if (label) { label.textContent = message; label.title = message; label.classList.toggle("error", error); } }
+  async function act(work) { try { return await work(); } catch (error) { status(error.message, true); toast(error.message, true); } }
+  function disposeEditor() { codeEditor?.destroy(); codeEditor = null; }
+  function entry() { return data?.workflows.find(item => item.id === selectedId); }
+  async function load() { data = await call("getPlatform"); return data; }
+  async function flush() {
+    clearTimeout(saveTimer);
+    await saving;
+    if (dirty && workflow) await saveWorkflow();
+    if (settingsDraft) await saveSettings();
+  }
+  function remember() { localStorage.setItem(localKey, JSON.stringify({ workflow, base })); }
+  function change() {
+    dirty = true; remember(); status("草稿已保存");
+    clearTimeout(saveTimer); saveTimer = setTimeout(() => { act(saveWorkflow); }, 650);
+    renderIssues(); if (tab === "graph") drawGraph();
+  }
+  function saveWorkflow() {
+    const operation = saving.then(async () => {
+      if (!dirty || !workflow) return;
+      const sent = structuredClone(workflow), expected = JSON.stringify(base);
+      status("保存中…");
+      const fresh = await call("getPlatform");
+      const current = fresh.workflows.find(item => item.id === sent.id)?.draft ?? null;
+      if (JSON.stringify(current) !== expected && JSON.stringify(current) !== JSON.stringify(sent)) throw new Error("工作流已被其他窗口修改，本地草稿已保留");
+      data = await call("saveWorkflow", { revision: fresh.revision, workflow: sent });
+      base = structuredClone(sent);
+      dirty = JSON.stringify(workflow) !== JSON.stringify(sent);
+      if (dirty) remember(); else localStorage.removeItem(localKey);
+      status(dirty ? "草稿已保存" : "已自动保存");
+      if (getView() === "workflows") sidebar("workflows");
+    });
+    saving = operation.catch(() => {}); return operation;
+  }
+  function saveSettings() {
+    const operation = saving.then(async () => {
+    if (!settingsDraft) return;
+    const sent = structuredClone(settingsDraft);
+    const fresh = await call("getPlatform");
+    data = await call(sent.kind === "external" ? "saveExternal" : "saveRouter", { ...sent.input, revision: fresh.revision });
+    if (JSON.stringify(settingsDraft) === JSON.stringify(sent)) { settingsDraft = null; localStorage.removeItem(localSettings); }
+    status("已自动保存");
+    });
+    saving = operation.catch(() => {}); return operation;
+  }
+  function settingsChanged(kind, input) {
+    settingsDraft = { kind, input }; localStorage.setItem(localSettings, JSON.stringify(settingsDraft));
+    status("草稿已保存"); clearTimeout(saveTimer); saveTimer = setTimeout(() => { act(saveSettings); }, 650);
+  }
+  async function selectWorkflow(id) {
+    await flush(); disposeEditor();
+    selectedId = id; workflow = structuredClone(data.workflows.find(item => item.id === id)?.draft || null); base = structuredClone(workflow);
+    try { const local = JSON.parse(localStorage.getItem(localKey) || "null"); if (local?.workflow?.id === id) { workflow = local.workflow; base = local.base; dirty = true; } } catch {}
+    tab = "graph"; selected = null; drawer = null; activeRun = null; runDetail = null;
+    renderWorkflow(); sidebar("workflows");
+  }
+  async function addWorkflow() {
+    await flush();
+    const preset = $("#workflow-preset")?.value || "single";
+    const created = createWorkflow(connected()[0]?.id || "", preset);
+    const count = data.workflows.length + 1; created.name = `工作流 ${count}`;
+    data = await call("saveWorkflow", { revision: data.revision, workflow: created });
+    await selectWorkflow(created.id);
+  }
+  function sidebar(view) {
+    if (!knownViews.includes(view)) return false;
+    $("#list-label").textContent = view === "workflows" ? "工作流列表" : view === "agents" ? "本机 Agent" : "任务分配";
+    $("#add-item").hidden = view !== "workflows";
+    $("#search").placeholder = view === "workflows" ? "搜索工作流" : "搜索 Agent";
+    $(".search-wrap").hidden = view === "scheduler";
+    const query = $("#search").value.toLowerCase();
+    if (view === "workflows") {
+      $("#item-list").innerHTML = (data?.workflows || []).filter(item => item.draft.name.toLowerCase().includes(query)).map(item => `<button class="list-item ${selectedId === item.id ? "selected" : ""}" data-flow="${e(item.id)}">${icon("workflow")}<span class="item-title">${e(item.draft.name)}</span><span class="draft-label">${item.published ? "已启用" : "草稿"}</span></button>`).join("") || '<div class="list-placeholder">尚未创建工作流</div>';
+      $("#item-list").querySelectorAll("[data-flow]").forEach(button => button.onclick = () => act(() => selectWorkflow(button.dataset.flow)));
+    } else if (view === "agents") {
+      $("#item-list").innerHTML = (data?.agents || []).filter(agent => agent.name.toLowerCase().includes(query)).map(agent => `<button class="list-item" data-external="${e(agent.id)}">${icon("agent")}<span class="item-title">${e(agent.name)}</span><span class="connection-dot ${agent.enabled && agent.installed ? "online" : ""}"></span></button>`).join("");
+      $("#item-list").querySelectorAll("[data-external]").forEach(button => button.onclick = () => { expandedAgent = button.dataset.external; renderAgents(); });
+    } else $("#item-list").innerHTML = '<div class="list-placeholder">Autoloop 触发与排队<br>调度 Agent 选择工作流<br>LangGraph 执行节点</div>';
+    return true;
+  }
+  async function mount(view) {
+    disposeEditor(); loading = true;
+    $("#status-left").textContent = "本地配置 · 自动保存";
+    $("#content").classList.toggle("platform-view", view === "workflows" && Boolean(selectedId));
+    $("#document-title").textContent = labels[view];
+    $("#content").innerHTML = '<div class="platform-loading">正在读取本机配置…</div>';
+    try {
+      await load();
+      if (getView() !== view) return;
+      if (!runtime) runtime = await call("runtimeStatus");
+      if (getView() !== view) return;
+      if (view === "agents") renderAgents();
+      if (view === "scheduler") renderRouter();
+      if (view === "workflows") {
+        if (!selectedId) { try { const local = JSON.parse(localStorage.getItem(localKey) || "null"); if (local?.workflow && data.workflows.some(item => item.id === local.workflow.id)) selectedId = local.workflow.id; } catch {} }
+        if (selectedId && data.workflows.some(item => item.id === selectedId)) await selectWorkflow(selectedId);
+        else renderOverview();
+      }
+      sidebar(view);
+    } catch (error) { $("#content").innerHTML = `<div class="platform-loading">${e(error.message)}</div>`; }
+    finally { loading = false; }
+  }
+  function renderAgents() {
+    $("#content").classList.remove("platform-view");
+    $("#document-title").textContent = "本机 Agent 接入";
+    $("#toolbar-actions").innerHTML = '<span id="platform-save-state" class="save-status">自动保存</span><button class="button" id="scan-agents">重新检测</button>';
+    $("#content").innerHTML = `<article class="document platform-document"><div class="eyebrow">INTEGRATIONS</div><h1>外部 Agent</h1><p class="platform-description">检测本机安装的 Agent，接入后可用于工作流节点和任务分配。模型与登录沿用各自的本机配置。</p><div class="external-list">${data.agents.map(agent => {
+      const expanded = expandedAgent === agent.id;
+      const draft = settingsDraft?.kind === "external" && settingsDraft.input.id === agent.id ? settingsDraft.input : agent;
+      return `<section class="external-item ${expanded ? "expanded" : ""}"><div class="external-row"><button class="external-expand" data-expand-agent="${e(agent.id)}" aria-expanded="${expanded}"><span class="external-mark ${e(agent.id)}">${e(agent.abbreviation)}</span><span class="external-copy"><span class="external-name">${e(agent.name)} <span class="external-version">${e(agent.version || "")}</span></span><span class="external-status"><span class="connection-dot ${agent.enabled && agent.installed ? "online" : ""}"></span>${agent.enabled && agent.installed ? "已接入" : agent.installed ? "已检测到，尚未接入" : "未检测到本机 CLI"}${agent.error ? ` · ${e(agent.error)}` : ""}</span></span>${icon("chevron")}</button><button class="connection-toggle ${agent.enabled ? "enabled" : ""}" data-connect-agent="${e(agent.id)}" ${agent.installed ? "" : "disabled"}>${agent.enabled ? "已接入" : "接入"}</button></div>${expanded ? `<div class="external-settings" data-agent-settings="${e(agent.id)}"><div class="form-field"><label>CLI 启动文件</label><div class="input-action"><input id="external-program" value="${e(draft.program || "")}" placeholder="选择本机 CLI 文件"><button class="button" id="external-browse">浏览</button></div></div><div class="form-columns"><div class="form-field"><label for="external-access">节点执行权限</label><select id="external-access"><option value="read" ${draft.access === "read" ? "selected" : ""}>只读</option><option value="edit" ${draft.access === "edit" ? "selected" : ""}>工作目录可写</option></select></div><div class="form-field"><label for="external-timeout">单次执行上限（分钟）</label><input id="external-timeout" type="number" min="1" max="180" value="${e(draft.timeout)}"></div></div><div class="form-field"><label for="external-model">模型</label><input id="external-model" value="${e(draft.model || "")}" placeholder="沿用该 Agent 的默认模型" ${agent.id === "dsh" ? "disabled" : ""}><div class="help">${agent.id === "dsh" ? "Harness 的模型在其本机设置中选择。" : "留空沿用本机设置，也可填写该 CLI 支持的模型名。"}</div></div></div>` : ""}</section>`;
+    }).join("")}</div></article>`;
+    $("#scan-agents").onclick = () => act(async () => { await flush(); status("检测中…"); data = await call("scanAgents"); renderAgents(); sidebar("agents"); toast("检测完成"); });
+    $("#content").querySelectorAll("[data-expand-agent]").forEach(button => button.onclick = () => act(async () => { await flush(); expandedAgent = expandedAgent === button.dataset.expandAgent ? null : button.dataset.expandAgent; renderAgents(); }));
+    $("#content").querySelectorAll("[data-connect-agent]").forEach(button => button.onclick = () => act(async () => {
+      await flush(); const agent = data.agents.find(agent => agent.id === button.dataset.connectAgent);
+      data = await call("saveExternal", { revision: data.revision, ...agent, enabled: !agent.enabled, model: agent.model || "" }); renderAgents(); sidebar("agents"); await nativeRefresh();
+    }));
+    if (expandedAgent) {
+      const agent = data.agents.find(agent => agent.id === expandedAgent);
+      const capture = () => settingsChanged("external", { id: agent.id, enabled: agent.enabled, program: $("#external-program").value, access: $("#external-access").value, timeout: $("#external-timeout").value, model: $("#external-model").value });
+      $("#content").querySelectorAll(".external-settings input, .external-settings select").forEach(input => input.oninput = capture);
+      $("#external-browse").onclick = () => act(async () => { const program = await call("pickAgent"); if (program) { $("#external-program").value = program; capture(); } });
+    }
+  }
+  function renderRouter() {
+    $("#content").classList.remove("platform-view");
+    const router = settingsDraft?.kind === "router" ? settingsDraft.input : data.router;
+    $("#document-title").textContent = "选择工作流的 Agent";
+    $("#toolbar-actions").innerHTML = '<span id="platform-save-state" class="save-status">自动保存</span>';
+    $("#content").innerHTML = `<article class="document platform-document"><div class="eyebrow">DISPATCHER</div><h1>调度设置</h1><p class="platform-description">Autoloop 负责触发和排队；调度 Agent 根据任务内容，从已启用的工作流中选择一个执行。</p><div class="form-field"><label for="router-mode">分配方式</label><select id="router-mode"><option value="ask">由我选择工作流</option><option value="agent">由调度 Agent 自动选择</option></select></div><div class="form-field"><label for="router-agent">调度 Agent</label><select id="router-agent"><option value="">请选择已接入的 Agent</option>${agentOptions(router.agentId)}</select><div class="help">只允许选择现有工作流，调度调用使用只读权限。</div></div><div class="form-field"><label for="router-instruction">分配要求</label><textarea id="router-instruction" rows="7">${e(router.instruction)}</textarea></div><div class="architecture-strip"><span>任务触发</span><b>→</b><span>调度 Agent</span><b>→</b><span>工作流</span><b>→</b><span>外部 Agent / 代码节点</span></div></article>`;
+    $("#router-mode").value = router.mode;
+    $("#router-agent").disabled = router.mode !== "agent";
+    const update = () => { $("#router-agent").disabled = $("#router-mode").value !== "agent"; settingsChanged("router", { mode: $("#router-mode").value, agentId: $("#router-agent").value, instruction: $("#router-instruction").value }); };
+    $("#content").querySelectorAll("input, select, textarea").forEach(input => input.oninput = update);
+  }
+  function renderOverview() {
+    disposeEditor(); selectedId = null; workflow = null;
+    $("#content").classList.remove("platform-view"); $("#document-title").textContent = "全部工作流";
+    $("#toolbar-actions").innerHTML = '<button class="button primary" id="new-workflow">新建工作流</button>';
+    $("#content").innerHTML = `<article class="document platform-document"><div class="eyebrow">WORKFLOWS</div><h1>工作流</h1><p class="platform-description">用节点描述步骤，用 State 传递数据，用连线决定下一步。</p><div class="workflow-create-row"><select id="workflow-preset" aria-label="工作流模板"><option value="single">单步 Agent 处理</option><option value="review">生成 → 检查</option><option value="approval">处理 → 人工确认</option><option value="code">纯 Python 数据处理</option></select><button class="button" id="create-from-preset">从模板创建</button><span class="runtime-badge ${runtime?.available ? "ready" : ""}">${runtime?.available ? `LangGraph ${e(runtime.version)}` : "LangGraph 未安装"}</span></div><div class="workflow-catalog">${data.workflows.map(item => `<button class="workflow-card" data-workflow="${e(item.id)}"><span class="workflow-card-top"><strong>${e(item.draft.name)}</strong><span class="state-text ${item.published ? "completed" : "stopped"}">${item.published ? "已启用" : "草稿"}</span></span><span>${e(item.draft.description || "尚未填写流程说明")}</span><span class="small-note">${item.draft.nodes.length} 个节点 · ${item.draft.fields.length} 个 State 字段</span></button>`).join("") || '<div class="empty"><h2>创建你的第一个工作流</h2><p>从模板开始，再调整节点和数据字段。</p></div>'}</div></article>`;
+    $("#new-workflow").onclick = $("#create-from-preset").onclick = () => act(addWorkflow);
+    $("#content").querySelectorAll("[data-workflow]").forEach(button => button.onclick = () => act(() => selectWorkflow(button.dataset.workflow)));
+  }
+  function renderIssues() {
+    const box = $("#flow-issues"); if (!box || !workflow) return;
+    const errors = validateWorkflow(workflow, data.agents);
+    box.hidden = !errors.length;
+    box.innerHTML = `<details><summary>${errors.length} 项需要完善后才能启用</summary>${errors.map(error => `<div>${e(error)}</div>`).join("")}</details>`;
+  }
+  function renderWorkflow() {
+    disposeEditor();
+    if (!workflow) return renderOverview();
+    $("#content").classList.add("platform-view");
+    $("#document-title").textContent = workflow.name;
+    $("#toolbar-actions").innerHTML = '<span id="platform-save-state" class="save-status">自动保存</span><button class="button" id="publish-workflow">启用流程</button><button class="button primary" id="run-workflow">运行</button>';
+    $("#content").innerHTML = `<section class="flow-workspace"><div class="flow-heading"><button class="icon-button" id="back-workflows" title="全部工作流">${icon("arrow")}</button><input id="workflow-name" value="${e(workflow.name)}" aria-label="工作流名称" maxlength="120"><span class="state-text ${entry()?.published ? "completed" : "stopped"}">${entry()?.published ? "已有启用版本" : "草稿"}</span></div><div class="flow-tools"><div class="flow-tabs"><button data-flow-tab="graph" class="${tab === "graph" ? "selected" : ""}">流程图</button><button data-flow-tab="state" class="${tab === "state" ? "selected" : ""}">State 字段</button><button data-flow-tab="runs" class="${tab === "runs" ? "selected" : ""}">执行记录</button></div><div class="flow-tool-actions"><button class="button subtle" id="flow-settings">流程设置</button><button class="button subtle" id="flow-source">代码</button></div></div><div id="flow-issues" class="flow-issues" hidden></div><div class="flow-body"><div id="flow-primary" class="flow-primary"></div><aside id="flow-drawer" class="flow-drawer" hidden></aside></div></section>`;
+    $("#workflow-name").oninput = () => { workflow.name = $("#workflow-name").value; $("#document-title").textContent = workflow.name; change(); };
+    $("#back-workflows").onclick = () => act(async () => { await flush(); renderOverview(); sidebar("workflows"); });
+    $("#publish-workflow").onclick = () => act(async () => { await flush(); data = await call("saveWorkflow", { revision: data.revision, workflow, publish: true }); base = structuredClone(workflow); renderWorkflow(); sidebar("workflows"); await nativeRefresh(); toast("工作流已启用，可分配给触发任务"); });
+    $("#run-workflow").onclick = () => { drawer = { type: "run" }; renderDrawer(); };
+    $("#flow-settings").onclick = () => { drawer = { type: "settings" }; renderDrawer(); };
+    $("#flow-source").onclick = () => { drawer = { type: "source" }; renderDrawer(); };
+    $("#content").querySelectorAll("[data-flow-tab]").forEach(button => button.onclick = () => { tab = button.dataset.flowTab; drawer = null; renderWorkflow(); });
+    renderIssues();
+    if (tab === "graph") renderGraph();
+    if (tab === "state") renderFields();
+    if (tab === "runs") renderRuns();
+    renderDrawer(); status(dirty ? "草稿已保存" : "已自动保存");
+  }
+
+  function positions() {
+    const maxX = Math.max(300, ...workflow.nodes.map(node => node.x || 300));
+    return [{ id: "__start__", name: "开始", x: workflow.positions?.start?.x ?? 40, y: workflow.positions?.start?.y ?? 100, width: 90, height: 54, system: true }, ...workflow.nodes.map(node => ({ ...node, x: node.x ?? 300, y: node.y ?? 100, width: 190, height: 86 })), { id: "__end__", name: "结束", x: workflow.positions?.end?.x ?? maxX + 270, y: workflow.positions?.end?.y ?? 100, width: 90, height: 54, system: true }];
+  }
+  function renderGraph() {
+    $("#flow-primary").innerHTML = `<div class="graph-toolbar"><select id="node-kind" aria-label="节点类型">${Object.entries(NODE_TYPES).map(([value, name]) => `<option value="${value}">${name}</option>`).join("")}</select><button class="button" id="add-node">添加节点</button><button class="button subtle" id="add-edge">添加连线</button><button class="button subtle" id="auto-layout">自动布局</button><span class="graph-zoom"><button class="icon-button" id="zoom-out" aria-label="缩小流程图">−</button><span id="zoom-label">${Math.round(zoom * 100)}%</span><button class="icon-button" id="zoom-in" aria-label="放大流程图">+</button></span></div><div class="graph-canvas" id="graph-canvas"><svg id="workflow-graph" role="img" aria-label="工作流图"></svg><div class="graph-hint">拖动节点调整位置 · 从右侧圆点连到下一节点的左侧圆点</div></div>`;
+    $("#add-node").onclick = addNode;
+    $("#add-edge").onclick = () => { selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); };
+    $("#auto-layout").onclick = () => { const levels = new Map([["__start__", 0]]); const queue = ["__start__"]; for (const source of queue) for (const edge of workflow.edges.filter(edge => edge.source === source)) if (!levels.has(edge.target)) { levels.set(edge.target, (levels.get(source) || 0) + 1); queue.push(edge.target); } const rows = new Map(); for (const item of positions()) { const level = levels.get(item.id) ?? 1, row = rows.get(level) || 0; rows.set(level, row + 1); setPosition(item.id, 35 + level * 245, 90 + row * 135); } change(); };
+    $("#zoom-in").onclick = () => { zoom = Math.min(1.5, zoom + .1); drawGraph(); };
+    $("#zoom-out").onclick = () => { zoom = Math.max(.5, zoom - .1); drawGraph(); };
+    const canvas = $("#graph-canvas");
+    canvas.onpointerdown = event => {
+      const handle = event.target.closest("[data-out]");
+      if (handle) { linking = { source: handle.dataset.out, point: point(event) }; canvas.setPointerCapture(event.pointerId); event.preventDefault(); return; }
+      const node = event.target.closest("[data-node]");
+      if (node) { const item = positions().find(item => item.id === node.dataset.node); const at = point(event); drag = { id: item.id, x: at.x - item.x, y: at.y - item.y, startX: at.x, startY: at.y, moved: false }; canvas.setPointerCapture(event.pointerId); event.preventDefault(); }
+    };
+    canvas.onpointermove = event => {
+      if (drag) { const at = point(event); if (Math.abs(at.x - drag.startX) + Math.abs(at.y - drag.startY) > 4) drag.moved = true; if (drag.moved) { setPosition(drag.id, Math.max(20, at.x - drag.x), Math.max(25, at.y - drag.y)); drawGraph(); } }
+      if (linking) { linking.point = point(event); drawGraph(); }
+    };
+    canvas.onpointerup = event => {
+      if (linking) { const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-in]")?.dataset.in; if (target && target !== "__start__") { workflow.edges.push({ id: crypto.randomUUID(), source: linking.source, target }); change(); } linking = null; drawGraph(); }
+      if (drag) { if (drag.moved) change(); else selectNode(drag.id); drag = null; }
+    };
+    canvas.onclick = event => { const edge = event.target.closest("[data-edge]"); if (edge) { selected = null; drawer = { type: "edge", edge: workflow.edges.find(item => item.id === edge.dataset.edge) }; renderDrawer(); drawGraph(); } const from = event.target.closest("[data-out]"); if (from) connecting = from.dataset.out; const to = event.target.closest("[data-in]"); if (to && connecting) { workflow.edges.push({ id: crypto.randomUUID(), source: connecting, target: to.dataset.in }); connecting = null; change(); } };
+    drawGraph();
+  }
+  function point(event) { const svg = $("#workflow-graph"); return new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse()); }
+  function setPosition(id, x, y) { if (id.startsWith("__")) { workflow.positions ||= {}; workflow.positions[id === "__start__" ? "start" : "end"] = { x, y }; } else Object.assign(workflow.nodes.find(node => node.id === id), { x, y }); }
+  function drawGraph() {
+    const svg = $("#workflow-graph"); if (!svg || !workflow) return;
+    const nodes = positions(), width = Math.max(900, ...nodes.map(node => node.x + node.width + 60)), height = Math.max(500, ...nodes.map(node => node.y + node.height + 80));
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`); svg.style.width = `${width * zoom}px`; svg.style.height = `${height * zoom}px`; svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
+    const states = new Map(); for (const event of runDetail?.events || []) { if (event.type === "node_start") states.set(event.node, "running"); if (event.type === "node_end") states.set(event.node, "completed"); }
+    const curve = (source, target) => { const x1 = source.x + source.width, y1 = source.y + source.height / 2, x2 = target.x, y2 = target.y + target.height / 2, delta = Math.max(60, Math.abs(x2 - x1) * .5); return `M${x1},${y1} C${x1 + delta},${y1} ${x2 - delta},${y2} ${x2},${y2}`; };
+    svg.innerHTML = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${workflow.edges.map(edge => { const source = nodes.find(node => node.id === edge.source), target = nodes.find(node => node.id === edge.target); if (!source || !target) return ""; const label = edge.condition ? `${edge.condition.field} ${OPERATORS[edge.condition.op] || ""} ${edge.condition.op === "truthy" ? "" : JSON.stringify(edge.condition.value)}` : workflow.edges.some(other => other.source === edge.source && other.condition) ? "否则" : ""; const d = curve(source, target); return `<g class="graph-edge ${drawer?.edge?.id === edge.id ? "selected" : ""}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" marker-end="url(#flow-arrow)"/>${label ? `<text x="${(source.x + source.width + target.x) / 2}" y="${(source.y + source.height / 2 + target.y + target.height / 2) / 2 - 13}" text-anchor="middle">${e(label)}</text>` : ""}</g>`; }).join("")}${linking ? `<path class="edge-draft" d="M${nodes.find(node => node.id === linking.source).x + nodes.find(node => node.id === linking.source).width},${nodes.find(node => node.id === linking.source).y + nodes.find(node => node.id === linking.source).height / 2} L${linking.point.x},${linking.point.y}"/>` : ""}${nodes.map(node => `<g class="graph-node ${node.system ? "system" : ""} ${selected === node.id ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(node.name.length > 14 ? node.name.slice(0, 13) + "…" : node.name)}</text>${node.system ? "" : `<text class="node-type" x="16" y="58">${e(NODE_TYPES[node.type])}${node.type === "agent" ? ` · ${e(data.agents.find(agent => agent.id === node.agentId)?.name || "未选择")}` : ""}</text>`}${node.id !== "__start__" ? `<circle class="node-handle" data-in="${e(node.id)}" cx="0" cy="${node.height / 2}" r="6"/>` : ""}${node.id !== "__end__" ? `<circle class="node-handle" data-out="${e(node.id)}" cx="${node.width}" cy="${node.height / 2}" r="6"/>` : ""}</g>`).join("")}`;
+    if ($("#zoom-label")) $("#zoom-label").textContent = `${Math.round(zoom * 100)}%`;
+  }
+  function selectNode(id) { if (id.startsWith("__")) { selected = null; drawer = { type: "settings" }; } else { selected = id; drawer = { type: "node", id }; } renderDrawer(); drawGraph(); }
+  function addNode() {
+    const type = $("#node-kind").value, id = `node_${crypto.randomUUID().slice(0, 8)}`;
+    const last = workflow.nodes.at(-1);
+    const node = { id, name: NODE_TYPES[type], type, agentId: connected()[0]?.id || "", prompt: "请处理：{{input}}", inputFields: workflow.fields.some(field => field.name === "input") ? ["input"] : [], outputField: workflow.fields.find(field => field.name === "output")?.name || workflow.fields[0]?.name, code: 'return {"output": state.get("input", "")}', updates: {}, question: "是否继续？", options: ["继续", "取消"], x: last ? (last.x || 300) + 245 : 300, y: last?.y || 90 };
+    if (type === "approval") { if (!workflow.fields.some(field => field.name === "approved")) workflow.fields.push({ name: "approved", type: "boolean", default: false, reducer: "replace", description: "用户是否同意" }); node.outputField = "approved"; }
+    const terminal = workflow.edges.find(edge => edge.target === "__end__" && !edge.condition);
+    if (terminal) { terminal.target = id; workflow.edges.push({ id: crypto.randomUUID(), source: id, target: "__end__" }); }
+    workflow.nodes.push(node); change(); selectNode(id);
+  }
+
+  function renderFields() {
+    const reducerNames = { replace: "覆盖旧值", append: "追加到列表", merge: "合并对象" };
+    $("#flow-primary").innerHTML = `<div class="state-editor"><div class="state-intro"><h2>State：步骤之间共享的数据</h2><p>节点读取这些字段，再把结果写回来。先使用默认字段，需要时再添加。</p></div><div class="state-table-wrap"><table class="state-table"><thead><tr><th>字段名</th><th>类型</th><th>默认值</th><th>更新方式</th><th>启动输入</th><th></th></tr></thead><tbody>${workflow.fields.map((field, index) => `<tr data-field-row="${index}"><td><input data-field="name" aria-label="字段名" value="${e(field.name)}"><input class="field-description" data-field="description" aria-label="字段说明" value="${e(field.description || "")}" placeholder="字段说明"></td><td><select data-field="type">${Object.entries(FIELD_TYPES).map(([value, label]) => `<option value="${value}" ${field.type === value ? "selected" : ""}>${label}</option>`).join("")}</select></td><td>${field.type === "boolean" ? `<select data-field="default"><option value="false" ${field.default === false ? "selected" : ""}>否</option><option value="true" ${field.default === true ? "selected" : ""}>是</option></select>` : `<input data-field="default" aria-label="默认值" value="${e(field._defaultText ?? (field.type === "string" ? field.default : JSON.stringify(field.default)))}">`}</td><td><select data-field="reducer">${["replace", ...(field.type === "list" ? ["append"] : field.type === "object" ? ["merge"] : [])].map(value => `<option value="${value}" ${field.reducer === value ? "selected" : ""}>${reducerNames[value]}</option>`).join("")}</select></td><td><input type="checkbox" data-field="input" ${(field.input ?? (field.name === "input")) ? "checked" : ""} aria-label="作为启动输入"></td><td><button class="icon-button" data-delete-field="${index}" title="删除字段">${icon("trash")}</button></td></tr>`).join("")}</tbody></table></div><button class="button" id="add-state-field">添加字段</button></div>`;
+    $("#add-state-field").onclick = () => { let n = workflow.fields.length + 1; while (workflow.fields.some(field => field.name === `field_${n}`)) n++; workflow.fields.push({ name: `field_${n}`, type: "string", default: "", reducer: "replace", description: "" }); change(); renderFields(); };
+    $("#flow-primary").querySelectorAll("[data-field-row]").forEach(row => row.querySelectorAll("[data-field]").forEach(input => input.oninput = () => {
+      const field = workflow.fields[Number(row.dataset.fieldRow)], key = input.dataset.field;
+      if (key === "type") { field.type = input.value; field.default = { string: "", number: 0, boolean: false, list: [], object: {} }[field.type]; field.reducer = "replace"; delete field._defaultText; delete field.defaultError; change(); renderFields(); return; }
+      if (key === "default") { field._defaultText = input.value; try { field.default = field.type === "string" ? input.value : JSON.parse(input.value); delete field.defaultError; } catch { field.defaultError = "默认值不是合法 JSON"; } }
+      else field[key] = key === "input" ? input.checked : input.value;
+      change();
+    }));
+    $("#flow-primary").querySelectorAll("[data-delete-field]").forEach(button => button.onclick = () => { workflow.fields.splice(Number(button.dataset.deleteField), 1); change(); renderFields(); });
+  }
+
+  function renderDrawer() {
+    disposeEditor(); const panel = $("#flow-drawer"); if (!panel) return;
+    panel.hidden = !drawer; if (!drawer) return;
+    let title = "流程设置", body = "";
+    if (drawer.type === "node") {
+      const node = workflow.nodes.find(node => node.id === drawer.id); if (!node) { drawer = null; panel.hidden = true; return; }
+      title = node.name;
+      body = `<div class="drawer-tabs"><button id="node-config-tab" class="${drawer.code ? "" : "selected"}">配置</button><button id="node-code-tab" class="${drawer.code ? "selected" : ""}">代码</button></div>${drawer.code ? `<div class="code-note">${node.type === "python" ? "编辑函数体，state 是当前共享数据；返回要更新的字段。" : "以下代码由节点配置生成，与实际执行一致。"}</div><div id="node-code-editor" class="python-editor"></div>` : `<div class="form-field"><label>节点名称</label><input id="node-name" value="${e(node.name)}"></div><div class="form-field"><label>节点类型</label><select id="node-type">${Object.entries(NODE_TYPES).map(([id, label]) => `<option value="${id}" ${node.type === id ? "selected" : ""}>${label}</option>`).join("")}</select></div>${node.type === "agent" ? `<div class="form-field"><label>外部 Agent</label><select id="node-agent"><option value="">请选择已接入的 Agent</option>${agentOptions(node.agentId)}</select></div><div class="form-field"><label>提示词</label><textarea id="node-prompt" rows="7">${e(node.prompt || "")}</textarea><div class="help">用 {{字段名}} 引用 State，例如 {{input}}。</div></div><div class="form-field"><label>读取字段</label><div class="field-checks">${workflow.fields.map(field => `<label><input type="checkbox" data-node-input="${e(field.name)}" ${(node.inputFields || []).includes(field.name) ? "checked" : ""}>${e(field.name)}</label>`).join("")}</div></div>` : ""}${["agent", "approval"].includes(node.type) ? `<div class="form-field"><label>结果写入</label><select id="node-output">${stateOptions(node.outputField)}</select></div>` : ""}${node.type === "python" ? '<p class="code-note">打开“代码”编辑本机执行的 Python 函数体。</p>' : ""}${node.type === "set" ? `<div class="form-field"><label>写入 State（JSON 对象）</label><textarea id="node-updates" rows="8">${e(node._updatesText ?? JSON.stringify(node.updates || {}, null, 2))}</textarea></div>` : ""}${node.type === "approval" ? `<div class="form-field"><label>确认问题</label><textarea id="node-question" rows="3">${e(node.question || "")}</textarea></div><div class="form-field"><label>选项，每行一个</label><textarea id="node-options" rows="4">${e((node.options || []).join("\n"))}</textarea></div>` : ""}${node.type === "condition" ? '<p class="code-note">点击连线设置判断条件，并保留一条“否则”连线。</p>' : ""}<button class="button danger" id="delete-node">删除节点</button>`}`;
+    } else if (drawer.type === "edge") {
+      const edge = drawer.edge; title = "连接步骤";
+      const options = (current, source) => [source ? { id: "__start__", name: "开始" } : { id: "__end__", name: "结束" }, ...workflow.nodes].map(node => `<option value="${e(node.id)}" ${node.id === current ? "selected" : ""}>${e(node.name)}</option>`).join("");
+      body = `<div class="form-field"><label>从</label><select id="edge-source">${options(edge.source, true)}</select></div><div class="form-field"><label>到</label><select id="edge-target">${options(edge.target, false)}</select></div><label class="checkbox-label"><input type="checkbox" id="edge-conditional" ${edge.condition ? "checked" : ""}>满足条件才走这条连线</label>${edge.condition ? `<div class="form-field"><label>判断字段</label><select id="edge-field">${stateOptions(edge.condition.field)}</select></div><div class="form-field"><label>比较方式</label><select id="edge-op">${Object.entries(OPERATORS).map(([id, name]) => `<option value="${id}" ${edge.condition.op === id ? "selected" : ""}>${name}</option>`).join("")}</select></div><div class="form-field"><label>比较值</label><input id="edge-value" value="${e(typeof edge.condition.value === "string" ? edge.condition.value : JSON.stringify(edge.condition.value))}" ${edge.condition.op === "truthy" ? "disabled" : ""}><div class="help">true / false 表示是或否，数字按数值比较。</div></div>` : '<p class="code-note">有其他条件连线时，这条表示“否则”；没有条件时直接执行下一步。</p>'}<button class="button ${drawer.fresh ? "primary" : "danger"}" id="edge-action">${drawer.fresh ? "添加连线" : "删除连线"}</button>`;
+    } else if (drawer.type === "source") { title = "LangGraph 代码"; body = '<p class="code-note">这份源码由流程生成，运行器直接编译执行。</p><div id="full-code-editor" class="python-editor full-code"></div>'; }
+    else if (drawer.type === "run") { title = "运行工作流"; body = `<div class="form-field"><label>工作目录</label><div class="input-action"><input id="flow-run-cwd" value="${e(workflow.cwd || "")}" placeholder="选择工作目录"><button class="button" id="flow-run-folder">浏览</button></div></div>${workflow.fields.filter(field => (field.input ?? (field.name === "input"))).map(field => `<div class="form-field"><label>${e(field.name)} <span class="small-note">${e(field.description || FIELD_TYPES[field.type])}</span></label><textarea data-run-field="${e(field.name)}" rows="4">${e(field.type === "string" ? field.default : JSON.stringify(field.default))}</textarea></div>`).join("")}<button class="button primary" id="start-flow-run">启用并运行</button><p class="code-note">调用外部 Agent 的节点使用其本机模型额度。</p>`; }
+    else if (drawer.type === "run-detail") { title = "执行详情"; body = `<div id="flow-run-detail">${runDetailMarkup()}</div>`; }
+    else { title = "流程设置"; body = `<div class="form-field"><label>流程说明</label><textarea id="workflow-description" rows="5" placeholder="调度 Agent 会根据这段说明选择流程">${e(workflow.description || "")}</textarea></div><div class="form-field"><label>默认工作目录</label><div class="input-action"><input id="workflow-cwd" value="${e(workflow.cwd || "")}"><button class="button" id="workflow-folder">浏览</button></div></div><div class="form-field"><label>最大执行步数</label><input id="workflow-limit" type="number" min="1" max="500" value="${workflow.recursionLimit}"><div class="help">限制循环次数，避免流程无限运行。</div></div><button class="button danger" id="delete-workflow">删除工作流</button>`; }
+    panel.innerHTML = `<div class="drawer-resizer" role="separator" aria-label="调整侧栏宽度"></div><div class="drawer-heading"><strong>${e(title)}</strong><button class="icon-button" id="close-flow-drawer" aria-label="关闭设置">×</button></div><div class="drawer-body">${body}</div>`;
+    $("#close-flow-drawer").onclick = () => { drawer = null; selected = null; renderDrawer(); drawGraph(); };
+    const resizer = panel.querySelector(".drawer-resizer"); resizer.onpointerdown = event => { resizer.setPointerCapture(event.pointerId); const start = event.clientX, width = panel.getBoundingClientRect().width; resizer.onpointermove = move => { panel.style.width = `${Math.max(300, Math.min($("#content").clientWidth * .75, width + start - move.clientX))}px`; }; resizer.onpointerup = () => { resizer.onpointermove = null; }; };
+    bindDrawer();
+  }
+  function makeEditor(parent, source, editable, onChange) {
+    codeEditor = new EditorView({ parent, state: EditorState.create({ doc: source, extensions: [python(), history(), lineNumbers(), syntaxHighlighting(defaultHighlightStyle), keymap.of([...defaultKeymap, ...historyKeymap]), EditorState.readOnly.of(!editable), EditorView.editable.of(editable), EditorView.lineWrapping, EditorView.theme({ "&": { fontSize: "14px" }, ".cm-content": { fontFamily: 'Consolas, "Microsoft YaHei", monospace' } }), EditorView.updateListener.of(update => { if (update.docChanged) onChange?.(update.state.doc.toString()); })] }) });
+  }
+  function bindDrawer() {
+    if (drawer.type === "node") {
+      const node = workflow.nodes.find(node => node.id === drawer.id);
+      $("#node-config-tab").onclick = () => { drawer.code = false; renderDrawer(); };
+      $("#node-code-tab").onclick = () => { drawer.code = true; renderDrawer(); };
+      if (drawer.code) { makeEditor($("#node-code-editor"), node.type === "python" ? node.code || "return {}" : nodeCode(node), node.type === "python", code => { node.code = code; change(); }); return; }
+      $("#node-name").oninput = () => { node.name = $("#node-name").value; change(); };
+      $("#node-type").oninput = () => { node.type = $("#node-type").value; node.code ||= 'return {"output": state.get("input", "")}'; node.updates ||= {}; node.options ||= ["继续", "取消"]; node.question ||= "是否继续？"; node.inputFields ||= []; node.outputField ||= workflow.fields[0]?.name; change(); renderDrawer(); };
+      if ($("#node-agent")) $("#node-agent").oninput = () => { node.agentId = $("#node-agent").value; change(); };
+      if ($("#node-prompt")) $("#node-prompt").oninput = () => { node.prompt = $("#node-prompt").value; change(); };
+      if ($("#node-output")) $("#node-output").oninput = () => { node.outputField = $("#node-output").value; change(); };
+      $("#flow-drawer").querySelectorAll("[data-node-input]").forEach(input => input.oninput = () => { node.inputFields = [...$("#flow-drawer").querySelectorAll("[data-node-input]:checked")].map(input => input.dataset.nodeInput); change(); });
+      if ($("#node-updates")) $("#node-updates").oninput = () => { node._updatesText = $("#node-updates").value; try { node.updates = JSON.parse(node._updatesText); delete node.updateError; } catch { node.updateError = true; } change(); };
+      if ($("#node-question")) $("#node-question").oninput = () => { node.question = $("#node-question").value; change(); };
+      if ($("#node-options")) $("#node-options").oninput = () => { node.options = $("#node-options").value.split("\n").filter(Boolean); change(); };
+      $("#delete-node").onclick = () => { workflow.nodes = workflow.nodes.filter(item => item.id !== node.id); workflow.edges = workflow.edges.filter(edge => edge.source !== node.id && edge.target !== node.id); drawer = null; selected = null; change(); renderDrawer(); };
+    } else if (drawer.type === "edge") {
+      const edge = drawer.edge;
+      const update = () => { edge.source = $("#edge-source").value; edge.target = $("#edge-target").value; if ($("#edge-conditional").checked) { let value = $("#edge-value")?.value ?? "true"; try { value = JSON.parse(value); } catch {} edge.condition = { field: $("#edge-field")?.value || workflow.fields[0]?.name, op: $("#edge-op")?.value || "eq", value }; } else delete edge.condition; if (!drawer.fresh) change(); };
+      $("#flow-drawer").querySelectorAll("input, select").forEach(input => input.oninput = () => { update(); if (["edge-conditional", "edge-op"].includes(input.id)) renderDrawer(); });
+      $("#edge-action").onclick = () => { update(); if (drawer.fresh) workflow.edges.push(edge); else workflow.edges = workflow.edges.filter(item => item.id !== edge.id); drawer = null; change(); renderDrawer(); };
+    } else if (drawer.type === "source") makeEditor($("#full-code-editor"), generateWorkflowCode(workflow), false);
+    else if (drawer.type === "settings") {
+      $("#workflow-description").oninput = () => { workflow.description = $("#workflow-description").value; change(); };
+      $("#workflow-cwd").oninput = () => { workflow.cwd = $("#workflow-cwd").value; change(); };
+      $("#workflow-limit").oninput = () => { workflow.recursionLimit = Number($("#workflow-limit").value); change(); };
+      $("#workflow-folder").onclick = () => act(async () => { const folder = await call("pickFolder"); if (folder) { $("#workflow-cwd").value = workflow.cwd = folder; change(); } });
+      $("#delete-workflow").onclick = () => act(async () => { if (!await call("confirm", { message: `删除工作流“${workflow.name}”？` })) return; await flush(); data = await call("deleteWorkflow", { revision: data.revision, id: selectedId }); localStorage.removeItem(localKey); dirty = false; renderOverview(); sidebar("workflows"); });
+    } else if (drawer.type === "run") {
+      $("#flow-run-folder").onclick = () => act(async () => { const folder = await call("pickFolder"); if (folder) $("#flow-run-cwd").value = folder; });
+      $("#start-flow-run").onclick = () => act(async () => {
+        const initialState = {}; for (const input of $("#flow-drawer").querySelectorAll("[data-run-field]")) { const field = workflow.fields.find(field => field.name === input.dataset.runField); initialState[field.name] = field.type === "string" ? input.value : JSON.parse(input.value); }
+        const cwd = $("#flow-run-cwd").value; await flush();
+        data = await call("saveWorkflow", { revision: data.revision, workflow, publish: true });
+        const result = await call("runWorkflow", { id: selectedId, cwd, input: typeof initialState.input === "string" && initialState.input || "运行此工作流", initialState });
+        drawer = null; tab = "runs"; renderWorkflow(); await nativeRefresh(); toast(`已排队，第 ${result.run} 轮`);
+      });
+    }
+  }
+  function runDetailMarkup() {
+    if (!runDetail) return '<p class="small-note">正在读取…</p>';
+    const names = { routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "执行失败", cancelled: "已停止" };
+    return `<div class="flow-run-state">${e(names[runDetail.status] || runDetail.status)}${runDetail.error ? `<p class="error">${e(runDetail.error)}</p>` : ""}</div><h3>State</h3><pre class="flow-json">${e(JSON.stringify(runDetail.state || {}, null, 2))}</pre><h3>节点记录</h3>${(runDetail.events || []).filter(event => ["node_start", "node_end", "graph_error"].includes(event.type)).map(event => `<div class="flow-event"><span>${e(event.node || "流程")}</span><span>${event.type === "node_start" ? "开始" : event.type === "node_end" ? "完成" : e(event.error)}</span></div>`).join("")}`;
+  }
+  function renderRuns() {
+    const runs = (data.runs || []).filter(run => run.workflowId === selectedId);
+    const names = { routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "执行失败", cancelled: "已停止" };
+    $("#flow-primary").innerHTML = `<div class="flow-runs">${runs.map(run => `<button class="history-row" data-flow-run="${e(run.id)}"><span class="history-card-top"><span class="history-name">${e(run.name)}</span><span class="state-text ${run.state === "done" ? "completed" : run.state === "failed" ? "failed" : "running"}">${names[run.state] || e(run.state)}</span></span><span class="history-result">${e(run.error || run.summary || "执行中…")}</span><span class="history-card-meta"><time>${e(new Date(run.createdAt).toLocaleString("zh-CN"))}</time><span>Autoloop #${run.autoloopRun || "—"}</span></span></button>`).join("") || '<div class="empty"><h2>尚无执行记录</h2><p>点击右上角运行，观察节点进度和 State。</p></div>'}</div>`;
+    $("#flow-primary").querySelectorAll("[data-flow-run]").forEach(button => button.onclick = () => act(async () => { activeRun = button.dataset.flowRun; runDetail = await call("workflowRun", { id: activeRun }); drawer = { type: "run-detail" }; renderDrawer(); }));
+  }
+  async function poll() {
+    if (loading || getView() !== "workflows" || !selectedId || dirty) return;
+    try {
+      const next = await call("getPlatform");
+      const changed = JSON.stringify(next.runs) !== JSON.stringify(data?.runs); data = next;
+      if (activeRun) runDetail = await call("workflowRun", { id: activeRun });
+      if (changed && tab === "runs") renderRuns();
+      if (activeRun && drawer?.type === "run-detail" && $("#flow-run-detail")) $("#flow-run-detail").innerHTML = runDetailMarkup();
+      if (activeRun && tab === "graph") drawGraph();
+    } catch { /* The connection banner is maintained by the main workspace poll. */ }
+  }
+  setInterval(poll, 1800);
+  return { mount, sidebar, flush, add: () => act(addWorkflow), known: view => knownViews.includes(view), dispose: disposeEditor, search: () => sidebar(getView()) };
+}

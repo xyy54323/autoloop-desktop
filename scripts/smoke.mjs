@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { createWorkflow } from "../shared/workflows.mjs";
+import { AGENT_CATALOG } from "../backend/external-agents.mjs";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 
@@ -40,6 +42,13 @@ const rules = {
   ],
 };
 await writeFile(ruleFile, JSON.stringify(rules));
+await mkdir(path.join(home, "desk"));
+const initialFlow = createWorkflow("", "code"); initialFlow.name = "本机处理";
+await writeFile(path.join(home, "desk/platform.json"), JSON.stringify({ version: 1,
+  agents: AGENT_CATALOG.map(item => ({ ...item, enabled: item.id === "dsh", installed: item.id === "dsh", version: item.id === "dsh" ? "0.2.2-test" : "", program: process.execPath, launch: { executable: process.execPath, args: [] }, access: "read", timeout: 30, model: "" })),
+  workflows: [{ id: initialFlow.id, draft: initialFlow, published: initialFlow }],
+  router: { mode: "ask", agentId: "dsh", instruction: "根据任务选择工作流" }
+}));
 const now = new Date().toISOString();
 let seq = 1;
 let paused = false;
@@ -219,6 +228,7 @@ try {
   const env = {
     ...process.env,
     AUTOLOOP_DESK_HOME: home,
+    AUTOLOOP_DESK_NO_SCAN: "1",
     AUTOLOOP_DESK_CORE: core,
   };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -331,7 +341,7 @@ try {
   );
   assert(await page.locator("#custom-schedule-label").isVisible());
   assert.equal(await page.locator("#task-cron").isVisible(), false);
-  await page.locator("#task-resume").check();
+  assert.equal(await page.locator("#task-resume").isVisible(), false);
   await page.locator("#save-task").click();
   await page.waitForFunction(
     () => document.querySelector("#dirty-indicator")?.hidden,
@@ -405,18 +415,82 @@ try {
   console.log("PASS result display and untrusted Markdown sanitization");
 
   await page.locator('[data-view="agents"]').click();
-  await page.locator("#new-agent").click();
-  await page.locator("#agent-name").fill("笔记助手");
-  await page.locator("#agent-timeout").fill("45");
-  await page.locator("#save-agent").click();
-  await page.waitForSelector('.agent-row:has-text("笔记助手")');
-  saved = JSON.parse(await readFile(ruleFile));
-  assert.equal(
-    Object.values(saved.agents).find((agent) => agent.name === "笔记助手")
-      .program,
-    "C:/test-only/harness.cmd",
-  );
-  console.log("PASS adding a second Harness role");
+  await page.waitForSelector(".external-item");
+  assert.equal(await page.locator(".external-item").count(), 3);
+  assert.equal(await page.locator("#add-item").isVisible(), false);
+  await page.locator('[data-expand-agent="dsh"]').click();
+  await page.locator("#external-timeout").fill("45");
+  await page.locator('[data-view="scheduler"]').click();
+  await page.waitForSelector("#router-mode");
+  let platform = JSON.parse(await readFile(path.join(home, "desk/platform.json")));
+  assert.equal(platform.agents.find(agent => agent.id === "dsh").timeout, 45);
+  await page.locator("#router-mode").selectOption("agent");
+  await page.locator("#router-agent").selectOption("dsh");
+  await page.locator("#router-instruction").fill("按说明选择工作流，不执行具体任务。");
+  await page.locator('[data-view="workflows"]').click();
+  await page.waitForSelector("#workflow-preset");
+  platform = JSON.parse(await readFile(path.join(home, "desk/platform.json")));
+  assert.equal(platform.router.mode, "agent");
+  assert.equal(platform.router.agentId, "dsh");
+  await page.locator("#workflow-preset").selectOption("code");
+  await page.locator("#create-from-preset").click();
+  await page.waitForSelector("#workflow-graph");
+  await page.locator("#workflow-name").fill("可视化验收");
+  await page.locator('[data-node="process"] rect').click();
+  await page.waitForSelector("#node-code-tab");
+  await page.locator("#node-code-tab").click();
+  await page.locator("#node-code-editor .cm-content").fill('return {"output": "界面验收完成"}');
+  await page.locator("#close-flow-drawer").click();
+  await page.locator('[data-flow-tab="state"]').click();
+  await page.locator("#add-state-field").click();
+  const field = page.locator('[data-field-row]').last();
+  await field.locator('[data-field="name"]').fill("count");
+  await field.locator('[data-field="type"]').selectOption("number");
+  await field.locator('[data-field="default"]').fill("3");
+  await page.locator('[data-flow-tab="graph"]').click();
+  const node = page.locator('[data-node="process"] rect');
+  const box = await node.boundingBox();
+  await page.mouse.move(box.x + 60, box.y + 35);
+  await page.mouse.down(); await page.mouse.move(box.x + 80, box.y + 90, { steps: 8 }); await page.mouse.up();
+  await page.locator("#flow-source").click();
+  assert((await page.locator("#full-code-editor .cm-content").innerText()).includes("StateGraph"));
+  await page.screenshot({ path: "artifacts/workflow-code.png" });
+  await page.locator("#close-flow-drawer").click();
+  await page.locator('[data-edge="process-end"] .edge-hit').click();
+  await page.locator("#edge-action").click();
+  assert.equal(await page.locator(".graph-edge").count(), 1);
+  const from = await page.locator('[data-out="process"]').boundingBox();
+  const to = await page.locator('[data-in="__end__"]').boundingBox();
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down(); await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 12 }); await page.mouse.up();
+  assert.equal(await page.locator(".graph-edge").count(), 2);
+  await page.locator("#add-edge").click();
+  await page.locator("#edge-conditional").check();
+  await page.locator("#edge-field").selectOption("count");
+  await page.locator("#edge-op").selectOption("gt");
+  await page.locator("#edge-value").fill("0");
+  await page.locator("#edge-action").click();
+  assert.equal(await page.locator(".graph-edge").count(), 3);
+  await page.locator("#publish-workflow").click();
+  await page.waitForFunction(() => document.querySelector(".flow-heading .state-text")?.textContent === "已有启用版本");
+  platform = JSON.parse(await readFile(path.join(home, "desk/platform.json")));
+  const tested = platform.workflows.find(item => item.draft.name === "可视化验收");
+  assert.equal(tested.published.fields.find(field => field.name === "count").default, 3);
+  assert.equal(tested.published.nodes[0].code, 'return {"output": "界面验收完成"}');
+  assert(tested.published.nodes[0].y > 100);
+  assert.equal(tested.published.edges.find(edge => edge.condition)?.condition.value, 0);
+  await page.screenshot({ path: "artifacts/workflow.png" });
+  await page.locator('[data-flow-tab="state"]').click();
+  await page.screenshot({ path: "artifacts/workflow-state.png" });
+  await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(880, 720));
+  await page.locator('[data-flow-tab="graph"]').click();
+  await page.locator("#flow-source").click();
+  assert(await page.locator("#full-code-editor").isVisible());
+  assert.equal(await page.evaluate(() => document.body.scrollWidth > window.innerWidth), false);
+  await page.screenshot({ path: "artifacts/workflow-narrow.png" });
+  await page.locator("#close-flow-drawer").click();
+  await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1240, 850));
+  console.log("PASS external Agent accordion, settings autosave, router selection, workflow creation/drag/State/Python/code/publish");
 
   await page.locator('[data-view="inbox"]').click();
   await page.waitForSelector('[data-card="1"]');
@@ -501,22 +575,14 @@ try {
   );
 
   await page.locator('[data-view="agents"]').click();
-  await page.locator("#new-agent").click();
-  await page.locator("#agent-name").fill("自动保存助手");
-  await page.waitForFunction(
-    () => document.querySelector("#save-state")?.textContent === "已自动保存",
-  );
-  await page.locator("#agent-timeout").fill("50");
+  await page.waitForSelector('[data-expand-agent="dsh"]');
+  if (!(await page.locator("#external-timeout").count())) await page.locator('[data-expand-agent="dsh"]').click();
+  await page.locator("#external-timeout").fill("50");
   await page.locator('[data-view="history"]').click();
   await page.waitForSelector(".history-row");
-  assert.equal(
-    Object.values(JSON.parse(await readFile(ruleFile)).agents).find(
-      (agent) => agent.name === "自动保存助手",
-    ).timeout,
-    50,
-  );
+  assert.equal(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).agents.find(agent => agent.id === "dsh").timeout, 50);
   assert.equal(await desktop.evaluate(() => globalThis.draftConfirmCount), 0);
-  console.log("PASS automatic agent saving and navigation flush");
+  console.log("PASS external Agent automatic saving and navigation flush");
 
   await page.locator('[data-view="tasks"]').click();
   await page.locator("#add-item").click();

@@ -1,0 +1,81 @@
+import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createServer } from "node:net";
+import { tmpdir, homedir } from "node:os";
+import path from "node:path";
+import assert from "node:assert/strict";
+import { DeskService } from "../backend/service.mjs";
+import { createWorkflow } from "../shared/workflows.mjs";
+const exec = promisify(execFile);
+const home = await mkdtemp(path.join(tmpdir(), "autoloop-native-flow-"));
+const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
+const cli = path.join(core, "bin/agent-autoloop.ts");
+const env = { ...process.env, AGENT_AUTOLOOP_HOME: home, NO_COLOR: "1" };
+delete env.ELECTRON_RUN_AS_NODE;
+let child, logs = "";
+const closedPort = createServer();
+await new Promise(resolve => closedPort.listen(0, "127.0.0.1", resolve));
+const port = closedPort.address().port; await new Promise(resolve => closedPort.close(resolve));
+async function until(read, predicate, label, timeout = 60000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) { const value = await read().catch(() => null); if (value && predicate(value)) return value; await new Promise(resolve => setTimeout(resolve, 300)); }
+  throw new Error(`等待${label}超时\n${logs.slice(-6000)}`);
+}
+try {
+  await exec(process.execPath, [cli, "init", "--command", "node --version", "--no-service", "--port", String(port)], { env, windowsHide: true, timeout: 30000 });
+  const configFile = path.join(home, "config.json"), rulesFile = path.join(home, "rules.json");
+  const config = JSON.parse(await readFile(configFile)); config.channels = {};
+  const rules = JSON.parse(await readFile(rulesFile)); rules.channels = {}; rules.rules = [];
+  await writeFile(configFile, JSON.stringify(config)); await writeFile(rulesFile, JSON.stringify(rules));
+  const desk = new DeskService({ home, root: core, node: process.execPath });
+  const workflow = createWorkflow("", "code"); workflow.name = "原生调度验收";
+  workflow.nodes[0].code = 'from pathlib import Path\np = Path("executions.txt")\np.write_text(p.read_text() + "x" if p.exists() else "x")\nreturn {"output": state["input"].strip()}';
+  workflow.fields.push({ name: "approved", type: "boolean", default: false, reducer: "replace" });
+  workflow.nodes.push({ id: "confirm", name: "人工确认", type: "approval", question: "原生流程是否继续？", options: ["继续", "取消"], outputField: "approved", x: 550, y: 90 }, { id: "finish", name: "完成", type: "python", code: 'return {"output": "原生调度与审批已完成" if state["approved"] else "已取消"}', x: 800, y: 90 });
+  workflow.edges = [{ source: "__start__", target: "process" }, { source: "process", target: "confirm" }, { source: "confirm", target: "finish" }, { source: "finish", target: "__end__" }].map((edge, i) => ({ ...edge, id: String(i) }));
+  await desk.saveWorkflow({ workflow, publish: true });
+  child = spawn(process.execPath, [cli, "up"], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { logs = (logs + chunk).slice(-12000); });
+  await until(() => desk.snapshot(), value => Boolean(value.state), "隔离调度器启动");
+  await desk.runWorkflow({ id: workflow.id, cwd: home, initialState: { input: "原生调用" } });
+  const waiting = await until(() => desk.snapshot(), value => value.state?.cards.some(card => card.title === "原生流程是否继续？"), "LangGraph 人工确认卡片");
+  const card = waiting.state.cards.find(card => card.title === "原生流程是否继续？");
+  assert.equal((await readFile(path.join(home, "executions.txt"), "utf8")), "x");
+  await desk.answer({ id: card.id, choice: 0 });
+  const complete = await until(() => desk.getPlatform(), value => value.runs.some(run => run.state === "done"), "LangGraph 恢复完成");
+  assert.equal(complete.runs[0].summary, "原生调度与审批已完成");
+  assert.equal((await readFile(path.join(home, "executions.txt"), "utf8")), "x");
+  assert(complete.runs[0].autoloopRun > 0);
+  await until(() => desk.snapshot(), value => value.state?.runs.some(run => run.summary?.includes("原生调度与审批已完成")), "原生运行结果");
+  console.log("PASS actual Autoloop queue → local bridge → LangGraph → native approval card → checkpoint resume → actual run result; no model calls");
+  const current = await desk.configuration();
+  await desk.saveTask({ revision: current.revision, name: "人工分配验收", agent: Object.keys(current.rules.agents)[0], cwd: home, prompt: "请先选择流程", workflowId: "auto", schedule: "manual" });
+  await desk.taskAction({ name: "人工分配验收", action: "run" });
+  const routed = await until(() => desk.snapshot(), value => value.state?.cards.some(card => card.title === "选择工作流"), "原生人工分配卡片");
+  const routeCard = routed.state.cards.find(card => card.title === "选择工作流");
+  assert.equal(routeCard.options.length, 2);
+  await desk.answer({ id: routeCard.id, choice: 1 });
+  await until(() => desk.getPlatform(), value => value.runs.some(run => run.state === "cancelled" && run.summary === "已取消本次工作流分配"), "取消人工分配");
+  console.log("PASS native manual routing with one candidate and cancellation");
+  workflow.nodes = [{ id: "long_step", name: "可停止步骤", type: "python", code: 'import time\ntime.sleep(60)\nreturn {"output": "不应完成"}' }];
+  workflow.edges = [{ id: "long-start", source: "__start__", target: "long_step" }, { id: "long-end", source: "long_step", target: "__end__" }];
+  await desk.saveWorkflow({ workflow, publish: true });
+  await desk.runWorkflow({ id: workflow.id, cwd: home });
+  const running = await until(() => desk.getPlatform(), value => value.runs.some(run => run.state === "running" && run.node === "long_step"), "可停止的运行");
+  const run = running.runs.find(run => run.state === "running");
+  await desk.stop({ id: run.autoloopRun });
+  assert.equal((await desk.getPlatform()).runs.find(item => item.id === run.id).state, "cancelled");
+  console.log("PASS stopping the actual native process tree also marks the workflow stopped");
+} finally {
+  if (child && child.exitCode === null) {
+    const exited = new Promise(resolve => child.once("exit", resolve));
+    if (process.platform === "win32") await exec(path.join(process.env.SystemRoot || "C:/Windows", "System32/taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }).catch(() => {});
+    else child.kill("SIGTERM");
+    await exited;
+  }
+  // This directory was freshly created for this process, never the user's real home.
+  assert(path.resolve(home).startsWith(path.resolve(tmpdir()) + path.sep));
+  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+}

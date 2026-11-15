@@ -1,34 +1,53 @@
 # Autoloop
 
-本地 Electron 桌面工作区。通过表单管理 Agent Autoloop 的任务、DeepSeek Harness 智能体、人工确认和运行记录。
+本地 Electron 工作区：Autoloop 负责触发与排队，调度 Agent 负责选择工作流，LangGraph 执行工作流节点。
 
-## 启动
+## 怎么用
+
+1. 打开「外部 Agent」，点击「重新检测」。Claude Code、Codex、DeepSeek Harness 放在同一个列表里，点击展开设置，按需接入。模型与登录沿用各自的本机配置。
+2. 打开「工作流」，选择模板创建流程。点击图上的节点配置步骤，拖动节点调整位置，从右侧圆点连到下一节点的左侧圆点；也可用「添加连线」。点击连线可以设置条件。
+3. 「State 字段」配置步骤间传递的数据。默认 `input` 是任务内容、`output` 是结果、`messages` 是处理记录；列表可追加，对象可合并，其余字段默认覆盖。勾选「启动输入」后，运行前可填写该字段。
+4. 点击节点侧栏的「代码」查看实际逻辑；Python 节点的函数体可以直接编辑。顶部「代码」显示整份生成的 LangGraph 源码。
+5. 草稿自动保存。检查完成后点击「启用流程」，执行使用启用版本；继续编辑草稿不影响已启用版本或正在执行的运行快照。
+6. 点击「运行」，选择工作目录并填写输入。在「执行记录」查看结果、State 和节点事件；需要人工确认时，在左侧「待确认」回答，流程会从保存的进度继续。
+7. 需要定时执行时，新建「任务」，选择工作流和时间。选择「按调度设置选择」时，在「调度设置」指定人工选择或某个已接入的调度 Agent。调度 Agent 只能返回已启用工作流的编号。
+
+提供单步 Agent、生成后检查、人工确认和纯 Python 四个模板。支持 Agent、Python、更新数据、条件分支、人工确认五类节点。条件按连线顺序判断，命中第一条后执行；有条件的节点必须保留一条无条件的「否则」连线。多条普通连线会并行执行；并行节点同时更新同一字段时，应使用合适的 reducer。
+
+原有直接调用 Harness 的任务仍可使用。工作流任务每次触发开启一次新的流程执行，人工确认后的恢复自动使用原 checkpoint，不需要勾选「沿用上一次会话」。
+
+## 启动与依赖
+
+本机可双击桌面 Autoloop 快捷方式或目录内 `启动 Autoloop.cmd`。关闭桌面窗口后，独立的 Autoloop 服务继续处理已有定时任务。
+
+开发启动：
 
 ```powershell
 npm ci
-npm exec install-electron
 npm run build
 npm start
 ```
 
-前提：Node.js 24、已安装并启动 Agent Autoloop，且已有一个可用的 DeepSeek Harness 接口。本机安装配置位于 `%USERPROFILE%\.agent-autoloop`。程序使用独立的 Electron 主进程访问本机调度 API，不对外提供 Web 服务。
+需要 Node.js 24、已安装并启动的 Agent Autoloop、Python 3.13，以及 `runtime/requirements.txt` 中的依赖。本机已在 `F:\env\agent-autoloop` 配好独立 Python 环境，可用下面的命令补装依赖：
 
-## 功能
+```powershell
+F:\tool\uv\uv.exe pip install --python F:\env\agent-autoloop\Scripts\python.exe -r runtime/requirements.txt
+```
 
-- 创建任务，选择工作目录和智能体；手动、每天、每周、每月或每小时执行。直接选择星期、日期和时间，Cron 收入默认折叠的高级设置。
-- 立即运行、暂停、恢复、停止；在页面中回答待确认事项。
-- 添加使用同一本机 Harness 安装的执行角色，配置只读或工作目录可写权限。
-- 查看历史、执行结果、Token 用量与原始时间线；支持加载较早记录。
-- 修改配置前调用 Autoloop 原生校验器，备份后原子替换；拒绝覆盖并发修改。
-- 表单自动保存，切页和关闭不弹丢弃确认。未填写完整的内容保存为本地草稿，刷新或关闭重开可恢复；完整有效的内容自动写入正式配置。
+其他安装位置可通过 `AUTOLOOP_DESK_PYTHON` 指定 Python 可执行文件。`AUTOLOOP_DESK_HOME` 指定本地数据目录，`AUTOLOOP_DESK_CORE` 指定 Autoloop 程序目录。程序默认使用 `%USERPROFILE%\.agent-autoloop`，只通过 Electron 主进程访问本机 API，不提供对外 Web 服务。
 
-模型和授权由 Harness 自身配置。本项目不新增模型凭据，不接入 LangGraph。智能体名称用于区分执行配置，具体角色与工作说明写在任务内容中。
+Agent 节点使用本机 CLI 的权限与模型额度；检测到安装不等于已登录。Python 节点以当前本机用户权限执行所编辑的代码。这里不管理或复制模型凭据，也不提供 Python 操作系统沙箱。
 
-## 技术
+## 技术与数据
 
-Electron + HTML/CSS/JavaScript + CodeMirror 6。布局参考 Typora 的侧栏和居中文档编辑区，使用自有样式及图标。Typora 在 Windows/Linux 使用 Electron，公开致谢中列出 CodeMirror：[官方说明](https://support.typora.io/What%27s-New-0.9.66/)、[致谢](https://support.typora.io/Acknowledgement/)。
+Electron + HTML/CSS/JavaScript + CodeMirror 6，保留浅灰侧栏和文档编辑风格。工作流图使用 SVG，右侧代码由实际执行的同一份生成器产生；运行层使用 LangGraph、SQLite checkpoint。Autoloop 原调度核心保持独立。
 
-Autoloop 作为独立调度底座运行，源码保留在相邻仓库。精简仅针对启用的功能，不删除调度核心、历史记录和恢复机制。`npm run slim` 可移除已识别的安装演示规则并将演示的两分钟 Harness 超时恢复为三十分钟。
+- `backend/`：本机配置、Agent 检测、原生调度 API、工作流保存和桥接。
+- `shared/workflows.mjs`：工作流数据、校验和 Python 代码生成。
+- `runtime/`：LangGraph 执行、checkpoint、人工确认与外部 CLI 调用。
+- `src/platform-ui.js`：Agent 接入、调度设置、流程画布、State 和代码抽屉。
+
+本地工作流配置在 `.agent-autoloop/desk/platform.json`，运行快照、节点事件和 checkpoint 在 `.agent-autoloop/desk/runs/`，配置备份在 `.agent-autoloop/desk/backups/`。保存使用版本检查和原子替换；不覆盖其他窗口的修改。未完成输入会保留本地草稿，不弹丢弃确认。原生任务仍保存在 Autoloop 的 `rules.json` 中。
 
 ## 检查
 
@@ -36,8 +55,9 @@ Autoloop 作为独立调度底座运行，源码保留在相邻仓库。精简�
 npm test
 npm run build
 npm run test:ui
+npm run test:runtime
 ```
 
-界面测试使用隔离的临时配置和模拟调度接口，不调用模型或改动真实用户任务。端到端产物在忽略的 `artifacts/` 中。检测到本机 Autoloop 时，服务测试额外调用其真实配置校验器。
+单元与集成测试覆盖真实 LangGraph、条件分支、人工确认与并行确认的独立恢复、CLI 协议和用量、启用版本保护、调度白名单。Electron 测试使用隔离配置和模拟调度接口；runtime 检查会启动临时 Autoloop，验证排队、原生确认卡片、checkpoint 恢复和停止进程树。测试不调用模型，不改真实业务任务。
 
-`AUTOLOOP_DESK_HOME` 和 `AUTOLOOP_DESK_CORE` 仅用于隔离测试或自定义本地安装。配置文件、密钥、数据库、日志、截图和本地交接文档不提交。
+配置、凭据、数据库、日志、截图、Python 环境和本地产品/交接文档不提交。测试产物在忽略的 `artifacts/` 目录。

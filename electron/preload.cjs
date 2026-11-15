@@ -13,6 +13,7 @@ const allowed = new Set([
   "pickFolder",
   "confirm",
   "openFolder",
+  "getPlatform", "scanAgents", "saveExternal", "saveRouter", "saveWorkflow", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus", "pickAgent",
 ]);
 contextBridge.exposeInMainWorld("desk", {
   async call(method, input) {

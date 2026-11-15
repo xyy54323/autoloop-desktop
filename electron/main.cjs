@@ -36,6 +36,7 @@ else {
           ? { root: process.env.AUTOLOOP_DESK_CORE }
           : {}),
       });
+      const discovery = process.env.AUTOLOOP_DESK_NO_SCAN === "1" ? Promise.resolve() : service.scanAgents().catch(error => console.error("Agent 检测失败：", error.message));
       Menu.setApplicationMenu(
         Menu.buildFromTemplate([
           {
@@ -97,6 +98,7 @@ else {
             "resolve",
             "stop",
             "runDetails",
+            "getPlatform", "scanAgents", "saveExternal", "saveRouter", "saveWorkflow", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus",
           ];
           if (method === "pickFolder") {
             const result = await dialog.showOpenDialog(window, {
@@ -107,6 +109,10 @@ else {
               ok: true,
               data: result.canceled ? null : result.filePaths[0],
             };
+          }
+          if (method === "pickAgent") {
+            const result = await dialog.showOpenDialog(window, { title: "选择本机 Agent CLI", properties: ["openFile"], filters: [{ name: "Agent CLI", extensions: ["exe", "cmd", "ps1", "js", "cjs", "mjs"] }] });
+            return { ok: true, data: result.canceled ? null : result.filePaths[0] };
           }
           if (method === "confirm") {
             const result = await dialog.showMessageBox(window, {
@@ -125,6 +131,7 @@ else {
             return { ok: true, data: null };
           }
           if (!methods.includes(method)) throw new Error("未知操作。");
+          if (method === "getPlatform") await discovery;
           const data = await service[method](
             method === "snapshot" ? input.before : input,
           );
