@@ -221,7 +221,9 @@ try {
       "调度服务已连接",
   );
   assert.equal(
-    await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()),
+    await desktop.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()[0].isVisible(),
+    ),
     true,
   );
   assert.equal(await page.evaluate(() => typeof require), "undefined");
@@ -234,6 +236,30 @@ try {
   console.log("PASS initial window, isolated bridge, live task editor");
 
   await page.locator("#add-item").click();
+  await page.locator(".cm-content").click({ position: { x: 4, y: 12 } });
+  await page.waitForSelector(".cm-cursor");
+  const editorMetrics = await page.evaluate(() => {
+    const line = document.querySelector(".cm-line");
+    const content = document.querySelector(".cm-content");
+    return {
+      lineHeight: parseFloat(getComputedStyle(line).lineHeight),
+      lineBox: line.getBoundingClientRect().height,
+      fontSize: parseFloat(getComputedStyle(content).fontSize),
+      fontFamily: getComputedStyle(content).fontFamily,
+    };
+  });
+  assert(
+    editorMetrics.lineBox <= editorMetrics.lineHeight * 1.2,
+    "empty placeholder must not stretch the caret line",
+  );
+  assert(editorMetrics.fontSize >= 18);
+  assert(editorMetrics.fontFamily.includes("Microsoft YaHei"));
+  await page.screenshot({ path: "artifacts/cursor.png" });
+  await page.keyboard.insertText("整理中文笔记");
+  await page.keyboard.press("Enter");
+  await page.keyboard.insertText("输出摘要");
+  assert.equal(await page.locator(".cm-line").count(), 2);
+  console.log("PASS empty editor cursor height, Chinese input and line breaks");
   await page.locator("#task-name").fill("界面验收");
   await page.locator("#task-cwd").fill(home);
   await page.locator("#task-schedule").selectOption("daily");
@@ -270,6 +296,25 @@ try {
   );
 
   await page.locator('[data-view="history"]').click();
+  const historyMetrics = await page
+    .locator(".history-row")
+    .first()
+    .evaluate((element) => ({
+      height: element.getBoundingClientRect().height,
+      border: getComputedStyle(element).borderTopWidth,
+      titleSize: parseFloat(
+        getComputedStyle(element.querySelector(".history-name")).fontSize,
+      ),
+      resultSize: parseFloat(
+        getComputedStyle(element.querySelector(".history-result")).fontSize,
+      ),
+    }));
+  assert(
+    historyMetrics.height >= 100 && parseFloat(historyMetrics.border) >= 0.5,
+    JSON.stringify(historyMetrics),
+  );
+  assert(historyMetrics.titleSize >= 17 && historyMetrics.resultSize >= 15);
+  await page.screenshot({ path: "artifacts/history-cards.png" });
   await page.locator('[data-run="3"]').click();
   await page.waitForFunction(() =>
     document.querySelector("#record-output")?.textContent.includes("整理结果"),

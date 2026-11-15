@@ -1,5 +1,10 @@
 import { EditorState } from "@codemirror/state";
-import { EditorView, keymap, placeholder } from "@codemirror/view";
+import {
+  EditorView,
+  drawSelection,
+  keymap,
+  placeholder,
+} from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import {
@@ -71,8 +76,13 @@ const stateLabel = (run) =>
     nothing: "无需处理",
     cancelled: "已停止",
   })[run.state] ?? run.state;
-const stateClass = (run) =>
-  active(run) ? "running" : run.error ? "failed" : "";
+const stateClass = (run) => {
+  if (run.state === "claimed") return "running";
+  if (run.state === "queued" || run.state === "unknown") return "waiting";
+  if (run.state === "cancelled") return "stopped";
+  if (run.error) return "failed";
+  return run.state === "done" ? "completed" : "stopped";
+};
 const date = (value) =>
   value
     ? new Date(value).toLocaleString("zh-CN", {
@@ -302,9 +312,8 @@ function renderTask() {
           ...historyKeymap,
         ]),
         EditorView.lineWrapping,
-        placeholder(
-          "写下要完成的事。\n\n例如：阅读这个文件夹中的笔记，整理一份摘要。\n标出需要我确认的问题，并给出下一步建议。",
-        ),
+        drawSelection(),
+        placeholder("写下任务目标、步骤和输出要求…"),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) setDirty();
         }),
@@ -314,11 +323,15 @@ function renderTask() {
           "aria-multiline": "true",
         }),
         EditorView.theme({
-          "&": { fontSize: "15px" },
+          "&": { fontSize: "18px", fontFamily: "var(--ui)" },
           ".cm-content": {
-            fontFamily: '"Segoe UI", "Microsoft YaHei UI", sans-serif',
+            fontFamily: "inherit",
           },
-          ".cm-scroller": { overflow: "visible" },
+          ".cm-scroller": {
+            overflow: "visible",
+            fontFamily: "inherit",
+            lineHeight: "1.8",
+          },
         }),
       ],
     }),
@@ -509,7 +522,7 @@ function renderHistory() {
   $("#toolbar-actions").innerHTML = "";
   $("#status-left").textContent = `已加载 ${runs.length} 条记录`;
   $("#content").innerHTML =
-    `<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div><div class="history-summary"><span>今日完成 <strong>${spending?.rounds ?? 0}</strong>轮</span><span><strong>${number(spending?.tokens)}</strong>Token</span><span>${spending?.missingCost ? "费用未上报" : spending?.cost ? `$${spending.cost.toFixed(4)}` : ""}</span></div>${runs.length ? runs.map((run) => `<button class="history-row" data-run="${run.id}"><span class="history-date">${escape(date(run.createdAt)).replace(" ", "<br>")}</span><span><div class="history-name">${escape(run.rule)}</div><div class="history-result">${escape(run.summary || run.error || "等待执行结果")}</div><div class="history-id">#${run.id} · ${escape(db.agents.find((agent) => agent.id === run.agent)?.name || run.agent)}</div></span><span class="state-text ${stateClass(run)}">${escape(stateLabel(run))}</span></button>`).join("") : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`;
+    `<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div><div class="history-summary"><span>今日完成 <strong>${spending?.rounds ?? 0}</strong>轮</span><span><strong>${number(spending?.tokens)}</strong>Token</span><span>${spending?.missingCost ? "费用未上报" : spending?.cost ? `$${spending.cost.toFixed(4)}` : ""}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => `<button class="history-row" data-run="${run.id}"><span class="history-card-top"><span class="history-name">${escape(run.rule)}</span><span class="state-text ${stateClass(run)}">${escape(stateLabel(run))}</span></span><span class="history-result">${escape(run.summary || run.error || "等待执行结果")}</span><span class="history-card-meta"><span>#${run.id}</span><span>${icon("agent")}${escape(db.agents.find((agent) => agent.id === run.agent)?.name || run.agent)}</span><time datetime="${escape(run.createdAt)}">${icon("clock")}${escape(date(run.createdAt))}</time><span class="history-open">查看详情${icon("chevron")}</span></span></button>`).join("")}</div>` : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`;
   bindRunButtons($("#content"));
   if ($("#load-more"))
     $("#load-more").onclick = () =>
