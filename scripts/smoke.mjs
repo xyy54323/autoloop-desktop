@@ -1,0 +1,363 @@
+import { _electron as electron } from "playwright";
+import { createServer } from "node:http";
+import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { tmpdir, homedir } from "node:os";
+import path from "node:path";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+
+// Exercise the real Electron bridge and actual rule validation using an isolated scheduler.
+const home = await mkdtemp(path.join(tmpdir(), "autoloop-desk-ui-"));
+await mkdir("artifacts", { recursive: true });
+const core =
+  process.env.AUTOLOOP_DESK_CORE ?? path.join(homedir(), ".agent-autoloop/app");
+const ruleFile = path.join(home, "rules.json");
+const demoPrompt =
+  "# 每日整理\n\n阅读工作目录中的 Markdown 笔记，整理今天的工作摘要。\n\n## 输出要求\n\n- 按主题归类，保留原始文件链接。\n- 提炼待办事项与需要确认的问题。\n- 输出中文，保持简洁。";
+const rules = {
+  timezone: "Asia/Shanghai",
+  sources: { local: { name: "本机" } },
+  channels: {},
+  agents: {
+    dsh: {
+      name: "DeepSeek Harness",
+      worker: "ui-test",
+      use: "dsh",
+      program: "C:/test-only/harness.cmd",
+      access: "read",
+      timeout: 30,
+    },
+  },
+  rules: [
+    {
+      name: "每日笔记整理",
+      when: { cron: "0 9 * * *" },
+      to: "dsh",
+      cwd: home,
+      prompt: demoPrompt,
+    },
+  ],
+};
+await writeFile(ruleFile, JSON.stringify(rules));
+const now = new Date().toISOString();
+let seq = 1;
+let paused = false;
+let nextRunId = 3;
+let cards = [
+  {
+    id: 1,
+    kind: "ask",
+    state: "open",
+    title: "摘要保存为什么格式？",
+    text: "内容已整理完成，请选择交付格式。",
+    options: ["Markdown", "纯文本"],
+    recommend: 0,
+    rule: "每日笔记整理",
+    createdAt: now,
+  },
+];
+const runs = [
+  {
+    id: 2,
+    rule: "每日笔记整理",
+    agent: "dsh",
+    state: "done",
+    createdAt: now,
+    summary: "已整理 8 篇笔记，提炼 3 项待办。",
+    error: "",
+    attempts: 0,
+  },
+  {
+    id: 1,
+    rule: "历史任务",
+    agent: "dsh",
+    state: "done",
+    createdAt: now,
+    summary: '<img src=x onerror="window.pwned=1">',
+    error: "",
+    attempts: 0,
+  },
+];
+const calls = [];
+async function state() {
+  const current = JSON.parse(await readFile(ruleFile, "utf8"));
+  return {
+    seq,
+    now,
+    timezone: "Asia/Shanghai",
+    cards,
+    recentCards: [],
+    runs,
+    nextBefore: null,
+    hasMore: false,
+    totals: { running: 0, queued: 0, attention: cards.length },
+    spending: {
+      today: {
+        rounds: 2,
+        tokens: 15200,
+        cached: 9000,
+        cost: 0,
+        missingCost: 2,
+      },
+    },
+    lines: current.rules.map((rule) => ({
+      name: rule.name,
+      paused: paused ? { reason: "test" } : null,
+      next: rule.when.cron ? now : null,
+    })),
+    agents: Object.entries(current.agents).map(([id, agent]) => ({
+      id,
+      name: agent.name,
+      online: true,
+    })),
+  };
+}
+const server = createServer(async (request, response) => {
+  response.setHeader("Content-Type", "application/json");
+  if (request.headers.authorization !== "Bearer ui-fixture-secret") {
+    response.writeHead(401);
+    return response.end("{}");
+  }
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {};
+  const url = new URL(request.url, "http://127.0.0.1");
+  calls.push({
+    method: request.method,
+    path: decodeURIComponent(url.pathname),
+    body,
+  });
+  try {
+    if (url.pathname === "/v1/state")
+      return response.end(JSON.stringify(await state()));
+    if (/\/why$/.test(url.pathname))
+      return response.end(
+        JSON.stringify([{ type: "finished", at: now, summary: "执行完成" }]),
+      );
+    if (/\/answer$/.test(url.pathname)) {
+      cards = [];
+      seq++;
+      return response.end("{}");
+    }
+    if (/\/resolve$/.test(url.pathname)) {
+      cards = [];
+      seq++;
+      return response.end("{}");
+    }
+    if (/\/pause$/.test(url.pathname)) {
+      paused = true;
+      seq++;
+      return response.end("{}");
+    }
+    if (/\/resume$/.test(url.pathname)) {
+      paused = false;
+      seq++;
+      return response.end("{}");
+    }
+    if (/\/run$/.test(url.pathname)) {
+      const name = decodeURIComponent(url.pathname.split("/")[3]);
+      const id = nextRunId++;
+      runs.unshift({
+        id,
+        rule: name,
+        agent: "dsh",
+        state: "done",
+        createdAt: now,
+        summary: "摘要已生成。",
+        attempts: 0,
+      });
+      seq++;
+      await mkdir(path.join(home, "worker/runs", `${id}-1`), {
+        recursive: true,
+      });
+      await writeFile(
+        path.join(home, "worker/runs", `${id}-1/stdout-1.log`),
+        JSON.stringify({
+          type: "final",
+          text: '# 整理结果\n\n已完成笔记归类。\n\n- 待办：核对项目进度。\n- 待确认：交付日期。\n\n<img src="x" onerror="window.pwned=1"><script>window.pwned=1</script>',
+        }) + "\n",
+      );
+      return response.end(JSON.stringify({ run: id }));
+    }
+    response.writeHead(404);
+    response.end("{}");
+  } catch (error) {
+    response.writeHead(500);
+    response.end(JSON.stringify({ error: error.message }));
+  }
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = server.address().port;
+await writeFile(
+  path.join(home, "config.json"),
+  JSON.stringify({
+    url: `http://127.0.0.1:${port}`,
+    owner: "ui-fixture-secret",
+  }),
+);
+const errors = [];
+let desktop;
+let page;
+try {
+  const env = {
+    ...process.env,
+    AUTOLOOP_DESK_HOME: home,
+    AUTOLOOP_DESK_CORE: core,
+  };
+  delete env.ELECTRON_RUN_AS_NODE;
+  desktop = await electron.launch({
+    executablePath: require("electron"),
+    args: ["."],
+    env,
+    timeout: 30000,
+  });
+  page = await desktop.firstWindow();
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.waitForSelector("#task-name");
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#connection-text")?.textContent ===
+      "调度服务已连接",
+  );
+  assert.equal(await page.evaluate(() => typeof require), "undefined");
+  assert(
+    !JSON.stringify(
+      await page.evaluate(() => window.desk.call("snapshot")),
+    ).includes("ui-fixture-secret"),
+  );
+  await page.screenshot({ path: "artifacts/task.png" });
+  console.log("PASS initial window, isolated bridge, live task editor");
+
+  await page.locator("#add-item").click();
+  await page.locator("#task-name").fill("界面验收");
+  await page.locator("#task-cwd").fill(home);
+  await page.locator("#task-schedule").selectOption("daily");
+  await page.locator("#task-time").fill("10:30");
+  await page.locator(".cm-content").fill("阅读目录中的笔记，整理摘要。");
+  await page.locator("#save-task").click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#task-name")?.readOnly &&
+      document.querySelector("#task-name")?.value === "界面验收",
+  );
+  let saved = JSON.parse(await readFile(ruleFile));
+  assert.equal(
+    saved.rules.find((rule) => rule.name === "界面验收").when.cron,
+    "30 10 * * *",
+  );
+  await page.locator("#run-task").click();
+  await page.waitForFunction(() =>
+    document
+      .querySelector("#task-activity")
+      ?.textContent.includes("摘要已生成"),
+  );
+  assert(calls.some((call) => call.path === "/v1/rules/界面验收/run"));
+  await page.locator("#pause-task").click();
+  await page.waitForFunction(() =>
+    document.querySelector("#pause-task")?.textContent.includes("恢复"),
+  );
+  await page.locator("#pause-task").click();
+  await page.waitForFunction(() =>
+    document.querySelector("#pause-task")?.textContent.includes("暂停"),
+  );
+  console.log(
+    "PASS task create/save/run/pause/resume with actual rules validation",
+  );
+
+  await page.locator('[data-view="history"]').click();
+  await page.locator('[data-run="3"]').click();
+  await page.waitForFunction(() =>
+    document.querySelector("#record-output")?.textContent.includes("整理结果"),
+  );
+  assert.equal(
+    await page.locator("#record-output img, #record-output script").count(),
+    0,
+  );
+  assert.equal(await page.evaluate(() => window.pwned), undefined);
+  await page.screenshot({ path: "artifacts/history.png" });
+  console.log("PASS result display and untrusted Markdown sanitization");
+
+  await page.locator('[data-view="agents"]').click();
+  await page.locator("#new-agent").click();
+  await page.locator("#agent-name").fill("笔记助手");
+  await page.locator("#agent-timeout").fill("45");
+  await page.locator("#save-agent").click();
+  await page.waitForSelector('.agent-row:has-text("笔记助手")');
+  saved = JSON.parse(await readFile(ruleFile));
+  assert.equal(
+    Object.values(saved.agents).find((agent) => agent.name === "笔记助手")
+      .program,
+    "C:/test-only/harness.cmd",
+  );
+  console.log("PASS adding a second Harness role");
+
+  await page.locator('[data-view="inbox"]').click();
+  await page.waitForSelector('[data-card="1"]');
+  await page.screenshot({ path: "artifacts/inbox.png" });
+  await page.locator('[data-choice="1"]').click();
+  await page.waitForSelector(".empty");
+  assert.equal(
+    calls.find((call) => call.path === "/v1/cards/1/answer").body.choice,
+    1,
+  );
+  console.log("PASS answering an approval card");
+
+  await desktop.evaluate(({ dialog }) => {
+    dialog.showMessageBox = async () => ({ response: 0 });
+  });
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator("#add-item").click();
+  await page.locator("#task-name").fill("未保存草稿");
+  await page.locator('[data-view="history"]').click();
+  assert.equal(await page.locator("#task-name").inputValue(), "未保存草稿");
+  await desktop.evaluate(({ dialog }) => {
+    dialog.showMessageBox = async () => ({ response: 1 });
+  });
+  await page.locator('[data-view="history"]').click();
+  await page.waitForSelector(".history-row");
+  console.log("PASS unsaved draft navigation guard");
+
+  server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#connection-text")?.textContent ===
+      "调度服务离线",
+    { timeout: 15000 },
+  );
+  await page.locator('[data-view="tasks"]').click();
+  assert(await page.locator("#run-task").isDisabled());
+  await page.locator("#add-item").click();
+  await page.locator("#task-name").fill("离线草稿");
+  await page.locator("#task-cwd").fill(home);
+  await page.locator(".cm-content").fill("恢复连接后手动执行。");
+  await page.locator("#save-task").click();
+  await page.waitForFunction(
+    () => document.querySelector("#task-name")?.readOnly,
+  );
+  assert(
+    JSON.parse(await readFile(ruleFile)).rules.some(
+      (rule) => rule.name === "离线草稿",
+    ),
+  );
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS offline status, disabled execution and offline task saving",
+  );
+  console.log("PASS Electron interface checks; no model calls");
+} catch (error) {
+  if (page)
+    await page.screenshot({ path: "artifacts/failure.png" }).catch(() => {});
+  throw error;
+} finally {
+  if (desktop) await desktop.close();
+  server.closeAllConnections();
+  if (server.listening) await new Promise((resolve) => server.close(resolve));
+  await rm(home, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 200,
+  });
+}

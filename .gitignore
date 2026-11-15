@@ -1,0 +1,6 @@
+node_modules/
+dist/
+artifacts/
+*.log
+项目交接文档.md
+产品设计文档-MVP.md

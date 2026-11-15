@@ -1,0 +1,399 @@
+import {
+  readFile,
+  writeFile,
+  mkdir,
+  rename,
+  unlink,
+  stat,
+  readdir,
+  open,
+} from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { homedir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const exec = promisify(execFile);
+const hash = (text) => createHash("sha256").update(text).digest("hex");
+const active = (run) => ["queued", "claimed", "unknown"].includes(run.state);
+const text = (value, label, limit = 50000) => {
+  if (typeof value !== "string" || !value.trim() || value.length > limit)
+    throw new Error(`${label}不能为空，且不能超过 ${limit} 字。`);
+  return value.trim();
+};
+const integer = (value, label, max = 180) => {
+  const result = Number(value);
+  if (!Number.isInteger(result) || result < 1 || result > max)
+    throw new Error(`${label}应为 1–${max} 的整数。`);
+  return result;
+};
+const runId = (value) => integer(value, "记录编号", Number.MAX_SAFE_INTEGER);
+
+async function tailFile(file, limit = 512000) {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const buffer = Buffer.alloc(Math.min(limit, size));
+    const { bytesRead } = await handle.read(
+      buffer,
+      0,
+      buffer.length,
+      Math.max(0, size - limit),
+    );
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+export class DeskService {
+  constructor(options = {}) {
+    this.home = options.home ?? path.join(homedir(), ".agent-autoloop");
+    this.root = options.root ?? path.join(this.home, "app");
+    this.node =
+      options.node ??
+      (existsSync("F:/env/node/node.exe") ? "F:/env/node/node.exe" : "node");
+    this.fetch = options.fetch ?? globalThis.fetch;
+    this.validator =
+      options.validate ??
+      ((file) =>
+        exec(
+          this.node,
+          [
+            path.join(
+              path.dirname(fileURLToPath(import.meta.url)),
+              "validate-rules.mjs",
+            ),
+            file,
+            this.root,
+          ],
+          { windowsHide: true, timeout: 15000 },
+        ).catch((error) => {
+          throw new Error(error.stderr?.trim() || "配置校验失败。");
+        }));
+    this.pending = Promise.resolve();
+  }
+
+  async configuration() {
+    const raw = await readFile(path.join(this.home, "rules.json"), "utf8");
+    return { rules: JSON.parse(raw), revision: hash(raw), raw };
+  }
+
+  async request(route, body) {
+    // The credential stays in the main process; the renderer receives only application data.
+    const config = JSON.parse(
+      await readFile(path.join(this.home, "config.json"), "utf8"),
+    );
+    const address = new URL(config.url);
+    if (
+      !["127.0.0.1", "localhost", "[::1]"].includes(address.hostname) ||
+      address.protocol !== "http:"
+    )
+      throw new Error("只连接本机 Autoloop 服务。");
+    const response = await this.fetch(new URL(route, address), {
+      method: body === undefined ? "GET" : "POST",
+      headers: {
+        Authorization: `Bearer ${config.owner}`,
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(10000),
+      redirect: "error",
+    });
+    const data = await response.json();
+    if (!response.ok)
+      throw new Error(
+        typeof data.error === "string"
+          ? data.error
+          : data.error?.message || `服务返回 ${response.status}`,
+      );
+    return data;
+  }
+
+  async snapshot(before) {
+    const { rules, revision } = await this.configuration();
+    const localConfig = JSON.parse(
+      await readFile(path.join(this.home, "config.json"), "utf8"),
+    );
+    const capacity = localConfig.worker?.capacity ?? 2;
+    let state = null;
+    let connectionError = null;
+    try {
+      state = await this.request(
+        `/v1/state${before ? `?before=${runId(before)}` : ""}`,
+      );
+    } catch (error) {
+      connectionError =
+        error.cause?.code === "ECONNREFUSED" ? "调度服务未启动" : error.message;
+    }
+    return {
+      revision,
+      tasks: rules.rules,
+      agents: Object.entries(rules.agents).map(([id, agent]) => ({
+        id,
+        name: agent.name,
+        use: agent.use,
+        access: agent.access ?? "edit",
+        timeout: agent.timeout ?? 180,
+        maxActive: agent.maxActive ?? capacity,
+      })),
+      timezone: rules.timezone ?? "Asia/Shanghai",
+      state,
+      connectionError,
+    };
+  }
+
+  mutate(revision, change) {
+    const operation = this.pending.then(async () => {
+      const current = await this.configuration();
+      if (revision !== current.revision)
+        throw new Error("配置已在其他窗口更新，请刷新后再保存。");
+      await change(current.rules);
+      const content = JSON.stringify(current.rules, null, 2) + "\n";
+      const draft = path.join(this.home, `.rules-${randomUUID()}.json`);
+      try {
+        await writeFile(draft, content, { flag: "wx", mode: 0o600 });
+        await this.validator(draft);
+        // Recheck after validation so a slower validator cannot overwrite an external edit.
+        if ((await this.configuration()).revision !== revision)
+          throw new Error("配置已被修改，请刷新后重试。");
+        const backups = path.join(this.home, "backups", "desk");
+        await mkdir(backups, { recursive: true });
+        await writeFile(
+          path.join(
+            backups,
+            `rules-${Date.now()}-${randomUUID().slice(0, 6)}.json`,
+          ),
+          current.raw,
+          { mode: 0o600 },
+        );
+        await rename(draft, path.join(this.home, "rules.json"));
+      } finally {
+        await unlink(draft).catch(() => {});
+      }
+      return this.snapshot();
+    });
+    this.pending = operation.catch(() => {});
+    return operation;
+  }
+
+  saveTask(input) {
+    return this.mutate(input.revision, async (rules) => {
+      const name = text(input.name, "任务名称", 100);
+      const existing = rules.rules.find(
+        (rule) => rule.name === input.originalName,
+      );
+      if (input.originalName && !existing)
+        throw new Error("任务已被删除，请刷新。");
+      if (existing && name !== existing.name)
+        throw new Error("已保存的任务名称保持不变，请新建任务。");
+      if (!existing && rules.rules.some((rule) => rule.name === name))
+        throw new Error("任务名称已存在。");
+      if (!Object.hasOwn(rules.agents, input.agent))
+        throw new Error("请选择有效的智能体。");
+      const folder = text(input.cwd, "工作目录", 2000);
+      const cwd =
+        folder.startsWith("~/") || folder.startsWith("~\\")
+          ? path.join(homedir(), folder.slice(2))
+          : folder;
+      if (
+        !path.isAbsolute(cwd) ||
+        !(await stat(cwd).catch(() => null))?.isDirectory()
+      )
+        throw new Error("工作目录不存在，请选择已有文件夹。");
+      const prompt = text(input.prompt, "任务内容");
+      let when;
+      if (input.schedule === "manual")
+        when = existing?.when?.source
+          ? existing.when
+          : { source: "local", types: [`desk.${randomUUID().slice(0, 8)}`] };
+      else if (input.schedule === "daily") {
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(input.time ?? ""))
+          throw new Error("请选择有效时间。");
+        const [hour, minute] = input.time.split(":").map(Number);
+        when = { cron: `${minute} ${hour} * * *` };
+      } else if (input.schedule === "hourly") when = { cron: "0 * * * *" };
+      else if (input.schedule === "cron")
+        when = { cron: text(input.cron, "Cron 表达式", 100) };
+      else throw new Error("请选择执行时间。");
+      const value = {
+        ...existing,
+        name,
+        when,
+        to: input.agent,
+        cwd,
+        prompt,
+        resume: Boolean(input.resume),
+      };
+      if (when.source === "local" && !rules.sources.local)
+        rules.sources.local = { name: "本机" };
+      if (existing) rules.rules[rules.rules.indexOf(existing)] = value;
+      else rules.rules.push(value);
+    });
+  }
+
+  deleteTask(input) {
+    return this.mutate(input.revision, async (rules) => {
+      const state = await this.request("/v1/state");
+      if (
+        state.runs.some((run) => run.rule === input.name && active(run)) ||
+        state.cards.some((card) => card.rule === input.name)
+      )
+        throw new Error("请先停止任务，并处理待确认事项。");
+      if (!rules.rules.some((rule) => rule.name === input.name))
+        throw new Error("任务不存在。");
+      rules.rules = rules.rules.filter((rule) => rule.name !== input.name);
+    });
+  }
+
+  saveAgent(input) {
+    return this.mutate(input.revision, (rules) => {
+      const existing = input.id && rules.agents[input.id];
+      if (input.id && !existing) throw new Error("智能体不存在，请刷新。");
+      const template =
+        existing ??
+        Object.values(rules.agents).find((agent) => agent.use === "dsh");
+      if (!template || template.use !== "dsh")
+        throw new Error("当前仅支持 DeepSeek Harness。");
+      if (!["read", "edit"].includes(input.access))
+        throw new Error("请选择只读或工作目录可写权限。");
+      const name = text(input.name, "智能体名称", 100);
+      if (
+        Object.entries(rules.agents).some(
+          ([id, agent]) => id !== input.id && agent.name === name,
+        )
+      )
+        throw new Error("智能体名称已存在。");
+      const id = input.id || `dsh-${randomUUID().slice(0, 8)}`;
+      rules.agents[id] = {
+        ...template,
+        name,
+        access: input.access,
+        timeout: integer(input.timeout, "超时分钟"),
+        maxActive: integer(input.maxActive, "并发数", 8),
+      };
+    });
+  }
+
+  deleteAgent(input) {
+    return this.mutate(input.revision, async (rules) => {
+      if (!Object.hasOwn(rules.agents, input.id))
+        throw new Error("智能体不存在。");
+      if (Object.keys(rules.agents).length < 2)
+        throw new Error("至少保留一个智能体。");
+      if (rules.rules.some((rule) => rule.to === input.id))
+        throw new Error("请先修改使用该智能体的任务。");
+      if (
+        (await this.request("/v1/state")).runs.some(
+          (run) => run.agent === input.id && active(run),
+        )
+      )
+        throw new Error("该智能体还有未结束的任务。");
+      delete rules.agents[input.id];
+    });
+  }
+
+  async taskAction(input) {
+    if (!["run", "pause", "resume"].includes(input.action))
+      throw new Error("未知操作。");
+    const { rules } = await this.configuration();
+    if (!rules.rules.some((rule) => rule.name === input.name))
+      throw new Error("任务不存在。");
+    // Wait for the scheduler's config watcher to see a newly saved task.
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const state = await this.request("/v1/state");
+      if (state.lines.some((line) => line.name === input.name)) break;
+      if (attempt === 11)
+        throw new Error("调度服务尚未载入此任务，请稍后重试。");
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    return this.request(
+      `/v1/rules/${encodeURIComponent(input.name)}/${input.action}`,
+      {},
+    );
+  }
+
+  answer(input) {
+    const id = runId(input.id);
+    if (
+      input.choice !== undefined &&
+      (!Number.isInteger(input.choice) || input.choice < 0)
+    )
+      throw new Error("选项无效。");
+    return this.request(
+      `/v1/cards/${id}/answer`,
+      input.choice === undefined
+        ? { text: text(input.text, "回答", 10000) }
+        : { choice: input.choice },
+    );
+  }
+
+  resolve(input) {
+    return this.request(`/v1/cards/${runId(input.id)}/resolve`, {
+      reason: text(input.reason, "处理说明", 10000),
+    });
+  }
+  stop(input) {
+    return this.request(`/v1/runs/${runId(input.id)}/cancel`, {});
+  }
+
+  async runDetails(input) {
+    const id = runId(input.id);
+    const timeline = await this.request(`/v1/runs/${id}/why`);
+    const folder = path.join(this.home, "worker", "runs");
+    const dirs = (await readdir(folder).catch(() => [])).filter((name) =>
+      new RegExp(`^${id}-[0-9]+$`).test(name),
+    );
+    const attempts = [];
+    for (const dir of dirs
+      .sort((a, b) => Number(a.split("-")[1]) - Number(b.split("-")[1]))
+      .slice(-3)) {
+      const logs = (await readdir(path.join(folder, dir))).filter((name) =>
+        /^(stdout|stderr)-\d+\.log$/.test(name),
+      );
+      const output = [];
+      for (const file of logs.sort().slice(-6)) {
+        const source = await tailFile(path.join(folder, dir, file));
+        if (file.startsWith("stderr")) {
+          if (source.trim()) output.push(source.slice(-12000));
+          continue;
+        }
+        for (const line of source.split("\n")) {
+          try {
+            const event = JSON.parse(line);
+            if (event?.type === "final" && typeof event.text === "string")
+              output.push(event.text.slice(-30000));
+            if (event?.type === "error" && typeof event.message === "string")
+              output.push(event.message);
+          } catch {
+            /* DSH event lines can be incomplete while a run is active. */
+          }
+        }
+      }
+      attempts.push({ name: dir, output: output.join("\n\n") });
+    }
+    return { timeline, attempts };
+  }
+
+  async slim(revision) {
+    return this.mutate(revision, async (rules) => {
+      const state = await this.request("/v1/state");
+      if (state.runs.some(active) || state.cards.length)
+        throw new Error("请先完成或停止当前任务。");
+      rules.rules = rules.rules.filter(
+        (rule) =>
+          !(
+            rule.name === "试一下" &&
+            rule.when?.source === "local" &&
+            rule.when.types?.includes("try.*") &&
+            rule.prompt?.startsWith("这是 agent-autoloop try 的试跑")
+          ),
+      );
+      for (const agent of Object.values(rules.agents))
+        if (agent.use === "dsh" && agent.timeout === 2) agent.timeout = 30;
+    });
+  }
+}

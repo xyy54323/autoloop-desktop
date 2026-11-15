@@ -1,0 +1,167 @@
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  dialog,
+  Menu,
+  shell,
+} = require("electron");
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+
+app.setName("Autoloop");
+let window;
+let service;
+const html = path.join(__dirname, "../dist/index.html");
+const pageUrl = pathToFileURL(html).href;
+const home = process.env.AUTOLOOP_DESK_HOME;
+if (home) app.setPath("userData", path.join(home, "desktop-data"));
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on("second-instance", () => {
+    if (window) {
+      if (window.isMinimized()) window.restore();
+      window.focus();
+    }
+  });
+  app
+    .whenReady()
+    .then(async () => {
+      const { DeskService } = await import("../backend/service.mjs");
+      service = new DeskService({
+        ...(home ? { home } : {}),
+        ...(process.env.AUTOLOOP_DESK_CORE
+          ? { root: process.env.AUTOLOOP_DESK_CORE }
+          : {}),
+      });
+      Menu.setApplicationMenu(
+        Menu.buildFromTemplate([
+          {
+            label: "文件",
+            submenu: [
+              {
+                label: "新建任务",
+                accelerator: "CmdOrCtrl+N",
+                click: () => window.webContents.send("shortcut", "new-task"),
+              },
+              {
+                label: "保存",
+                accelerator: "CmdOrCtrl+S",
+                click: () => window.webContents.send("shortcut", "save"),
+              },
+              { type: "separator" },
+              { role: "quit", label: "退出" },
+            ],
+          },
+          {
+            label: "编辑",
+            submenu: [
+              { role: "undo", label: "撤销" },
+              { role: "redo", label: "重做" },
+              { type: "separator" },
+              { role: "cut", label: "剪切" },
+              { role: "copy", label: "复制" },
+              { role: "paste", label: "粘贴" },
+              { role: "selectAll", label: "全选" },
+            ],
+          },
+          {
+            label: "视图",
+            submenu: [
+              { role: "reload", label: "刷新" },
+              { role: "togglefullscreen", label: "全屏" },
+              { role: "resetZoom", label: "实际大小" },
+              { role: "zoomIn", label: "放大" },
+              { role: "zoomOut", label: "缩小" },
+            ],
+          },
+        ]),
+      );
+      ipcMain.handle("desk", async (event, method, input = {}) => {
+        if (
+          event.sender !== window.webContents ||
+          event.senderFrame?.url !== pageUrl
+        )
+          return { ok: false, error: "不允许的来源。" };
+        try {
+          const methods = [
+            "snapshot",
+            "saveTask",
+            "deleteTask",
+            "saveAgent",
+            "deleteAgent",
+            "taskAction",
+            "answer",
+            "resolve",
+            "stop",
+            "runDetails",
+          ];
+          if (method === "pickFolder") {
+            const result = await dialog.showOpenDialog(window, {
+              title: "选择工作目录",
+              properties: ["openDirectory"],
+            });
+            return {
+              ok: true,
+              data: result.canceled ? null : result.filePaths[0],
+            };
+          }
+          if (method === "confirm") {
+            const result = await dialog.showMessageBox(window, {
+              type: "question",
+              title: "Autoloop",
+              message: String(input.message).slice(0, 300),
+              buttons: ["取消", "确认"],
+              defaultId: 0,
+              cancelId: 0,
+              noLink: true,
+            });
+            return { ok: true, data: result.response === 1 };
+          }
+          if (method === "openFolder") {
+            await shell.openPath(service.home);
+            return { ok: true, data: null };
+          }
+          if (!methods.includes(method)) throw new Error("未知操作。");
+          const data = await service[method](
+            method === "snapshot" ? input.before : input,
+          );
+          return { ok: true, data };
+        } catch (error) {
+          return { ok: false, error: error.message || "操作失败。" };
+        }
+      });
+      window = new BrowserWindow({
+        width: 1240,
+        height: 850,
+        minWidth: 880,
+        minHeight: 620,
+        title: "Autoloop",
+        backgroundColor: "#ffffff",
+        show: false,
+        titleBarStyle: "hidden",
+        titleBarOverlay: {
+          color: "#ffffff",
+          symbolColor: "#737373",
+          height: 36,
+        },
+        webPreferences: {
+          preload: path.join(__dirname, "preload.cjs"),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          spellcheck: false,
+        },
+      });
+      window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      window.webContents.on("will-navigate", (event) => event.preventDefault());
+      window.once("ready-to-show", () => window.show());
+      await window.loadFile(html);
+    })
+    .catch((error) => {
+      dialog.showErrorBox("Autoloop 启动失败", error.message);
+      app.quit();
+    });
+  app.on("window-all-closed", () => app.quit());
+}

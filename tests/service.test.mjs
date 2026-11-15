@@ -1,0 +1,272 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdtemp,
+  writeFile,
+  readFile,
+  mkdir,
+  readdir,
+  rm,
+} from "node:fs/promises";
+import path from "node:path";
+import { tmpdir, homedir } from "node:os";
+import { existsSync } from "node:fs";
+import { DeskService } from "../backend/service.mjs";
+
+// Protect saved rules from concurrent edits, broken drafts, and destructive operations on live work.
+async function fixture(t, options = {}) {
+  const home = await mkdtemp(path.join(tmpdir(), "autoloop-desk-test-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const rules = {
+    timezone: "Asia/Shanghai",
+    askFirst: ["删数据"],
+    sources: { local: { name: "本机" } },
+    channels: {},
+    agents: {
+      dsh: {
+        name: "DeepSeek Harness",
+        worker: "test-worker",
+        use: "dsh",
+        program: "C:/trusted/harness.cmd",
+        access: "read",
+        timeout: 30,
+      },
+    },
+    rules: [],
+  };
+  await writeFile(path.join(home, "rules.json"), JSON.stringify(rules));
+  await writeFile(
+    path.join(home, "config.json"),
+    JSON.stringify({
+      url: "http://127.0.0.1:3350",
+      owner: "test-owner-secret",
+    }),
+  );
+  const state = { seq: 1, runs: [], cards: [], lines: [] };
+  const calls = [];
+  const service = new DeskService({
+    home,
+    validate: async () => {},
+    fetch: async (url, init) => {
+      calls.push({ url: url.toString(), init });
+      return { ok: true, json: async () => state };
+    },
+    ...options,
+  });
+  const input = async (extra = {}) => ({
+    revision: (await service.configuration()).revision,
+    name: "整理笔记",
+    agent: "dsh",
+    cwd: home,
+    prompt: "读取笔记并总结。",
+    schedule: "manual",
+    ...extra,
+  });
+  return { home, rules, service, state, calls, input };
+}
+
+test("saving a task preserves settings, backs up old rules, and never returns the owner credential", async (t) => {
+  const f = await fixture(t);
+  const saved = await f.service.saveTask(await f.input());
+  assert.equal(saved.tasks[0].prompt, "读取笔记并总结。");
+  const stored = (await f.service.configuration()).rules;
+  assert.deepEqual(stored.askFirst, ["删数据"]);
+  assert.equal(stored.agents.dsh.program, "C:/trusted/harness.cmd");
+  assert.equal((await readdir(path.join(f.home, "backups/desk"))).length, 1);
+  assert(!JSON.stringify(saved).includes("test-owner-secret"));
+  assert.equal(
+    f.calls[0].init.headers.Authorization,
+    "Bearer test-owner-secret",
+  );
+});
+
+test("two saves based on the same revision cannot silently overwrite one another", async (t) => {
+  const f = await fixture(t);
+  const input = await f.input();
+  const results = await Promise.allSettled([
+    f.service.saveTask(input),
+    f.service.saveTask({ ...input, name: "第二项任务" }),
+  ]);
+  assert.equal(
+    results.filter((result) => result.status === "fulfilled").length,
+    1,
+  );
+  assert.match(
+    results.find((result) => result.status === "rejected").reason.message,
+    /其他窗口更新/,
+  );
+  assert.equal((await f.service.configuration()).rules.rules.length, 1);
+});
+
+test("an external edit during validation survives instead of being overwritten", async (t) => {
+  const f = await fixture(t);
+  f.service.validator = async () => {
+    const changed = structuredClone(f.rules);
+    changed.timezone = "UTC";
+    await writeFile(path.join(f.home, "rules.json"), JSON.stringify(changed));
+  };
+  await assert.rejects(f.service.saveTask(await f.input()), /配置已被修改/);
+  assert.equal((await f.service.configuration()).rules.timezone, "UTC");
+  assert.equal(
+    (await readdir(f.home)).filter((file) => file.startsWith(".rules-")).length,
+    0,
+  );
+});
+
+test("failed validation leaves the real rules untouched", async (t) => {
+  const f = await fixture(t, {
+    validate: async () => {
+      throw new Error("Cron 无效");
+    },
+  });
+  const before = await readFile(path.join(f.home, "rules.json"), "utf8");
+  await assert.rejects(
+    f.service.saveTask(await f.input({ schedule: "cron", cron: "invalid" })),
+    /Cron 无效/,
+  );
+  assert.equal(await readFile(path.join(f.home, "rules.json"), "utf8"), before);
+});
+
+test("adding a Harness role cannot replace the trusted program or grant full access", async (t) => {
+  const f = await fixture(t);
+  const revision = (await f.service.configuration()).revision;
+  await assert.rejects(
+    f.service.saveAgent({
+      revision,
+      name: "危险角色",
+      access: "full",
+      timeout: 30,
+      maxActive: 1,
+    }),
+    /只读或工作目录可写/,
+  );
+  await f.service.saveAgent({
+    revision,
+    name: "笔记助手",
+    access: "read",
+    timeout: 45,
+    maxActive: 2,
+    program: "evil.exe",
+    worker: "elsewhere",
+  });
+  const added = Object.values(
+    (await f.service.configuration()).rules.agents,
+  ).find((agent) => agent.name === "笔记助手");
+  assert.equal(added.program, "C:/trusted/harness.cmd");
+  assert.equal(added.worker, "test-worker");
+});
+
+test("a task with active work or pending decisions cannot be deleted", async (t) => {
+  const f = await fixture(t);
+  await f.service.saveTask(await f.input());
+  f.state.runs = [{ id: 1, rule: "整理笔记", state: "claimed" }];
+  await assert.rejects(
+    f.service.deleteTask({
+      revision: (await f.service.configuration()).revision,
+      name: "整理笔记",
+    }),
+    /停止任务/,
+  );
+  f.state.runs = [];
+  f.state.cards = [{ rule: "整理笔记" }];
+  await assert.rejects(
+    f.service.deleteTask({
+      revision: (await f.service.configuration()).revision,
+      name: "整理笔记",
+    }),
+    /待确认/,
+  );
+});
+
+test("a run waits for the scheduler to load the saved task, and rejects unknown actions", async (t) => {
+  const f = await fixture(t);
+  await f.service.saveTask(await f.input());
+  let polls = 0;
+  f.service.fetch = async (url, init) => {
+    f.calls.push({ url: url.toString(), init });
+    if (url.pathname === "/v1/state") {
+      polls++;
+      return {
+        ok: true,
+        json: async () => ({
+          ...f.state,
+          lines: polls > 1 ? [{ name: "整理笔记" }] : [],
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ run: 7 }) };
+  };
+  const result = await f.service.taskAction({
+    name: "整理笔记",
+    action: "run",
+  });
+  assert.equal(result.run, 7);
+  assert.equal(polls, 2);
+  assert(f.calls.at(-1).url.endsWith("/run"));
+  await assert.rejects(
+    f.service.taskAction({ name: "整理笔记", action: "../../bad" }),
+    /未知操作/,
+  );
+});
+
+test("credentials cannot be sent to a non-local service address", async (t) => {
+  const f = await fixture(t);
+  await writeFile(
+    path.join(f.home, "config.json"),
+    JSON.stringify({ url: "http://example.com", owner: "test-owner-secret" }),
+  );
+  await assert.rejects(f.service.request("/v1/state"), /只连接本机/);
+  assert.equal(f.calls.length, 0);
+});
+
+test("slimming removes only the recognized demo and preserves real tasks and agent settings", async (t) => {
+  const f = await fixture(t);
+  await f.service.saveTask(await f.input());
+  const stored = (await f.service.configuration()).rules;
+  stored.rules.push({
+    name: "试一下",
+    when: { source: "local", types: ["try.*"] },
+    prompt: "这是 agent-autoloop try 的试跑，不要改文件",
+    to: "dsh",
+    cwd: f.home,
+  });
+  await writeFile(path.join(f.home, "rules.json"), JSON.stringify(stored));
+  await f.service.slim((await f.service.configuration()).revision);
+  assert.deepEqual(
+    (await f.service.configuration()).rules.rules.map((rule) => rule.name),
+    ["整理笔记"],
+  );
+});
+
+test(
+  "actual Autoloop validator accepts supported schedules and rejects an invalid cron",
+  {
+    skip: !existsSync(
+      path.join(homedir(), ".agent-autoloop/app/protocol/rules.ts"),
+    ),
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const actual = new DeskService({
+      home: f.home,
+      root: path.join(homedir(), ".agent-autoloop/app"),
+      node: process.execPath,
+      fetch: f.service.fetch,
+    });
+    await actual.saveTask(await f.input({ schedule: "daily", time: "09:15" }));
+    assert.equal(
+      (await actual.configuration()).rules.rules[0].when.cron,
+      "15 9 * * *",
+    );
+    await assert.rejects(
+      actual.saveTask(
+        await f.input({
+          originalName: "整理笔记",
+          schedule: "cron",
+          cron: "not valid",
+        }),
+      ),
+      /cron|定时/i,
+    );
+  },
+);

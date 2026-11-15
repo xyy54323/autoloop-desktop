@@ -1,0 +1,27 @@
+const { contextBridge, ipcRenderer } = require("electron");
+const allowed = new Set([
+  "snapshot",
+  "saveTask",
+  "deleteTask",
+  "saveAgent",
+  "deleteAgent",
+  "taskAction",
+  "answer",
+  "resolve",
+  "stop",
+  "runDetails",
+  "pickFolder",
+  "confirm",
+  "openFolder",
+]);
+contextBridge.exposeInMainWorld("desk", {
+  async call(method, input) {
+    if (!allowed.has(method)) throw new Error("未知操作。");
+    const result = await ipcRenderer.invoke("desk", method, input);
+    if (!result.ok) throw new Error(result.error);
+    return result.data;
+  },
+  onShortcut(callback) {
+    ipcRenderer.on("shortcut", (_event, action) => callback(action));
+  },
+});
