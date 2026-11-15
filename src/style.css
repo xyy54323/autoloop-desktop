@@ -308,6 +308,23 @@ main {
   align-items: center;
   flex-shrink: 0;
 }
+.save-status,
+.draft-label {
+  color: #63707c;
+  font-size: 13px;
+}
+.save-status {
+  max-width: 140px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.save-status.error {
+  color: #9c4b3d;
+}
+.draft-label {
+  flex-shrink: 0;
+}
 .button {
   border: 1px solid #deded9;
   border-radius: 4px;
@@ -973,6 +990,16 @@ main {
   font-size: 13px;
   color: #60707c;
   letter-spacing: 0.02em;
+}
+.statusbar > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.statusbar #status-left {
+  flex: 1;
+  padding-right: 12px;
 }
 .connection-banner {
   background: #faf4ea;

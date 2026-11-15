@@ -80,6 +80,20 @@ const runs = [
   },
 ];
 const calls = [];
+let holdState = false;
+const stateWaiters = [];
+function releaseState() {
+  holdState = false;
+  stateWaiters.splice(0).forEach((resolve) => resolve());
+}
+async function waitForRule(check) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const current = JSON.parse(await readFile(ruleFile));
+    if (check(current.rules)) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("等待自动保存写入规则超时");
+}
 async function state() {
   const current = JSON.parse(await readFile(ruleFile, "utf8"));
   return {
@@ -129,8 +143,10 @@ const server = createServer(async (request, response) => {
     body,
   });
   try {
-    if (url.pathname === "/v1/state")
+    if (url.pathname === "/v1/state") {
+      if (holdState) await new Promise((resolve) => stateWaiters.push(resolve));
       return response.end(JSON.stringify(await state()));
+    }
     if (/\/why$/.test(url.pathname))
       return response.end(
         JSON.stringify([{ type: "finished", at: now, summary: "执行完成" }]),
@@ -272,7 +288,8 @@ try {
   await page.waitForFunction(
     () =>
       document.querySelector("#task-name")?.readOnly &&
-      document.querySelector("#task-name")?.value === "界面验收",
+      document.querySelector("#task-name")?.value === "界面验收" &&
+      document.querySelector("#dirty-indicator")?.hidden,
   );
   let saved = JSON.parse(await readFile(ruleFile));
   assert.equal(
@@ -413,19 +430,153 @@ try {
   console.log("PASS answering an approval card");
 
   await desktop.evaluate(({ dialog }) => {
-    dialog.showMessageBox = async () => ({ response: 0 });
+    globalThis.draftConfirmCount = 0;
+    dialog.showMessageBox = async () => {
+      globalThis.draftConfirmCount++;
+      return { response: 1 };
+    };
   });
   await page.locator('[data-view="tasks"]').click();
   await page.locator("#add-item").click();
-  await page.locator("#task-name").fill("未保存草稿");
-  await page.locator('[data-view="history"]').click();
-  assert.equal(await page.locator("#task-name").inputValue(), "未保存草稿");
-  await desktop.evaluate(({ dialog }) => {
-    dialog.showMessageBox = async () => ({ response: 1 });
-  });
+  await page.locator("#task-name").fill("自动草稿");
+  await page.locator(".cm-content").fill("还没选目录，先保留这些内容。");
   await page.locator('[data-view="history"]').click();
   await page.waitForSelector(".history-row");
-  console.log("PASS unsaved draft navigation guard");
+  await page.locator('[data-draft]:has-text("自动草稿")').click();
+  assert.equal(await page.locator("#task-name").inputValue(), "自动草稿");
+  assert(
+    (await page.locator(".cm-content").innerText()).includes("先保留这些内容"),
+  );
+  assert(
+    !JSON.parse(await readFile(ruleFile)).rules.some(
+      (rule) => rule.name === "自动草稿",
+    ),
+  );
+  await page.reload();
+  await page.waitForSelector("#task-name");
+  assert.equal(await page.locator("#task-name").inputValue(), "自动草稿");
+  await page.locator("#task-cwd").fill(home);
+  await page.waitForFunction(
+    () => document.querySelector("#save-state")?.textContent === "已自动保存",
+  );
+  assert(
+    JSON.parse(await readFile(ruleFile)).rules.some(
+      (rule) => rule.name === "自动草稿",
+    ),
+  );
+  assert.equal(await desktop.evaluate(() => globalThis.draftConfirmCount), 0);
+  console.log(
+    "PASS partial draft navigation/reload recovery and automatic task saving without dialogs",
+  );
+
+  holdState = true;
+  await page.locator(".cm-content").fill("保存中的第一版。");
+  await waitForRule((rules) =>
+    rules.some(
+      (rule) => rule.name === "自动草稿" && rule.prompt === "保存中的第一版。",
+    ),
+  );
+  await page.evaluate(() => {
+    window.capturedEditor = document.querySelector(".cm-content");
+  });
+  await page.locator(".cm-content").fill("保存期间继续输入的第二版。");
+  releaseState();
+  await page.waitForFunction(
+    () => document.querySelector("#save-state")?.textContent === "已自动保存",
+  );
+  await waitForRule((rules) =>
+    rules.some(
+      (rule) =>
+        rule.name === "自动草稿" &&
+        rule.prompt === "保存期间继续输入的第二版。",
+    ),
+  );
+  assert(
+    await page.evaluate(
+      () => window.capturedEditor === document.querySelector(".cm-content"),
+    ),
+  );
+  console.log(
+    "PASS typing during an in-flight save preserves new content and editor identity",
+  );
+
+  await page.locator('[data-view="agents"]').click();
+  await page.locator("#new-agent").click();
+  await page.locator("#agent-name").fill("自动保存助手");
+  await page.waitForFunction(
+    () => document.querySelector("#save-state")?.textContent === "已自动保存",
+  );
+  await page.locator("#agent-timeout").fill("50");
+  await page.locator('[data-view="history"]').click();
+  await page.waitForSelector(".history-row");
+  assert.equal(
+    Object.values(JSON.parse(await readFile(ruleFile)).agents).find(
+      (agent) => agent.name === "自动保存助手",
+    ).timeout,
+    50,
+  );
+  assert.equal(await desktop.evaluate(() => globalThis.draftConfirmCount), 0);
+  console.log("PASS automatic agent saving and navigation flush");
+
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator("#add-item").click();
+  await page.locator("#task-name").fill("重启草稿");
+  await page.locator(".cm-content").fill("关闭后仍要恢复的内容。");
+  await desktop.close();
+  desktop = await electron.launch({
+    executablePath: require("electron"),
+    args: ["."],
+    env,
+    timeout: 30000,
+  });
+  page = await desktop.firstWindow();
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.waitForSelector("#task-name");
+  assert.equal(await page.locator("#task-name").inputValue(), "重启草稿");
+  assert(
+    (await page.locator(".cm-content").innerText()).includes("关闭后仍要恢复"),
+  );
+  assert(
+    !JSON.parse(await readFile(ruleFile)).rules.some(
+      (rule) => rule.name === "重启草稿",
+    ),
+  );
+  console.log(
+    "PASS close/relaunch preserves incomplete drafts without creating scheduled work",
+  );
+
+  await page.locator("#add-item").click();
+  await page.locator("#task-name").fill("保存中关闭");
+  await page.locator("#task-cwd").fill(home);
+  holdState = true;
+  await page.locator(".cm-content").fill("已经写入配置但尚未收到回执。");
+  await waitForRule((rules) =>
+    rules.some((rule) => rule.name === "保存中关闭"),
+  );
+  await desktop.close();
+  releaseState();
+  desktop = await electron.launch({
+    executablePath: require("electron"),
+    args: ["."],
+    env,
+    timeout: 30000,
+  });
+  page = await desktop.firstWindow();
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.waitForSelector("#task-name");
+  assert.equal(await page.locator("#task-name").inputValue(), "保存中关闭");
+  await page.waitForFunction(
+    () => document.querySelector("#save-state")?.textContent === "已自动保存",
+  );
+  assert.equal(
+    JSON.parse(await readFile(ruleFile)).rules.filter(
+      (rule) => rule.name === "保存中关闭",
+    ).length,
+    1,
+  );
+  console.log(
+    "PASS close before the save reply recovers the committed task without duplication",
+  );
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
@@ -443,7 +594,9 @@ try {
   await page.locator(".cm-content").fill("恢复连接后手动执行。");
   await page.locator("#save-task").click();
   await page.waitForFunction(
-    () => document.querySelector("#task-name")?.readOnly,
+    () =>
+      document.querySelector("#task-name")?.readOnly &&
+      document.querySelector("#dirty-indicator")?.hidden,
   );
   assert(
     JSON.parse(await readFile(ruleFile)).rules.some(
@@ -460,6 +613,7 @@ try {
     await page.screenshot({ path: "artifacts/failure.png" }).catch(() => {});
   throw error;
 } finally {
+  releaseState();
   if (desktop) await desktop.close();
   server.closeAllConnections();
   if (server.listening) await new Promise((resolve) => server.close(resolve));

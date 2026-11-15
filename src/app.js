@@ -13,7 +13,7 @@ import {
 } from "@codemirror/language";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
-import { scheduleOf } from "../shared/schedule.mjs";
+import { scheduleOf, scheduleCron } from "../shared/schedule.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -60,7 +60,20 @@ let toastTimer;
 let olderRuns = [];
 let nextBefore = null;
 let hasMore = false;
-let allowedClose = false;
+const draftStorageKey = "autoloop.drafts.v1";
+let drafts;
+try {
+  drafts = JSON.parse(localStorage.getItem(draftStorageKey) || "{}");
+} catch {
+  drafts = {};
+}
+if (!drafts || typeof drafts !== "object" || Array.isArray(drafts)) drafts = {};
+let taskDraftKey = null;
+let agentDraftKey = null;
+let formBase = null;
+let autoSaveTimer;
+let autoSaving = null;
+let saveMessage = "自动保存";
 const viewNames = {
   tasks: "任务",
   inbox: "待确认",
@@ -126,14 +139,298 @@ function toast(message, error = false) {
 function setDirty(value = true) {
   dirty = value;
   $("#dirty-indicator").hidden = !value;
-  if (view === "tasks" && editor)
-    $("#status-left").textContent =
-      `${editor.state.doc.length.toLocaleString("zh-CN")} 字${dirty ? " · 未保存" : ""}`;
+  if (value) {
+    persistDraft();
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(() => {
+      autosaveForm();
+    }, 800);
+  } else showSaveState("已自动保存");
 }
 
 async function leave() {
+  if (dirty && !persistDraft()) return false;
+  await autosaveForm();
+  return true;
+}
+
+function showSaveState(message, error = false) {
+  saveMessage = message;
+  const status = $("#save-state");
+  if (status) {
+    status.textContent = message;
+    status.title = message;
+    status.classList.toggle("error", error);
+  }
+  if (view === "tasks" && editor)
+    $("#status-left").textContent =
+      `${editor.state.doc.length.toLocaleString("zh-CN")} 字 · ${message}`;
+  else if (view === "agents" && selectedAgent !== undefined)
+    $("#status-left").textContent = message;
+  $("#status-left").title = message;
+}
+
+function storeDrafts() {
+  localStorage.setItem(draftStorageKey, JSON.stringify(drafts));
+}
+
+function currentDraftKey() {
+  return view === "tasks"
+    ? taskDraftKey
+    : view === "agents"
+      ? agentDraftKey
+      : null;
+}
+
+function findDraft(kind, target, preferred) {
+  const matches = (entry) =>
+    entry?.kind === kind &&
+    (kind === "task"
+      ? (entry.input.originalName ?? null)
+      : (entry.input.id ?? null)) === target;
+  if (preferred && matches(drafts[preferred]))
+    return [preferred, drafts[preferred]];
+  if (target !== null)
+    return (
+      Object.entries(drafts).find(([, entry]) => matches(entry)) ?? [null, null]
+    );
+  return [null, null];
+}
+
+function captureTaskInput() {
+  return {
+    revision: formRevision,
+    originalName: currentTask()?.name,
+    name: $("#task-name").value,
+    agent: $("#task-agent").value,
+    cwd: $("#task-cwd").value,
+    prompt: editor.state.doc.toString(),
+    schedule: $("#task-custom-cron").checked
+      ? "cron"
+      : $("#task-schedule").value,
+    time: $("#task-time").value,
+    weekday: $("#task-weekday").value,
+    monthday: $("#task-monthday").value,
+    minute: $("#task-minute").value,
+    cron: $("#task-cron").value,
+    resume: $("#task-resume").checked,
+  };
+}
+
+function captureAgentInput() {
+  return {
+    revision: formRevision,
+    id: selectedAgent,
+    name: $("#agent-name").value,
+    access: $("#agent-access").value,
+    timeout: $("#agent-timeout").value,
+    maxActive: $("#agent-parallel").value,
+  };
+}
+
+function persistDraft() {
+  const key = currentDraftKey();
+  if (
+    !dirty ||
+    !key ||
+    !((view === "tasks" && editor) || (view === "agents" && $("#agent-name")))
+  )
+    return true;
+  try {
+    drafts[key] = {
+      kind: view === "tasks" ? "task" : "agent",
+      input: view === "tasks" ? captureTaskInput() : captureAgentInput(),
+      base: formBase,
+      updatedAt: Date.now(),
+    };
+    storeDrafts();
+    showSaveState("草稿已保存");
+    renderSidebar();
+    return true;
+  } catch (error) {
+    showSaveState(`草稿保存失败：${error.message}`, true);
+    return false;
+  }
+}
+
+function completeDraft(record) {
+  const input = record.input;
+  if (!input.name?.trim()) return false;
+  if (record.kind === "agent")
+    return (
+      ["read", "edit"].includes(input.access) &&
+      Number.isInteger(Number(input.timeout)) &&
+      Number(input.timeout) >= 1 &&
+      Number(input.timeout) <= 180 &&
+      Number.isInteger(Number(input.maxActive)) &&
+      Number(input.maxActive) >= 1 &&
+      Number(input.maxActive) <= 8
+    );
+  if (!input.cwd?.trim() || !input.prompt?.trim() || !input.agent) return false;
+  try {
+    scheduleCron(input);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function recoverCommittedDrafts() {
+  // A close can happen after the main process saves, before its reply reaches this window.
+  for (const record of Object.values(drafts)) {
+    if (!completeDraft(record)) continue;
+    const input = record.input;
+    const target =
+      record.kind === "task"
+        ? db.tasks.find(
+            (task) => task.name === (input.originalName || input.name.trim()),
+          )
+        : db.agents.find((agent) =>
+            input.id ? agent.id === input.id : agent.name === input.name.trim(),
+          );
+    if (!target) continue;
+    const matches =
+      record.kind === "task"
+        ? target.name === input.name.trim() &&
+          target.to === input.agent &&
+          target.cwd === input.cwd.trim() &&
+          target.prompt === input.prompt.trim() &&
+          Boolean(target.resume) === Boolean(input.resume) &&
+          (scheduleCron(input) === null
+            ? Boolean(target.when.source)
+            : target.when.cron === scheduleCron(input))
+        : target.name === input.name.trim() &&
+          target.access === input.access &&
+          target.timeout === Number(input.timeout) &&
+          target.maxActive === Number(input.maxActive);
+    if (!matches) continue;
+    if (record.kind === "task") input.originalName = target.name;
+    else input.id = target.id;
+    input.revision = db.revision;
+    record.base = target;
+  }
+  storeDrafts();
+}
+
+async function autosaveForm(force = false) {
+  clearTimeout(autoSaveTimer);
+  if (autoSaving) {
+    await autoSaving.catch(() => {});
+    return autosaveForm(force);
+  }
   if (!dirty) return true;
-  return window.desk.call("confirm", { message: "更改尚未保存，放弃更改？" });
+  if (!persistDraft()) {
+    if (force) throw new Error("无法保存草稿。");
+    return false;
+  }
+  const key = currentDraftKey();
+  const record = structuredClone(drafts[key]);
+  if (!record) return false;
+  if (!force && !completeDraft(record)) return false;
+  const input = record.input;
+  const target =
+    record.kind === "task"
+      ? (db.tasks.find((task) => task.name === input.originalName) ?? null)
+      : (db.agents.find((agent) => agent.id === input.id) ?? null);
+  if (
+    input.revision !== db.revision &&
+    JSON.stringify(target) === JSON.stringify(record.base)
+  )
+    input.revision = db.revision;
+  const fingerprint = JSON.stringify(drafts[key].input);
+  const newTask = record.kind === "task" && !input.originalName;
+  if (newTask && currentDraftKey() === key) $("#task-name").readOnly = true;
+  showSaveState("保存中…");
+  autoSaving = (async () => {
+    try {
+      const next = await window.desk.call(
+        record.kind === "task" ? "saveTask" : "saveAgent",
+        input,
+      );
+      const target =
+        record.kind === "task"
+          ? next.tasks.find((task) => task.name === input.name.trim())
+          : next.agents.find(
+              (agent) =>
+                agent.id === input.id ||
+                (!input.id && agent.name === input.name.trim()),
+            );
+      db = next;
+      const unchanged =
+        drafts[key] && JSON.stringify(drafts[key].input) === fingerprint;
+      if (unchanged) delete drafts[key];
+      else if (drafts[key]) {
+        drafts[key].input.revision = next.revision;
+        if (record.kind === "task")
+          drafts[key].input.originalName = target.name;
+        else drafts[key].input.id = target.id;
+        drafts[key].base = target;
+      }
+      storeDrafts();
+      if (currentDraftKey() === key) {
+        formRevision = next.revision;
+        formBase = target;
+        if (record.kind === "task") {
+          selectedTask = target.name;
+          $("#task-name").readOnly = true;
+          $("#document-title").textContent = target.name;
+          if (newTask) {
+            renderTaskToolbar();
+            $("#content .eyebrow").textContent = "TASK";
+            $("#task-activity").hidden = false;
+            renderTaskActivity();
+          }
+        } else {
+          selectedAgent = target.id;
+          $("#document-title").textContent = target.name;
+          $("#content .eyebrow").textContent = "AGENT";
+          $("#content h1").textContent = "编辑智能体";
+        }
+        dirty = !unchanged;
+        $("#dirty-indicator").hidden = !dirty;
+        showSaveState(dirty ? "草稿已保存" : "已自动保存");
+      }
+      renderConnection();
+      renderSidebar();
+      return true;
+    } catch (error) {
+      if (newTask && currentDraftKey() === key && !currentTask())
+        $("#task-name").readOnly = false;
+      showSaveState(`草稿已保存，配置未更新：${error.message}`, true);
+      if (force) throw error;
+      return false;
+    }
+  })();
+  try {
+    return await autoSaving;
+  } finally {
+    autoSaving = null;
+    if (
+      dirty &&
+      drafts[key] &&
+      JSON.stringify(drafts[key].input) !== fingerprint
+    )
+      autoSaveTimer = setTimeout(() => {
+        autosaveForm();
+      }, 800);
+  }
+}
+
+async function openDraft(key) {
+  if (!(await leave())) return;
+  const draft = drafts[key];
+  if (!draft) return;
+  if (draft.kind === "task") {
+    view = "tasks";
+    selectedTask = draft.input.originalName ?? null;
+    taskDraftKey = key;
+  } else {
+    view = "agents";
+    selectedAgent = draft.input.id ?? null;
+    agentDraftKey = key;
+  }
+  dirty = true;
+  render();
 }
 
 async function action(work) {
@@ -188,8 +485,21 @@ function renderSidebar() {
       .filter((item) => item.name.toLowerCase().includes(query))
       .map(
         (item) =>
-          `<button class="list-item ${selectedAgent === item.id ? "selected" : ""}" data-agent="${escape(item.id)}">${icon("agent")}<span class="item-title">${escape(item.name)}</span></button>`,
+          `<button class="list-item ${selectedAgent === item.id ? "selected" : ""}" data-agent="${escape(item.id)}">${icon("agent")}<span class="item-title">${escape(item.name)}</span>${Object.values(drafts).some((draft) => draft.kind === "agent" && draft.input.id === item.id) ? '<span class="draft-label">草稿</span>' : ""}</button>`,
       );
+    items.push(
+      ...Object.entries(drafts)
+        .filter(
+          ([, draft]) =>
+            draft.kind === "agent" &&
+            !db.agents.some((agent) => agent.id === draft.input.id) &&
+            (draft.input.name || "未命名智能体").toLowerCase().includes(query),
+        )
+        .map(
+          ([key, draft]) =>
+            `<button class="list-item ${agentDraftKey === key && selectedAgent !== undefined ? "selected" : ""}" data-draft="${escape(key)}">${icon("agent")}<span class="item-title">${escape(draft.input.name || "未命名智能体")}</span><span class="draft-label">草稿</span></button>`,
+        ),
+    );
   } else {
     $("#list-label").textContent = view === "tasks" ? "任务列表" : "工作区任务";
     $("#search").placeholder = "搜索任务";
@@ -201,8 +511,21 @@ function renderSidebar() {
         const running = db?.state?.runs.some(
           (run) => run.rule === task.name && active(run),
         );
-        return `<button class="list-item ${view === "tasks" && selectedTask === task.name ? "selected" : ""}" data-task="${escape(task.name)}">${icon("file")}<span class="item-title">${escape(task.name)}</span>${running ? '<span class="tiny-dot"></span>' : ""}</button>`;
+        return `<button class="list-item ${view === "tasks" && selectedTask === task.name ? "selected" : ""}" data-task="${escape(task.name)}">${icon("file")}<span class="item-title">${escape(task.name)}</span>${Object.values(drafts).some((draft) => draft.kind === "task" && draft.input.originalName === task.name) ? '<span class="draft-label">草稿</span>' : running ? '<span class="tiny-dot"></span>' : ""}</button>`;
       });
+    items.push(
+      ...Object.entries(drafts)
+        .filter(
+          ([, draft]) =>
+            draft.kind === "task" &&
+            !db.tasks.some((task) => task.name === draft.input.originalName) &&
+            (draft.input.name || "未命名任务").toLowerCase().includes(query),
+        )
+        .map(
+          ([key, draft]) =>
+            `<button class="list-item ${view === "tasks" && taskDraftKey === key ? "selected" : ""}" data-draft="${escape(key)}">${icon("file")}<span class="item-title">${escape(draft.input.name || "未命名任务")}</span><span class="draft-label">草稿</span></button>`,
+        ),
+    );
   }
   $("#item-list").innerHTML = items.length
     ? items.join("")
@@ -217,6 +540,11 @@ function renderSidebar() {
     .forEach(
       (button) => (button.onclick = () => openAgent(button.dataset.agent)),
     );
+  $("#item-list")
+    .querySelectorAll("[data-draft]")
+    .forEach(
+      (button) => (button.onclick = () => openDraft(button.dataset.draft)),
+    );
   document
     .querySelectorAll(".nav-item")
     .forEach((button) =>
@@ -230,6 +558,7 @@ async function openTask(name = null) {
   if (!(await leave())) return;
   view = "tasks";
   selectedTask = name;
+  taskDraftKey = null;
   selectedRun = null;
   dirty = false;
   render();
@@ -239,6 +568,7 @@ async function openAgent(id = null) {
   if (!(await leave())) return;
   view = "agents";
   selectedAgent = id;
+  agentDraftKey = null;
   dirty = false;
   render();
 }
@@ -246,18 +576,23 @@ async function openAgent(id = null) {
 function renderTask() {
   const task = currentTask();
   if (selectedTask && !task) selectedTask = null;
-  const schedule = scheduleOf(task);
-  formRevision = db.revision;
+  const [draftKey, draft] = findDraft("task", selectedTask, taskDraftKey);
+  taskDraftKey = draftKey ?? crypto.randomUUID();
+  const fields = draft?.input;
+  const schedule = fields
+    ? { ...fields, mode: fields.schedule }
+    : scheduleOf(task);
+  formRevision = fields?.revision ?? db.revision;
+  formBase = draft?.base ?? task ?? null;
+  dirty = Boolean(draft);
   $("#document-title").textContent = task?.name || "新建任务";
-  const line = currentLine();
-  $("#toolbar-actions").innerHTML =
-    `${task ? `<button class="icon-button" id="delete-task" title="删除任务" aria-label="删除任务">${icon("trash")}</button><button class="button" id="pause-task" ${db.state ? "" : "disabled"}>${icon(line?.paused ? "play" : "pause")}${line?.paused ? "恢复" : "暂停"}</button>` : ""}<button class="button" id="save-task">保存</button><button class="button primary" id="run-task" ${db.state ? "" : "disabled"}>${icon("play")}运行</button>`;
+  renderTaskToolbar();
   $("#content").innerHTML = `<article class="document">
     <div class="eyebrow">${task ? "TASK" : "NEW TASK"}</div>
-    <input class="document-title-input" id="task-name" aria-label="任务名称" placeholder="未命名任务" value="${escape(task?.name ?? "")}" maxlength="100" ${task ? "readonly" : ""}>
+    <input class="document-title-input" id="task-name" aria-label="任务名称" placeholder="未命名任务" value="${escape(fields?.name ?? task?.name ?? "")}" maxlength="100" ${task ? "readonly" : ""}>
     <div class="metadata">
       <div class="meta-row"><span class="meta-label">${icon("agent")}智能体</span><div class="meta-control"><select id="task-agent" aria-label="执行智能体">${db.agents.map((agent) => `<option value="${escape(agent.id)}" ${agent.id === task?.to ? "selected" : ""}>${escape(agent.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
-      <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
+      <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
       <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}执行时间</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="执行周期"><option value="manual">手动运行</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
       <div class="schedule-help small-note" id="monthday-note" hidden>没有所选日期的月份会跳过。</div>
       <details class="schedule-advanced" id="schedule-advanced"><summary>高级设置</summary><label class="checkbox-label"><input type="checkbox" id="task-custom-cron" ${schedule.mode === "cron" ? "checked" : ""}>使用 Cron 表达式</label><div class="advanced-cron" id="task-cron-fields" hidden><input class="cron-input" id="task-cron" aria-label="Cron 表达式" placeholder="0 9 * * *" value="${escape(schedule.cron)}"><span class="small-note">用于复杂的执行周期</span></div></details>
@@ -265,7 +600,7 @@ function renderTask() {
     <div class="section-label">任务内容</div>
     <div id="form-error" class="form-error" hidden></div>
     <div class="editor-wrap" id="task-editor"></div>
-    <div class="editor-foot"><label class="checkbox-label"><input type="checkbox" id="task-resume" ${task?.resume ? "checked" : ""}>沿用上一次会话</label><span>Markdown · Ctrl+S 保存</span></div>
+    <div class="editor-foot"><label class="checkbox-label"><input type="checkbox" id="task-resume" ${(fields?.resume ?? task?.resume) ? "checked" : ""}>沿用上一次会话</label><span>Markdown · 自动保存</span></div>
     <div id="task-activity" class="task-activity" ${task ? "" : "hidden"}></div>
   </article>`;
   $("#task-schedule").value =
@@ -273,6 +608,7 @@ function renderTask() {
   $("#task-weekday").value = schedule.weekday;
   $("#task-monthday").value = schedule.monthday;
   $("#task-minute").value = schedule.minute;
+  if (fields) $("#task-agent").value = fields.agent;
   const updateSchedule = () => {
     const advanced = $("#task-custom-cron").checked;
     const mode = advanced ? "cron" : $("#task-schedule").value;
@@ -300,7 +636,7 @@ function renderTask() {
   editor = new EditorView({
     parent: $("#task-editor"),
     state: EditorState.create({
-      doc: task?.prompt ?? "",
+      doc: fields?.prompt ?? task?.prompt ?? "",
       extensions: [
         markdown(),
         history(),
@@ -355,6 +691,16 @@ function renderTask() {
         setDirty();
       }
     });
+  renderTaskActivity();
+  if (dirty) setDirty();
+  else showSaveState("自动保存");
+}
+
+function renderTaskToolbar() {
+  const task = currentTask();
+  const line = currentLine();
+  $("#toolbar-actions").innerHTML =
+    `${task ? `<button class="icon-button" id="delete-task" title="删除任务" aria-label="删除任务">${icon("trash")}</button><button class="button" id="pause-task" ${db.state ? "" : "disabled"}>${icon(line?.paused ? "play" : "pause")}${line?.paused ? "恢复" : "暂停"}</button>` : ""}<span id="save-state" class="save-status">${escape(saveMessage)}</span><button class="button" id="save-task">保存</button><button class="button primary" id="run-task" ${db.state ? "" : "disabled"}>${icon("play")}运行</button>`;
   $("#save-task").onclick = () => action(saveTask);
   $("#run-task").onclick = () =>
     action(async () => {
@@ -388,6 +734,8 @@ function renderTask() {
   if ($("#delete-task"))
     $("#delete-task").onclick = () =>
       action(async () => {
+        clearTimeout(autoSaveTimer);
+        if (autoSaving) await autoSaving.catch(() => {});
         if (
           !(await window.desk.call("confirm", {
             message: `删除任务“${selectedTask}”？已有运行记录会保留。`,
@@ -395,39 +743,22 @@ function renderTask() {
         )
           return;
         db = await window.desk.call("deleteTask", {
-          revision: formRevision,
+          revision: db.revision,
           name: selectedTask,
         });
         dirty = false;
+        delete drafts[taskDraftKey];
+        storeDrafts();
+        taskDraftKey = null;
         selectedTask = db.tasks[0]?.name ?? null;
         render();
         toast("任务已删除");
       });
-  renderTaskActivity();
-  setDirty(dirty);
 }
 
 async function saveTask(notify = true) {
-  const input = {
-    revision: formRevision,
-    originalName: currentTask()?.name,
-    name: $("#task-name").value,
-    agent: $("#task-agent").value,
-    cwd: $("#task-cwd").value,
-    prompt: editor.state.doc.toString(),
-    schedule: $("#task-custom-cron").checked
-      ? "cron"
-      : $("#task-schedule").value,
-    time: $("#task-time").value,
-    weekday: $("#task-weekday").value,
-    monthday: $("#task-monthday").value,
-    minute: $("#task-minute").value,
-    cron: $("#task-cron").value,
-    resume: $("#task-resume").checked,
-  };
-  db = await window.desk.call("saveTask", input);
-  selectedTask = input.name.trim();
-  dirty = false;
+  if (!dirty && !currentTask()) setDirty();
+  await autosaveForm(true);
   render();
   if (notify) toast("已保存");
 }
@@ -618,14 +949,25 @@ function renderAgents() {
 
 function renderAgentForm() {
   const agent = db.agents.find((item) => item.id === selectedAgent);
-  formRevision = db.revision;
+  const [draftKey, draft] = findDraft("agent", selectedAgent, agentDraftKey);
+  agentDraftKey = draftKey ?? crypto.randomUUID();
+  const fields = draft?.input;
+  formRevision = fields?.revision ?? db.revision;
+  formBase = draft?.base ?? agent ?? null;
+  dirty = Boolean(draft);
   $("#document-title").textContent = agent?.name || "新建智能体";
   $("#toolbar-actions").innerHTML =
-    `${agent && db.agents.length > 1 ? `<button class="icon-button" id="delete-agent" title="删除智能体" aria-label="删除智能体">${icon("trash")}</button>` : ""}<button class="button primary" id="save-agent">保存</button>`;
+    `${agent && db.agents.length > 1 ? `<button class="icon-button" id="delete-agent" title="删除智能体" aria-label="删除智能体">${icon("trash")}</button>` : ""}<span id="save-state" class="save-status">自动保存</span><button class="button primary" id="save-agent">保存</button>`;
   $("#status-left").textContent = "智能体配置";
   $("#content").innerHTML =
     `<article class="document"><button class="button subtle back-button" id="back-agents">${icon("arrow")}全部智能体</button><div class="eyebrow">${agent ? "AGENT" : "NEW AGENT"}</div><h1>${agent ? "编辑智能体" : "添加智能体"}</h1><div class="agent-info">执行工具：DeepSeek Harness<br>复用本机安装与模型配置，每次任务独立执行。</div><div class="form-field"><label for="agent-name">名称</label><input id="agent-name" placeholder="例如：笔记助手" value="${escape(agent?.name || "")}" maxlength="100"></div><div class="form-field"><label for="agent-access">权限</label><select id="agent-access"><option value="read">只读</option><option value="edit">工作目录可写</option></select><div class="help">在任务内容中说明角色与工作要求。</div></div><div class="form-columns"><div class="form-field"><label for="agent-timeout">单次执行上限（分钟）</label><input type="number" id="agent-timeout" min="1" max="180" value="${agent?.timeout ?? 30}"></div><div class="form-field"><label for="agent-parallel">同时执行数量</label><input type="number" id="agent-parallel" min="1" max="8" value="${agent?.maxActive ?? 1}"></div></div><div id="form-error" class="form-error"></div></article>`;
   $("#agent-access").value = agent?.access === "edit" ? "edit" : "read";
+  if (fields) {
+    $("#agent-name").value = fields.name;
+    $("#agent-access").value = fields.access;
+    $("#agent-timeout").value = fields.timeout;
+    $("#agent-parallel").value = fields.maxActive;
+  }
   $("#content")
     .querySelectorAll("input, select")
     .forEach((input) => input.addEventListener("input", () => setDirty()));
@@ -639,6 +981,8 @@ function renderAgentForm() {
   if ($("#delete-agent"))
     $("#delete-agent").onclick = () =>
       action(async () => {
+        clearTimeout(autoSaveTimer);
+        if (autoSaving) await autoSaving.catch(() => {});
         if (
           !(await window.desk.call("confirm", {
             message: `删除智能体“${agent.name}”？`,
@@ -647,24 +991,23 @@ function renderAgentForm() {
           return;
         db = await window.desk.call("deleteAgent", {
           id: agent.id,
-          revision: formRevision,
+          revision: db.revision,
         });
         dirty = false;
+        delete drafts[agentDraftKey];
+        storeDrafts();
+        agentDraftKey = null;
         selectedAgent = undefined;
         render();
         toast("已删除");
       });
+  if (dirty) setDirty();
+  else showSaveState("自动保存");
 }
 
 async function saveAgent() {
-  db = await window.desk.call("saveAgent", {
-    id: selectedAgent,
-    revision: formRevision,
-    name: $("#agent-name").value,
-    access: $("#agent-access").value,
-    timeout: $("#agent-timeout").value,
-    maxActive: $("#agent-parallel").value,
-  });
+  if (!dirty && !selectedAgent) setDirty();
+  await autosaveForm(true);
   dirty = false;
   selectedAgent = undefined;
   render();
@@ -685,10 +1028,13 @@ function render() {
 }
 
 async function refresh(initial = false) {
-  if (refreshing) return;
+  if (refreshing || autoSaving) return;
   refreshing = true;
   try {
+    const requestRevision = db?.revision;
     const next = await window.desk.call("snapshot");
+    if (autoSaving || (requestRevision && db?.revision !== requestRevision))
+      return;
     const previousRunState = db?.state?.runs.find(
       (run) => run.id === selectedRun,
     )?.state;
@@ -703,7 +1049,22 @@ async function refresh(initial = false) {
       hasMore = db.state?.hasMore ?? false;
     }
     if (initial) {
-      selectedTask = db.tasks[0]?.name ?? null;
+      recoverCommittedDrafts();
+      const latest = Object.entries(drafts).sort(
+        (a, b) => b[1].updatedAt - a[1].updatedAt,
+      )[0];
+      if (latest) {
+        const [key, draft] = latest;
+        if (draft.kind === "task") {
+          view = "tasks";
+          selectedTask = draft.input.originalName ?? null;
+          taskDraftKey = key;
+        } else {
+          view = "agents";
+          selectedAgent = draft.input.id ?? null;
+          agentDraftKey = key;
+        }
+      } else selectedTask = db.tasks[0]?.name ?? null;
       render();
     } else {
       renderConnection();
@@ -761,17 +1122,11 @@ document.addEventListener("click", (event) => {
   if (event.target.closest("a")) event.preventDefault();
 });
 window.addEventListener("beforeunload", (event) => {
-  if (!dirty || allowedClose) return;
-  event.preventDefault();
-  event.returnValue = false;
-  window.desk
-    .call("confirm", { message: "更改尚未保存，仍然关闭？" })
-    .then((confirmed) => {
-      if (confirmed) {
-        allowedClose = true;
-        window.close();
-      }
-    });
+  clearTimeout(autoSaveTimer);
+  if (dirty && !persistDraft()) {
+    event.preventDefault();
+    event.returnValue = false;
+  }
 });
 await refresh(true);
 setInterval(() => refresh(), 2200);
