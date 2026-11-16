@@ -1,3 +1,4 @@
+import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { readFile, writeFile, appendFile, mkdir, unlink } from "node:fs/promises";
@@ -33,7 +34,14 @@ export async function runFlow(options, hooks = {}) {
     if (["done", "cancelled"].includes(run?.status)) { const cached = { type: "final", text: run.finalText || run.summary || "工作流已完成", usage: {}, cached: true }; emit(cached); return cached; }
     if (!run) {
       const settings = JSON.parse(await readFile(path.join(options.home, "desk/platform.json"), "utf8"));
-      run = { id: session, createdAt: new Date().toISOString(), status: "routing", workflowId: options.workflow || "auto", catalog: settings.workflows.filter(entry => entry.published).map(entry => entry.published), agents: settings.agents, router: settings.router, input: options.input ?? options.prompt ?? "", initialState: options.initialState || {}, cwd: options.cwd, autoloopRun: Number(process.env.AGENT_AUTOLOOP_RUN) || null };
+      const testId = options.testId || options["test-id"];
+      let test;
+      if (testId) {
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(testId)) throw new Error("测试编号无效");
+        test = JSON.parse(await readFile(path.join(options.home, "desk/tests", `${testId}.json`), "utf8"));
+        if (test.id !== testId || test.workflow.id !== options.workflow) throw new Error("测试快照与工作流不一致");
+      }
+      run = { id: session, createdAt: new Date().toISOString(), status: "routing", workflowId: options.workflow || "auto", catalog: test ? [test.workflow] : settings.workflows.filter(isWorkflowEnabled).map(entry => entry.published), agents: test?.agents || settings.agents, router: test?.router || settings.router, testId: testId || null, input: options.input ?? options.prompt ?? "", initialState: options.initialState || {}, cwd: options.cwd, autoloopRun: Number(process.env.AGENT_AUTOLOOP_RUN) || null };
       await save();
     }
     if (!run.workflow) {

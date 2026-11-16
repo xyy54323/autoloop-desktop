@@ -1,3 +1,5 @@
+import { setPageContent } from "./page.js";
+import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { EditorState } from "@codemirror/state";
 import {
   EditorView,
@@ -88,8 +90,9 @@ const viewNames = {
   workflows: "工作流",
   scheduler: "调度设置",
 };
-viewNames.agents = "外部 Agent";
-const platformUI = createPlatformUI({ call: (...args) => window.desk.call(...args), escape, icon, toast, getView: () => view, nativeRefresh: () => refresh() });
+viewNames.agents = "Agent";
+viewNames.scheduler = "Agent";
+const platformUI = createPlatformUI({ call: (...args) => window.desk.call(...args), escape, icon, toast, getView: () => view, navigate: async next => { if (!await leave()) return; view = next; dirty = false; selectedRun = null; $("#search").value = ""; render(); }, nativeRefresh: () => refresh() });
 const active = (run) => ["claimed", "queued", "unknown"].includes(run.state);
 const stateLabel = (run) =>
   ({
@@ -489,7 +492,7 @@ function renderConnection() {
 }
 
 function renderSidebar() {
-  document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === view));
+  document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === (view === "scheduler" ? "agents" : view)));
   $("#section-title").textContent = viewNames[view];
   $("#window-caption").textContent = viewNames[view];
   if (platformUI.sidebar(view)) return;
@@ -607,11 +610,11 @@ function renderTask() {
   dirty = Boolean(draft);
   $("#document-title").textContent = task?.name || "新建任务";
   renderTaskToolbar();
-  $("#content").innerHTML = `<article class="document">
+  setPageContent(`<article class="document">
     <div class="eyebrow">${task ? "TASK" : "NEW TASK"}</div>
     <input class="document-title-input" id="task-name" aria-label="任务名称" placeholder="未命名任务" value="${escape(fields?.name ?? task?.name ?? "")}" maxlength="100" ${task ? "readonly" : ""}>
     <div class="metadata">
-      <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}<option value="auto">按调度设置选择</option>${(db.platform?.workflows || []).filter(item => item.published).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
+      <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}<option value="auto">按调度设置选择</option>${(db.platform?.workflows || []).filter(isWorkflowEnabled).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
       <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
       <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}执行时间</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="执行周期"><option value="manual">手动运行</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
       <div class="schedule-help small-note" id="monthday-note" hidden>没有所选日期的月份会跳过。</div>
@@ -622,7 +625,7 @@ function renderTask() {
     <div class="editor-wrap" id="task-editor"></div>
     <div class="editor-foot"><label class="checkbox-label"><input type="checkbox" id="task-resume" ${(fields?.resume ?? task?.resume) ? "checked" : ""}>沿用上一次会话</label><span>Markdown · 自动保存</span></div>
     <div id="task-activity" class="task-activity" ${task ? "" : "hidden"}></div>
-  </article>`;
+  </article>`);
   $("#task-schedule").value =
     schedule.mode === "cron" ? "manual" : schedule.mode;
   $("#task-weekday").value = schedule.weekday;
@@ -647,7 +650,7 @@ function renderTask() {
       : "高级设置";
   };
   const updateAccess = () => {
-    $("#access-note").textContent = $("#task-workflow").value === "auto" ? "自动或人工分配，见调度设置" : "";
+    $("#access-note").textContent = $("#task-workflow").value === "auto" ? "自动或人工分配，见 Agent → 调度设置" : "";
     $("#task-resume").closest("label").hidden = Boolean($("#task-workflow").value);
   };
   updateSchedule();
@@ -799,8 +802,7 @@ function renderInbox() {
   $("#document-title").textContent = "待你决定";
   $("#toolbar-actions").innerHTML = "";
   $("#status-left").textContent = `${cards.length} 条待处理`;
-  $("#content").innerHTML =
-    `<article class="document"><div class="eyebrow">INBOX</div><div class="section-header"><h1>待确认</h1><span class="number">${String(cards.length).padStart(2, "0")}</span></div>${cards.length ? cards.map((card) => `<section class="card-document" data-card="${card.id}"><div class="card-meta"><span>${escape(card.rule || "工作区通知")}</span><span>${escape(date(card.createdAt))}</span><span>#${card.id}</span></div><h2>${escape(card.title)}</h2><div class="card-text">${escape(card.text)}</div><div class="choice-buttons">${card.options.map((option, index) => `<button class="button ${card.recommend === index ? "primary" : ""}" data-choice="${index}" ${db.state ? "" : "disabled"}>${escape(option)}</button>`).join("")}<button class="button subtle" data-resolve>结束此事项</button></div>${card.kind === "ask" ? '<form class="card-response"><input name="answer" placeholder="或输入其他回答…" aria-label="其他回答" maxlength="10000"><button class="button" type="submit">发送</button></form>' : ""}</section>`).join("") : `<div class="empty">${icon("check")}<h2>暂时没有需要确认的事</h2><p>智能体需要你决定时，会出现在这里。</p></div>`}</article>`;
+  setPageContent(`<article class="document"><div class="eyebrow">INBOX</div><div class="section-header"><h1>待确认</h1><span class="number">${String(cards.length).padStart(2, "0")}</span></div>${cards.length ? cards.map((card) => `<section class="card-document" data-card="${card.id}"><div class="card-meta"><span>${escape(card.rule || "工作区通知")}</span><span>${escape(date(card.createdAt))}</span><span>#${card.id}</span></div><h2>${escape(card.title)}</h2><div class="card-text">${escape(card.text)}</div><div class="choice-buttons">${card.options.map((option, index) => `<button class="button ${card.recommend === index ? "primary" : ""}" data-choice="${index}" ${db.state ? "" : "disabled"}>${escape(option)}</button>`).join("")}<button class="button subtle" data-resolve>结束此事项</button></div>${card.kind === "ask" ? '<form class="card-response"><input name="answer" placeholder="或输入其他回答…" aria-label="其他回答" maxlength="10000"><button class="button" type="submit">发送</button></form>' : ""}</section>`).join("") : `<div class="empty">${icon("check")}<h2>暂时没有需要确认的事</h2><p>智能体需要你决定时，会出现在这里。</p></div>`}</article>`);
   for (const section of $("#content").querySelectorAll("[data-card]")) {
     const id = Number(section.dataset.card);
     section.querySelectorAll("[data-choice]").forEach(
@@ -886,12 +888,11 @@ function renderHistory() {
     await applyHistoryRemoval(await window.desk.call("clearHistory"));
   });
   $("#status-left").textContent = `已加载 ${runs.length} 条记录`;
-  $("#content").innerHTML =
-    `<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => renderRunRow({
+  setPageContent(`<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => renderRunRow({
       id: run.id, name: run.rule, summary: run.summary || run.error || "等待执行结果",
       reference: `#${run.id}`, agent: db.agents.find(agent => agent.id === run.agent)?.name || run.agent,
       canDelete: Boolean(db.state) && run.canDelete, datetime: run.createdAt, time: date(run.createdAt), statusLabel: stateLabel(run), statusClass: stateClass(run),
-    }, escape, icon)).join("")}</div>` : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`;
+    }, escape, icon)).join("")}</div>` : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`);
   bindRunButtons($("#content"));
   bindHistoryDeletion($("#content"));
   if ($("#load-more"))
@@ -942,8 +943,7 @@ async function renderRecord() {
   if (run?.canDelete) $("#toolbar-actions").insertAdjacentHTML("beforeend", `<button class="button danger" data-delete-history="native" data-history-id="${id}" data-history-created-at="${escape(run.createdAt)}">${icon("trash")}删除记录</button>`);
   bindHistoryDeletion($("#toolbar-actions"));
   bindRunButtons($("#toolbar-actions"));
-  $("#content").innerHTML =
-    `<article class="document"><button class="button subtle back-button" id="back-history">${icon("arrow")}运行记录</button><div class="eyebrow">RUN #${id}</div><h1 class="record-title">${escape(run?.rule || "运行详情")}</h1><div class="record-meta"><span>${escape(run ? stateLabel(run) : "")}</span><span>${escape(date(run?.createdAt))}</span><span>${escape(db.agents.find((agent) => agent.id === run?.agent)?.name || run?.agent || "")}</span></div><div id="record-output" class="markdown"><p class="muted">正在读取…</p></div><details class="details-toggle"><summary>执行详情</summary><pre id="record-timeline" class="timeline"></pre></details></article>`;
+  setPageContent(`<article class="document"><button class="button subtle back-button" id="back-history">${icon("arrow")}运行记录</button><div class="eyebrow">RUN #${id}</div><h1 class="record-title">${escape(run?.rule || "运行详情")}</h1><div class="record-meta"><span>${escape(run ? stateLabel(run) : "")}</span><span>${escape(date(run?.createdAt))}</span><span>${escape(db.agents.find((agent) => agent.id === run?.agent)?.name || run?.agent || "")}</span></div><div id="record-output" class="markdown"><p class="muted">正在读取…</p></div><details class="details-toggle"><summary>执行详情</summary><pre id="record-timeline" class="timeline"></pre></details></article>`);
   $("#back-history").onclick = () => {
     selectedRun = null;
     render();
@@ -982,15 +982,14 @@ function renderAgents() {
     `<button class="button" id="new-agent">${icon("plus")}添加智能体</button>`;
   $("#new-agent").onclick = () => openAgent();
   $("#status-left").textContent = `${db.agents.length} 个智能体`;
-  $("#content").innerHTML =
-    `<article class="document"><div class="eyebrow">AGENTS</div><div class="section-header"><h1>智能体</h1><span class="number">${String(db.agents.length).padStart(2, "0")}</span></div>${db.agents
+  setPageContent(`<article class="document"><div class="eyebrow">AGENTS</div><div class="section-header"><h1>智能体</h1><span class="number">${String(db.agents.length).padStart(2, "0")}</span></div>${db.agents
       .map((agent) => {
         const online = db.state?.agents.find(
           (item) => item.id === agent.id,
         )?.online;
         return `<div class="agent-row" data-agent="${escape(agent.id)}" role="button" tabindex="0"><div class="agent-monogram">d.</div><div class="agent-body"><h2>${escape(agent.name)}</h2><p>DeepSeek Harness · ${agent.access === "read" ? "只读" : agent.access === "full" ? "完整权限" : "工作目录可写"} · ${agent.timeout} 分钟</p></div><span class="agent-presence"><span class="connection-dot ${online ? "online" : ""}"></span>${online ? "在线" : "离线"}</span>${icon("chevron")}</div>`;
       })
-      .join("")}</article>`;
+      .join("")}</article>`);
   $("#content")
     .querySelectorAll("[data-agent]")
     .forEach((row) => {
@@ -1013,8 +1012,7 @@ function renderAgentForm() {
   $("#toolbar-actions").innerHTML =
     `${agent && db.agents.length > 1 ? `<button class="icon-button" id="delete-agent" title="删除智能体" aria-label="删除智能体">${icon("trash")}</button>` : ""}<span id="save-state" class="save-status">自动保存</span><button class="button primary" id="save-agent">保存</button>`;
   $("#status-left").textContent = "智能体配置";
-  $("#content").innerHTML =
-    `<article class="document"><button class="button subtle back-button" id="back-agents">${icon("arrow")}全部智能体</button><div class="eyebrow">${agent ? "AGENT" : "NEW AGENT"}</div><h1>${agent ? "编辑智能体" : "添加智能体"}</h1><div class="agent-info">执行工具：DeepSeek Harness<br>复用本机安装与模型配置，每次任务独立执行。</div><div class="form-field"><label for="agent-name">名称</label><input id="agent-name" placeholder="例如：笔记助手" value="${escape(agent?.name || "")}" maxlength="100"></div><div class="form-field"><label for="agent-access">权限</label><select id="agent-access"><option value="read">只读</option><option value="edit">工作目录可写</option></select><div class="help">在任务内容中说明角色与工作要求。</div></div><div class="form-columns"><div class="form-field"><label for="agent-timeout">单次执行上限（分钟）</label><input type="number" id="agent-timeout" min="1" max="180" value="${agent?.timeout ?? 30}"></div><div class="form-field"><label for="agent-parallel">同时执行数量</label><input type="number" id="agent-parallel" min="1" max="8" value="${agent?.maxActive ?? 1}"></div></div><div id="form-error" class="form-error"></div></article>`;
+  setPageContent(`<article class="document"><button class="button subtle back-button" id="back-agents">${icon("arrow")}全部智能体</button><div class="eyebrow">${agent ? "AGENT" : "NEW AGENT"}</div><h1>${agent ? "编辑智能体" : "添加智能体"}</h1><div class="agent-info">执行工具：DeepSeek Harness<br>复用本机安装与模型配置，每次任务独立执行。</div><div class="form-field"><label for="agent-name">名称</label><input id="agent-name" placeholder="例如：笔记助手" value="${escape(agent?.name || "")}" maxlength="100"></div><div class="form-field"><label for="agent-access">权限</label><select id="agent-access"><option value="read">只读</option><option value="edit">工作目录可写</option></select><div class="help">在任务内容中说明角色与工作要求。</div></div><div class="form-columns"><div class="form-field"><label for="agent-timeout">单次执行上限（分钟）</label><input type="number" id="agent-timeout" min="1" max="180" value="${agent?.timeout ?? 30}"></div><div class="form-field"><label for="agent-parallel">同时执行数量</label><input type="number" id="agent-parallel" min="1" max="8" value="${agent?.maxActive ?? 1}"></div></div><div id="form-error" class="form-error"></div></article>`);
   $("#agent-access").value = agent?.access === "edit" ? "edit" : "read";
   if (fields) {
     $("#agent-name").value = fields.name;

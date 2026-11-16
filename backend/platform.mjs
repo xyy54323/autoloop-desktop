@@ -1,3 +1,4 @@
+import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { readFile, writeFile, mkdir, unlink, readdir, stat, open } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -108,26 +109,76 @@ export class Platform {
       if (input.publish && errors.length) throw new Error(errors.join("\n"));
       if (input.publish) {
         if (data.workflows.some(item => item.id !== workflow.id && item.published?.name === workflow.name)) throw new Error("已启用的工作流名称不能重复");
-        await mkdir(this.directory, { recursive: true });
-        const checkFile = path.join(this.directory, `.check-${randomUUID()}.py`);
-        try { await writeFile(checkFile, generateWorkflowCode(workflow), { mode: 0o600 }); await exec(this.python, ["-c", "import sys; from pathlib import Path; from langgraph.graph import StateGraph; compile(Path(sys.argv[1]).read_text(encoding='utf-8'), 'workflow.py', 'exec')", checkFile], { timeout: 15000, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } }); }
-        catch (error) { throw new Error(`Python 代码检查失败：${error.stderr || error.message}`); }
-        finally { await unlink(checkFile).catch(() => {}); }
+        await this.checkWorkflow(workflow, data.agents);
       }
-      const entry = { id: workflow.id, draft: workflow, published: input.publish ? { ...workflow, publishedAt: new Date().toISOString() } : previous?.published || null, errors, updatedAt: new Date().toISOString() };
+      if (previous?.published && workflow.name.trim() && workflow.name !== previous.draft.name) this.checkName(data, workflow.id, workflow.name);
+      const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published: input.publish ? { ...workflow, publishedAt: new Date().toISOString() } : previous?.published ? { ...previous.published, name: workflow.name.trim() || previous.published.name } : null, errors, updatedAt: new Date().toISOString() };
       if (index < 0) data.workflows.push(entry); else data.workflows[index] = entry;
     });
+  }
+  checkName(data, id, name) {
+    if (typeof name !== "string" || !name.trim() || name.length > 120) throw new Error("名称需为 1–120 个字符");
+    if (data.workflows.some(item => item.id !== id && [item.draft.name, item.published?.name].some(value => value?.trim().toLowerCase() === name.trim().toLowerCase()))) throw new Error("工作流名称已存在");
+  }
+  renameWorkflow(input) {
+    return this.update(input.revision, data => {
+      const entry = data.workflows.find(item => item.id === input.id);
+      if (!entry) throw new Error("工作流不存在");
+      this.checkName(data, input.id, input.name);
+      entry.draft.name = input.name.trim();
+      if (entry.published) entry.published.name = entry.draft.name;
+      entry.updatedAt = new Date().toISOString();
+    });
+  }
+  async setWorkflowEnabled(input) {
+    if (typeof input.enabled !== "boolean") throw new Error("启用状态无效");
+    if (!input.enabled) return this.update(input.revision, data => {
+      const entry = data.workflows.find(item => item.id === input.id);
+      if (!entry) throw new Error("工作流不存在");
+      entry.enabled = false; entry.updatedAt = new Date().toISOString();
+    });
+    const data = await this.read();
+    const entry = data.workflows.find(item => item.id === input.id);
+    if (!entry) throw new Error("工作流不存在");
+    return this.saveWorkflow({ revision: input.revision || data.revision, workflow: entry.draft, publish: true });
+  }
+  async checkWorkflow(workflow, agents) {
+    const errors = validateWorkflow(workflow, agents);
+    if (errors.length) throw new Error(errors.join("\n"));
+    await mkdir(this.directory, { recursive: true });
+    const checkFile = path.join(this.directory, `.check-${randomUUID()}.py`);
+    try { await writeFile(checkFile, generateWorkflowCode(workflow), { mode: 0o600 }); await exec(this.python, ["-c", "import sys; from pathlib import Path; from langgraph.graph import StateGraph; compile(Path(sys.argv[1]).read_text(encoding='utf-8'), 'workflow.py', 'exec')", checkFile], { timeout: 15000, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } }); }
+    catch (error) { throw new Error(`Python 代码检查失败：${error.stderr || error.message}`); }
+    finally { await unlink(checkFile).catch(() => {}); }
+  }
+  async readTest(id, workflowId) {
+    if (!validId(id)) throw new Error("测试编号无效");
+    const test = JSON.parse(await readFile(path.join(this.directory, "tests", `${id}.json`), "utf8"));
+    if (test.id !== id || test.workflow.id !== workflowId) throw new Error("测试快照与工作流不一致");
+    return test;
   }
   deleteWorkflow(input) {
     return this.update(input.revision, async data => {
       if (!validId(input.id) || !data.workflows.some(entry => entry.id === input.id)) throw new Error("工作流不存在，请刷新列表");
-      const { rules } = await this.desk.configuration();
-      const references = rules.rules.filter(rule => this.workflowOf(rule, rules.agents) === input.id);
+      const { rules, revision } = await this.desk.configuration();
+      const linked = rules.rules.filter(rule => this.workflowOf(rule, rules.agents) === input.id);
+      const references = linked.filter(rule => !this.isTestRule(rule, rules.agents));
       if (references.length) throw new Error(`工作流仍被任务引用：${references.map(rule => rule.name).slice(0, 3).join("、")}。请先解除关联`);
-      if ((await this.snapshot()).runs.some(run => run.workflowId === input.id && ["running", "waiting", "routing"].includes(run.state))) throw new Error("工作流仍在运行或等待确认");
+      if ((await this.snapshot({ all: true })).runs.some(run => run.workflowId === input.id && ["running", "waiting", "routing"].includes(run.state))) throw new Error("工作流仍在运行或等待确认");
+      const tests = new Set(linked.filter(rule => this.isTestRule(rule, rules.agents)).map(rule => rule.name));
+      if (tests.size) {
+        const state = await this.desk.request("/v1/state");
+        if (state.runs.some(run => tests.has(run.rule) && ["queued", "claimed", "unknown"].includes(run.state)) || state.cards.some(card => tests.has(card.rule))) throw new Error("测试仍在运行或等待确认");
+        await this.desk.mutate(revision, stored => {
+          const agents = new Set(stored.rules.filter(rule => tests.has(rule.name)).map(rule => rule.to));
+          stored.rules = stored.rules.filter(rule => !tests.has(rule.name));
+          for (const id of agents) if (!stored.rules.some(rule => rule.to === id)) delete stored.agents[id];
+        });
+      }
       data.workflows = data.workflows.filter(entry => entry.id !== input.id);
     });
   }
+  isTestRule(rule, agents) { const agent = agents[rule.to]; return agent?.use === "desk-flow" && Boolean(agent.command?.includes("--workflow") && agent.command?.includes("--test-id")); }
   workflowOf(rule, agents) { const command = agents[rule.to]?.command || []; const position = command.indexOf("--workflow"); return position < 0 ? null : command[position + 1]; }
   stateOf(rule, agents) { const command = agents[rule?.to]?.command || []; const index = command.indexOf("--state"); try { return index < 0 ? {} : JSON.parse(command[index + 1]); } catch { return {}; } }
   async markStopped(autoloopRun) {
@@ -142,18 +193,28 @@ export class Platform {
     const source = `export default { command: turn => [...turn.command, "--context", turn.contextFile, "--session", turn.resume ?? turn.session, "--cwd", turn.cwd, "--prompt", turn.prompt], read(stdout, code, stderr) { let session, final; for(const line of stdout.split("\\n")){ try { const event=JSON.parse(line); if(event.type==="session") session=event.sessionId; if(event.type==="final") final=event; } catch {} } const known = session ? {session, started:true} : {}; if(final) return {...known, finished:true, ...(final.error ? {error:final.error} : {text:final.text}), ...(final.usage ? {usage:final.usage} : {})}; if(code!==null) return {...known,error:stderr.trim().slice(-3000)||"工作流执行未返回结果"}; return known; } };\n`;
     await writeFile(path.join(dir, "agent.ts"), source, "utf8");
   }
-  bridgeAgent(workflowId, worker, instruction, initialState = {}) { return { name: workflowId === "auto" ? "工作流调度器" : "LangGraph 工作流", use: "desk-flow", worker, access: "read", timeout: 180, command: [this.desk.node, path.join(project, "runtime/runner.mjs"), "--home", this.desk.home, "--core", this.desk.root, "--python", this.python, "--workflow", workflowId, "--input", instruction, "--state", JSON.stringify(initialState)] }; }
+  bridgeAgent(workflowId, worker, instruction, initialState = {}, testId = null) { return { name: workflowId === "auto" ? "工作流调度器" : "LangGraph 工作流", use: "desk-flow", worker, access: "read", timeout: 180, command: [this.desk.node, path.join(project, "runtime/runner.mjs"), "--home", this.desk.home, "--core", this.desk.root, "--python", this.python, "--workflow", workflowId, "--input", instruction, "--state", JSON.stringify(initialState), ...(testId ? ["--test-id", testId] : [])] }; }
   async runWorkflow(input) {
     const data = await this.read();
     const entry = data.workflows.find(workflow => workflow.id === input.id);
-    if (!entry?.published) throw new Error("请先启用工作流");
-    const cwd = input.cwd || entry.published.cwd;
+    const testing = input.test === true;
+    if (!entry || (!testing && !isWorkflowEnabled(entry))) throw new Error("请先启用工作流");
+    const workflow = testing ? entry.draft : entry.published;
+    const cwd = input.cwd || workflow.cwd;
     if (!path.isAbsolute(cwd || "") || !(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error("请选择工作目录");
+    let testId;
+    if (testing) {
+      await this.checkWorkflow(workflow, data.agents);
+      testId = randomUUID();
+      await mkdir(path.join(this.directory, "tests"), { recursive: true });
+      await writeFile(path.join(this.directory, "tests", `${testId}.json`), JSON.stringify({ id: testId, workflow, agents: data.agents, router: data.router }), { flag: "wx", mode: 0o600 });
+    }
     const { rules, revision } = await this.desk.configuration();
     const agent = Object.entries(rules.agents).find(([, agent]) => agent.worker)?.[0];
     if (!agent) throw new Error("没有本机接单程序");
-    const name = `工作流 · ${entry.published.name} · ${input.id.slice(0, 6)}`;
-    await this.desk.saveTask({ revision, originalName: rules.rules.find(rule => rule.name === name)?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id });
+    const name = `${testing ? "测试" : "工作流"} · ${workflow.name} · ${input.id.slice(0, 6)}`;
+    const existing = testing ? rules.rules.find(rule => this.workflowOf(rule, rules.agents) === input.id && rules.agents[rule.to]?.command?.includes("--test-id")) : rules.rules.find(rule => rule.name === name);
+    await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
     return this.desk.taskAction({ name, action: "run" });
   }
   async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(entry.draft); }

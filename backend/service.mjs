@@ -1,3 +1,4 @@
+import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import {
   readFile,
   writeFile,
@@ -147,7 +148,7 @@ export class DeskService {
     }
     return {
       revision,
-      tasks: rules.rules.map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
+      tasks: rules.rules.filter(rule => !this.platform.isTestRule(rule, rules.agents)).map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
       agents: Object.entries(rules.agents).map(([id, agent]) => ({
         id,
         name: agent.name,
@@ -226,14 +227,17 @@ export class DeskService {
       let to = input.agent;
       if (input.workflowId) {
         const platform = await this.platform.read();
-        if (input.workflowId !== "auto" && !platform.workflows.some(entry => entry.id === input.workflowId && entry.published)) throw new Error("请选择已启用的工作流");
-        if (input.workflowId === "auto" && !platform.workflows.some(entry => entry.published)) throw new Error("请先创建并启用至少一个工作流");
+        if (input.testId) {
+          if (input.workflowId === "auto" || input.schedule !== "manual" || input.resume) throw new Error("测试只能手动执行指定流程");
+          await this.platform.readTest(input.testId, input.workflowId);
+        } else if (input.workflowId !== "auto" && !platform.workflows.some(entry => entry.id === input.workflowId && isWorkflowEnabled(entry))) throw new Error("请选择已启用的工作流");
+        if (input.workflowId === "auto" && !platform.workflows.some(isWorkflowEnabled)) throw new Error("请先创建并启用至少一个工作流");
         await this.platform.ensureBridge();
         const worker = rules.agents[input.agent]?.worker || Object.values(rules.agents)[0]?.worker;
         to = `desk-task-${hash(name).slice(0, 16)}`;
         const initialState = input.initialState || (existing && this.platform.workflowOf(existing, rules.agents) === input.workflowId ? this.platform.stateOf(existing, rules.agents) : {});
         if (!input.initialState) delete initialState.input;
-        rules.agents[to] = this.platform.bridgeAgent(input.workflowId, worker, prompt, initialState);
+        rules.agents[to] = this.platform.bridgeAgent(input.workflowId, worker, prompt, initialState, input.testId);
       }
       const cron = scheduleCron(input);
       const when =
@@ -434,6 +438,8 @@ export class DeskService {
   reorderAgents(input) { return this.platform.reorderAgents(input); }
   saveExternal(input) { return this.platform.saveExternal(input); }
   saveRouter(input) { return this.platform.saveRouter(input); }
+  renameWorkflow(input) { return this.platform.renameWorkflow(input); }
+  setWorkflowEnabled(input) { return this.platform.setWorkflowEnabled(input); }
   saveWorkflow(input) { return this.platform.saveWorkflow(input); }
   deleteWorkflow(input) { return this.platform.deleteWorkflow(input); }
   workflowCode(input) { return this.platform.code(input); }

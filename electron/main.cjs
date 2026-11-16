@@ -99,7 +99,7 @@ else {
             "stop",
             "runDetails",
             "deleteHistory", "clearHistory",
-            "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus",
+            "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "setWorkflowEnabled", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus",
           ];
           if (method === "pickFolder") {
             const result = await dialog.showOpenDialog(window, {

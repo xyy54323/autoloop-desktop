@@ -40,7 +40,9 @@ try {
   child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
   for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { logs = (logs + chunk).slice(-12000); });
   await until(() => desk.snapshot(), value => Boolean(value.state), "隔离调度器启动");
-  await desk.runWorkflow({ id: workflow.id, cwd: home, initialState: { input: "原生调用" } });
+  await desk.setWorkflowEnabled({ id: workflow.id, enabled: false });
+  const publishedBeforeTest = JSON.stringify((await desk.platform.read()).workflows[0].published);
+  await desk.runWorkflow({ id: workflow.id, test: true, cwd: home, initialState: { input: "原生调用" } });
   const waiting = await until(() => desk.snapshot(), value => value.state?.cards.some(card => card.title === "原生流程是否继续？"), "LangGraph 人工确认卡片");
   const card = waiting.state.cards.find(card => card.title === "原生流程是否继续？");
   assert.equal((await readFile(path.join(home, "executions.txt"), "utf8")), "x");
@@ -51,6 +53,15 @@ try {
   assert(complete.runs[0].autoloopRun > 0);
   await until(() => desk.snapshot(), value => value.state?.runs.some(run => run.summary?.includes("原生调度与审批已完成")), "原生运行结果");
   console.log("PASS actual Autoloop queue → local bridge → LangGraph → native approval card → checkpoint resume → actual run result; no model calls");
+  assert.equal((await desk.platform.read()).workflows[0].enabled, false);
+  assert.equal(JSON.stringify((await desk.platform.read()).workflows[0].published), publishedBeforeTest);
+  await desk.deleteWorkflow({ id: workflow.id });
+  assert.equal((await desk.configuration()).rules.rules.length, 0);
+  assert.equal((await desk.platform.read()).workflows.length, 0);
+  assert((await desk.getPlatform()).runs.some(run => run.workflowId === workflow.id && run.state === "done"));
+  await desk.saveWorkflow({ workflow, publish: true });
+  console.log("PASS finished native test templates are cleaned when deleting a workflow; execution history remains");
+  console.log("PASS draft test uses native approval/resume without enabling or publishing the workflow");
   const current = await desk.configuration();
   await desk.saveTask({ revision: current.revision, name: "人工分配验收", agent: Object.keys(current.rules.agents)[0], cwd: home, prompt: "请先选择流程", workflowId: "auto", schedule: "manual" });
   await desk.taskAction({ name: "人工分配验收", action: "run" });

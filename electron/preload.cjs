@@ -13,7 +13,7 @@ const allowed = new Set([
   "deleteHistory", "clearHistory",
   "pickFolder",
   "openFolder",
-  "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus", "pickAgent",
+  "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "setWorkflowEnabled", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus", "pickAgent",
 ]);
 contextBridge.exposeInMainWorld("desk", {
   async call(method, input) {

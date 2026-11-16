@@ -13,6 +13,78 @@ import { pathToFileURL } from "node:url";
 const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
 const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
 const runtimeAvailable = existsSync(python);
+test("workflow names and enabled state persist without changing running snapshots; disabled workflows cannot be newly selected", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const desk = new DeskService({ home: f.home });
+  const revision = (await desk.platform.read()).revision;
+  await desk.renameWorkflow({ id: f.workflow.id, name: "重命名流程", revision });
+  let entry = (await desk.platform.read()).workflows[0];
+  assert.equal(entry.draft.name, "重命名流程");
+  assert.equal(entry.published.name, "重命名流程");
+  await assert.rejects(desk.renameWorkflow({ id: f.workflow.id, name: "过期覆盖", revision }), /设置已更新/);
+  await assert.rejects(desk.renameWorkflow({ id: f.workflow.id, name: " " }), /名称/);
+  const other = createWorkflow("", "code"); other.name = "另一流程";
+  await desk.saveWorkflow({ workflow: other });
+  await assert.rejects(desk.renameWorkflow({ id: f.workflow.id, name: other.name }), /已存在/);
+  await desk.setWorkflowEnabled({ id: f.workflow.id, enabled: false });
+  assert.match((await f.invoke({ session: "disabled-direct" })).error, /未启用/);
+  assert.match((await f.invoke({ session: "disabled-auto", workflow: "auto" })).error, /没有已启用/);
+  entry = (await desk.platform.read()).workflows.find(item => item.id === f.workflow.id);
+  entry.draft.nodes[0].code = 'return {"output": "新的正式结果"}';
+  await desk.saveWorkflow({ workflow: entry.draft });
+  assert.equal((await desk.platform.read()).workflows.find(item => item.id === f.workflow.id).enabled, false);
+  await desk.setWorkflowEnabled({ id: f.workflow.id, enabled: true });
+  assert.equal((await f.invoke({ session: "enabled-direct" })).text, "新的正式结果");
+  await desk.renameWorkflow({ id: f.workflow.id, name: "再次改名" });
+  const executed = JSON.parse(await readFile(path.join(f.home, "desk/runs/enabled-direct/run.json"), "utf8"));
+  assert.equal(executed.workflow.name, "重命名流程");
+});
+
+test("draft testing queues an immutable test snapshot without enabling or publishing it", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  f.settings.workflows[0].enabled = false;
+  f.settings.workflows[0].published = structuredClone(f.workflow);
+  f.settings.workflows[0].draft.nodes[0].code = 'return {"output": "草稿测试结果"}';
+  await f.save();
+  await writeFile(path.join(f.home, "rules.json"), JSON.stringify({ timezone: "Asia/Shanghai", rules: [], sources: { local: { name: "local" } }, channels: {}, agents: { local: { worker: "test-worker", use: "dsh" } } }));
+  await writeFile(path.join(f.home, "config.json"), JSON.stringify({ url: "http://127.0.0.1:3350", owner: "fixture" }));
+  const desk = new DeskService({ home: f.home, validate: async () => {}, fetch: async url => ({ ok: true, json: async () => {
+    if (url.pathname.endsWith("/run")) return { run: 100 };
+    const rules = JSON.parse(await readFile(path.join(f.home, "rules.json"), "utf8"));
+    return { seq: 1, runs: [], cards: [], lines: rules.rules.map(rule => ({ name: rule.name })) };
+  } }) });
+  const published = JSON.stringify((await desk.platform.read()).workflows[0].published);
+  await assert.rejects(desk.runWorkflow({ id: f.workflow.id, cwd: f.home }), /先启用/);
+  const result = await desk.runWorkflow({ id: f.workflow.id, test: true, cwd: f.home });
+  assert.equal(result.run, 100);
+  const rules = (await desk.configuration()).rules;
+  const command = rules.agents[rules.rules[0].to].command;
+  const testId = command[command.indexOf("--test-id") + 1];
+  assert(testId);
+  let entry = (await desk.platform.read()).workflows[0];
+  assert.equal(entry.enabled, false);
+  assert.equal(JSON.stringify(entry.published), published);
+  entry.draft.nodes[0].code = 'return {"output": "测试后继续编辑"}';
+  await desk.saveWorkflow({ workflow: entry.draft });
+  assert.equal((await f.invoke({ session: "immutable-draft", testId })).text, "草稿测试结果");
+  entry = (await desk.platform.read()).workflows[0];
+  assert.equal(entry.enabled, false);
+  assert.equal(JSON.stringify(entry.published), published);
+  await assert.rejects(desk.platform.readTest("../outside", f.workflow.id), /编号无效/);
+  assert.equal((await desk.snapshot()).tasks.length, 0, "internal test templates are not business tasks");
+  const originalFetch = desk.fetch;
+  desk.fetch = async () => ({ ok: true, json: async () => ({ runs: [{ rule: rules.rules[0].name, state: "queued" }], cards: [] }) });
+  await assert.rejects(desk.deleteWorkflow({ id: f.workflow.id }), /测试仍在运行/);
+  assert.equal((await desk.configuration()).rules.rules.length, 1);
+  desk.fetch = originalFetch;
+
+  await desk.deleteWorkflow({ id: f.workflow.id });
+  assert.equal((await desk.configuration()).rules.rules.length, 0, "finished test templates must not prevent workflow deletion");
+  assert.equal((await desk.platform.read()).workflows.length, 0);
+  assert(JSON.parse(await readFile(path.join(f.home, "desk/runs/immutable-draft/run.json"), "utf8")).workflow);
+
+});
+
 async function fixture(t, preset = "code") {
   const home = await mkdtemp(path.join(tmpdir(), "autoloop-flow-test-"));
   t.after(() => rm(home, { recursive: true, force: true }));
