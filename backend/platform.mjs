@@ -62,6 +62,12 @@ export class Platform {
     return { ...data, runs: runs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 100) };
   }
   scan() { return this.update(null, async data => { data.agents = await detectAgents({ saved: data.agents, node: this.desk.node }); }); }
+  reorderAgents(input) {
+    return this.update(input.revision, data => {
+      if (!Array.isArray(input.ids) || input.ids.length !== data.agents.length || new Set(input.ids).size !== data.agents.length || input.ids.some(id => !data.agents.some(agent => agent.id === id))) throw new Error("Agent 排序列表无效");
+      data.agents = input.ids.map(id => data.agents.find(agent => agent.id === id));
+    });
+  }
   saveExternal(input) {
     return this.update(input.revision, async data => {
       const agent = data.agents.find(entry => entry.id === input.id);
@@ -72,7 +78,7 @@ export class Platform {
       if (typeof input.model !== "string" || input.model.length > 200) throw new Error("模型名称无效");
       if (input.program !== agent.program) {
         if (typeof input.program !== "string" || !path.isAbsolute(input.program)) throw new Error("请使用绝对路径");
-        agent.launch = resolveLaunch(input.program, this.desk.node); agent.program = input.program; agent.installed = true; agent.version = "手动指定";
+        agent.launch = resolveLaunch(input.program, this.desk.node); agent.program = input.program; agent.installed = true; agent.version = "手动指定"; agent.source = "manual"; agent.sourceLabel = "";
       }
       if (input.enabled && (!agent.installed || !agent.launch)) throw new Error("请先检测或指定可用的本机 CLI");
       Object.assign(agent, { enabled: Boolean(input.enabled), access: input.access, timeout, model: input.model.trim() });

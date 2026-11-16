@@ -410,6 +410,7 @@ export class DeskService {
 
   getPlatform() { return this.platform.snapshot(); }
   scanAgents() { return this.platform.scan(); }
+  reorderAgents(input) { return this.platform.reorderAgents(input); }
   saveExternal(input) { return this.platform.saveExternal(input); }
   saveRouter(input) { return this.platform.saveRouter(input); }
   saveWorkflow(input) { return this.platform.saveWorkflow(input); }

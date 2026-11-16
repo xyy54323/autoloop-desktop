@@ -157,7 +157,7 @@ function setDirty(value = true) {
 
 async function leave() {
   if (platformUI.known(view)) {
-    try { await platformUI.flush(); return true; }
+    try { await platformUI.flush({ allowDraft: true }); return true; }
     catch (error) { toast(error.message, true); return false; }
   }
   if (dirty && !persistDraft()) return false;

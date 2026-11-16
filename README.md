@@ -4,7 +4,7 @@
 
 ## 怎么用
 
-1. 打开「外部 Agent」，点击「重新检测」。Claude Code、Codex、DeepSeek Harness 放在同一个列表里，点击展开设置，按需接入。模型与登录沿用各自的本机配置。
+1. 打开「外部 Agent」，点击「重新检测」。Claude Code、Codex、DeepSeek Harness 放在同一个列表里，点击展开设置，按需接入。模型与登录沿用各自的本机配置。支持查找 Claude Desktop 缓存的内置 Claude Code，并显示来源；拖动每行左侧的六点手柄调整顺序，顺序会保存，重新检测后仍保留。手柄也支持上下方向键。
 2. 打开「工作流」，选择模板创建流程。点击图上的节点配置步骤，拖动节点调整位置，从右侧圆点连到下一节点的左侧圆点；也可用「添加连线」。点击连线可以设置条件。
 3. 「State 字段」配置步骤间传递的数据。默认 `input` 是任务内容、`output` 是结果、`messages` 是处理记录；列表可追加，对象可合并，其余字段默认覆盖。勾选「启动输入」后，运行前可填写该字段。
 4. 点击节点侧栏的「代码」查看实际逻辑；Python 节点的函数体可以直接编辑。顶部「代码」显示整份生成的 LangGraph 源码。
@@ -47,7 +47,7 @@ Electron + HTML/CSS/JavaScript + CodeMirror 6，保留浅灰侧栏和文档编�
 - `runtime/`：LangGraph 执行、checkpoint、人工确认与外部 CLI 调用。
 - `src/platform-ui.js`：Agent 接入、调度设置、流程画布、State 和代码抽屉。
 
-本地工作流配置在 `.agent-autoloop/desk/platform.json`，运行快照、节点事件和 checkpoint 在 `.agent-autoloop/desk/runs/`，配置备份在 `.agent-autoloop/desk/backups/`。保存使用版本检查和原子替换；不覆盖其他窗口的修改。未完成输入会保留本地草稿，不弹丢弃确认。原生任务仍保存在 Autoloop 的 `rules.json` 中。
+本地工作流配置在 `.agent-autoloop/desk/platform.json`，运行快照、节点事件和 checkpoint 在 `.agent-autoloop/desk/runs/`，配置备份在 `.agent-autoloop/desk/backups/`。保存使用版本检查和原子替换；不覆盖其他窗口的修改。未完成输入会保留本地草稿，不弹丢弃确认，也不会拦截页面切换。调度器与各个 Agent 的设置草稿分开保存，刷新或重开可恢复；未通过校验的设置尚未生效，补全后自动保存，原有有效配置继续保留。原生任务仍保存在 Autoloop 的 `rules.json` 中。
 
 ## 检查
 

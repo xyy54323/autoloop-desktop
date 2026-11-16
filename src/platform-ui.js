@@ -12,9 +12,28 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let zoom = 1, drag = null, linking = null, connecting = null, dirty = false, saveTimer, saving = Promise.resolve();
   let activeRun = null, runDetail = null, loading = false;
   const localKey = "autoloop.workflow-draft.v1";
-  const localSettings = "autoloop.settings-draft.v1";
-  let settingsDraft = null;
-  try { settingsDraft = JSON.parse(localStorage.getItem(localSettings) || "null"); } catch {}
+  const localSettings = "autoloop.settings-drafts.v2";
+  const legacySettings = "autoloop.settings-draft.v1";
+  let settingsDrafts = {};
+  const settingsKey = (kind, input) => kind === "external" ? `external:${input.id}` : "router";
+  try {
+    const saved = JSON.parse(localStorage.getItem(localSettings) || "{}");
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) settingsDrafts = saved;
+    const legacy = JSON.parse(localStorage.getItem(legacySettings) || "null");
+    if (legacy?.input && ["router", "external"].includes(legacy.kind)) {
+      const key = settingsKey(legacy.kind, legacy.input);
+      settingsDrafts[key] ||= legacy;
+      localStorage.setItem(localSettings, JSON.stringify(settingsDrafts));
+      localStorage.removeItem(legacySettings);
+    }
+  } catch {}
+  const settingsFor = (kind, id) => settingsDrafts[kind === "external" ? `external:${id}` : "router"];
+  function storeSettings() { localStorage.setItem(localSettings, JSON.stringify(settingsDrafts)); }
+  function settingsStatus(record, message, error) {
+    if ((record.kind === "router" && getView() === "scheduler") || (record.kind === "external" && getView() === "agents" && (!expandedAgent || expandedAgent === record.input.id))) {
+      status(message); if (error && $("#platform-save-state")) $("#platform-save-state").title = error;
+    }
+  }
   const knownViews = ["agents", "workflows", "scheduler"];
   const connected = () => (data?.agents || []).filter(agent => agent.enabled && agent.installed);
   const agentOptions = current => connected().map(agent => `<option value="${e(agent.id)}" ${agent.id === current ? "selected" : ""}>${e(agent.name)}</option>`).join("");
@@ -25,11 +44,16 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function disposeEditor() { codeEditor?.destroy(); codeEditor = null; }
   function entry() { return data?.workflows.find(item => item.id === selectedId); }
   async function load() { data = await call("getPlatform"); return data; }
-  async function flush() {
+  async function flush({ allowDraft = false } = {}) {
     clearTimeout(saveTimer);
+    if (dirty && workflow) remember();
+    storeSettings();
     await saving;
-    if (dirty && workflow) await saveWorkflow();
-    if (settingsDraft) await saveSettings();
+    if (dirty && workflow && getView() === "workflows") {
+      try { await saveWorkflow(); }
+      catch (error) { if (!allowDraft) throw error; status("草稿已保留，尚未同步"); }
+    }
+    await saveSettings();
   }
   function remember() { localStorage.setItem(localKey, JSON.stringify({ workflow, base })); }
   function change() {
@@ -56,17 +80,25 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function saveSettings() {
     const operation = saving.then(async () => {
-    if (!settingsDraft) return;
-    const sent = structuredClone(settingsDraft);
-    const fresh = await call("getPlatform");
-    data = await call(sent.kind === "external" ? "saveExternal" : "saveRouter", { ...sent.input, revision: fresh.revision });
-    if (JSON.stringify(settingsDraft) === JSON.stringify(sent)) { settingsDraft = null; localStorage.removeItem(localSettings); }
-    status("已自动保存");
+      for (const [key, record] of Object.entries(settingsDrafts)) {
+        if (!record?.input) continue;
+        const sent = structuredClone(record);
+        try {
+          const fresh = await call("getPlatform");
+          if (sent.kind === "router" && sent.input.mode === "agent" && !fresh.agents.some(agent => agent.id === sent.input.agentId && agent.enabled && agent.installed)) throw new Error("选择调度 Agent 后生效");
+          data = await call(sent.kind === "external" ? "saveExternal" : "saveRouter", { ...sent.input, revision: fresh.revision });
+          if (JSON.stringify(settingsDrafts[key]?.input) === JSON.stringify(sent.input)) delete settingsDrafts[key];
+          storeSettings(); settingsStatus(sent, "已自动保存");
+        } catch (error) {
+          if (JSON.stringify(settingsDrafts[key]?.input) === JSON.stringify(sent.input)) settingsDrafts[key].error = error.message;
+          storeSettings(); settingsStatus(sent, "草稿已保留，未生效", error.message);
+        }
+      }
     });
     saving = operation.catch(() => {}); return operation;
   }
   function settingsChanged(kind, input) {
-    settingsDraft = { kind, input }; localStorage.setItem(localSettings, JSON.stringify(settingsDraft));
+    const record = { kind, input }; settingsDrafts[settingsKey(kind, input)] = record; storeSettings();
     status("草稿已保存"); clearTimeout(saveTimer); saveTimer = setTimeout(() => { act(saveSettings); }, 650);
   }
   async function selectWorkflow(id) {
@@ -122,14 +154,67 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     } catch (error) { $("#content").innerHTML = `<div class="platform-loading">${e(error.message)}</div>`; }
     finally { loading = false; }
   }
+  const grip = () => '<svg viewBox="0 0 12 18" aria-hidden="true"><g fill="currentColor" stroke="none"><circle cx="4" cy="5" r="1"/><circle cx="8" cy="5" r="1"/><circle cx="4" cy="9" r="1"/><circle cx="8" cy="9" r="1"/><circle cx="4" cy="13" r="1"/><circle cx="8" cy="13" r="1"/></g></svg>';
+  async function saveAgentOrder(ids, focus) {
+    if (JSON.stringify(ids) === JSON.stringify(data.agents.map(agent => agent.id))) return;
+    try {
+      await flush({ allowDraft: true });
+      const fresh = await call("getPlatform");
+      data = await call("reorderAgents", { revision: fresh.revision, ids });
+    } finally {
+      if (getView() === "agents") {
+        renderAgents(); sidebar("agents");
+        if (focus) $(`[data-drag-agent="${focus}"]`)?.focus();
+      }
+    }
+  }
+  function bindAgentSorting() {
+    const list = $(".external-list");
+    list.querySelectorAll("[data-drag-agent]").forEach(handle => {
+      let moving = null;
+      handle.onpointerdown = event => {
+        if (event.button !== 0) return;
+        moving = { startY: event.clientY, moved: false };
+        handle.setPointerCapture(event.pointerId); event.preventDefault();
+      };
+      handle.onpointermove = event => {
+        if (!moving || Math.abs(event.clientY - moving.startY) < 4 && !moving.moved) return;
+        moving.moved = true;
+        const row = handle.closest("[data-agent-id]"); row.classList.add("agent-moving");
+        const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-agent-id]");
+        if (target && target !== row && target.parentElement === list) {
+          const box = target.getBoundingClientRect();
+          list.insertBefore(row, event.clientY < box.top + box.height / 2 ? target : target.nextSibling);
+          handle.setPointerCapture(event.pointerId);
+        }
+        const box = $("#content").getBoundingClientRect();
+        if (event.clientY > box.bottom - 40) $("#content").scrollTop += 15;
+        else if (event.clientY < box.top + 40) $("#content").scrollTop -= 15;
+      };
+      handle.onpointerup = () => {
+        const changed = moving?.moved; moving = null;
+        handle.closest("[data-agent-id]").classList.remove("agent-moving");
+        if (changed) act(() => saveAgentOrder([...list.children].map(row => row.dataset.agentId)));
+      };
+      handle.onpointercancel = () => { moving = null; renderAgents(); };
+      handle.onkeydown = event => {
+        if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+        event.preventDefault();
+        const ids = data.agents.map(agent => agent.id), from = ids.indexOf(handle.dataset.dragAgent), to = from + (event.key === "ArrowUp" ? -1 : 1);
+        if (to < 0 || to >= ids.length) return;
+        [ids[from], ids[to]] = [ids[to], ids[from]];
+        act(() => saveAgentOrder(ids, handle.dataset.dragAgent));
+      };
+    });
+  }
   function renderAgents() {
     $("#content").classList.remove("platform-view");
     $("#document-title").textContent = "本机 Agent 接入";
     $("#toolbar-actions").innerHTML = '<span id="platform-save-state" class="save-status">自动保存</span><button class="button" id="scan-agents">重新检测</button>';
     $("#content").innerHTML = `<article class="document platform-document"><div class="eyebrow">INTEGRATIONS</div><h1>外部 Agent</h1><p class="platform-description">检测本机安装的 Agent，接入后可用于工作流节点和任务分配。模型与登录沿用各自的本机配置。</p><div class="external-list">${data.agents.map(agent => {
       const expanded = expandedAgent === agent.id;
-      const draft = settingsDraft?.kind === "external" && settingsDraft.input.id === agent.id ? settingsDraft.input : agent;
-      return `<section class="external-item ${expanded ? "expanded" : ""}"><div class="external-row"><button class="external-expand" data-expand-agent="${e(agent.id)}" aria-expanded="${expanded}"><span class="external-mark ${e(agent.id)}">${e(agent.abbreviation)}</span><span class="external-copy"><span class="external-name">${e(agent.name)} <span class="external-version">${e(agent.version || "")}</span></span><span class="external-status"><span class="connection-dot ${agent.enabled && agent.installed ? "online" : ""}"></span>${agent.enabled && agent.installed ? "已接入" : agent.installed ? "已检测到，尚未接入" : "未检测到本机 CLI"}${agent.error ? ` · ${e(agent.error)}` : ""}</span></span>${icon("chevron")}</button><button class="connection-toggle ${agent.enabled ? "enabled" : ""}" data-connect-agent="${e(agent.id)}" ${agent.installed ? "" : "disabled"}>${agent.enabled ? "已接入" : "接入"}</button></div>${expanded ? `<div class="external-settings" data-agent-settings="${e(agent.id)}"><div class="form-field"><label>CLI 启动文件</label><div class="input-action"><input id="external-program" value="${e(draft.program || "")}" placeholder="选择本机 CLI 文件"><button class="button" id="external-browse">浏览</button></div></div><div class="form-columns"><div class="form-field"><label for="external-access">节点执行权限</label><select id="external-access"><option value="read" ${draft.access === "read" ? "selected" : ""}>只读</option><option value="edit" ${draft.access === "edit" ? "selected" : ""}>工作目录可写</option></select></div><div class="form-field"><label for="external-timeout">单次执行上限（分钟）</label><input id="external-timeout" type="number" min="1" max="180" value="${e(draft.timeout)}"></div></div><div class="form-field"><label for="external-model">模型</label><input id="external-model" value="${e(draft.model || "")}" placeholder="沿用该 Agent 的默认模型" ${agent.id === "dsh" ? "disabled" : ""}><div class="help">${agent.id === "dsh" ? "Harness 的模型在其本机设置中选择。" : "留空沿用本机设置，也可填写该 CLI 支持的模型名。"}</div></div></div>` : ""}</section>`;
+      const draft = settingsFor("external", agent.id)?.input || agent;
+      return `<section class="external-item ${expanded ? "expanded" : ""}" data-agent-id="${e(agent.id)}"><div class="external-row"><button class="agent-drag-handle" data-drag-agent="${e(agent.id)}" aria-label="拖动排序 ${e(agent.name)}" title="拖动排序 · 上下方向键调整">${grip()}</button><button class="external-expand" data-expand-agent="${e(agent.id)}" aria-expanded="${expanded}"><span class="external-mark ${e(agent.id)}">${e(agent.abbreviation)}</span><span class="external-copy"><span class="external-name">${e(agent.name)} <span class="external-version">${e(agent.version || "")}${agent.sourceLabel ? ` · ${e(agent.sourceLabel)}` : ""}</span></span><span class="external-status"><span class="connection-dot ${agent.enabled && agent.installed ? "online" : ""}"></span>${agent.enabled && agent.installed ? "已接入" : agent.installed ? "已检测到，尚未接入" : "未检测到本机 CLI"}${agent.error ? ` · ${e(agent.error)}` : ""}</span></span>${icon("chevron")}</button><button class="connection-toggle ${agent.enabled ? "enabled" : ""}" data-connect-agent="${e(agent.id)}" ${agent.installed ? "" : "disabled"}>${agent.enabled ? "已接入" : "接入"}</button></div>${expanded ? `<div class="external-settings" data-agent-settings="${e(agent.id)}"><div class="form-field"><label>CLI 启动文件</label><div class="input-action"><input id="external-program" value="${e(draft.program || "")}" placeholder="选择本机 CLI 文件"><button class="button" id="external-browse">浏览</button></div></div><div class="form-columns"><div class="form-field"><label for="external-access">节点执行权限</label><select id="external-access"><option value="read" ${draft.access === "read" ? "selected" : ""}>只读</option><option value="edit" ${draft.access === "edit" ? "selected" : ""}>工作目录可写</option></select></div><div class="form-field"><label for="external-timeout">单次执行上限（分钟）</label><input id="external-timeout" type="number" min="1" max="180" value="${e(draft.timeout)}"></div></div><div class="form-field"><label for="external-model">模型</label><input id="external-model" value="${e(draft.model || "")}" placeholder="沿用该 Agent 的默认模型" ${agent.id === "dsh" ? "disabled" : ""}><div class="help">${agent.id === "dsh" ? "Harness 的模型在其本机设置中选择。" : "留空沿用本机设置，也可填写该 CLI 支持的模型名。"}</div></div></div>` : ""}</section>`;
     }).join("")}</div></article>`;
     $("#scan-agents").onclick = () => act(async () => { await flush(); status("检测中…"); data = await call("scanAgents"); renderAgents(); sidebar("agents"); toast("检测完成"); });
     $("#content").querySelectorAll("[data-expand-agent]").forEach(button => button.onclick = () => act(async () => { await flush(); expandedAgent = expandedAgent === button.dataset.expandAgent ? null : button.dataset.expandAgent; renderAgents(); }));
@@ -137,6 +222,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       await flush(); const agent = data.agents.find(agent => agent.id === button.dataset.connectAgent);
       data = await call("saveExternal", { revision: data.revision, ...agent, enabled: !agent.enabled, model: agent.model || "" }); renderAgents(); sidebar("agents"); await nativeRefresh();
     }));
+    bindAgentSorting();
+    if (settingsFor("external", expandedAgent)) status("草稿已保留，未生效");
     if (expandedAgent) {
       const agent = data.agents.find(agent => agent.id === expandedAgent);
       const capture = () => settingsChanged("external", { id: agent.id, enabled: agent.enabled, program: $("#external-program").value, access: $("#external-access").value, timeout: $("#external-timeout").value, model: $("#external-model").value });
@@ -146,10 +233,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function renderRouter() {
     $("#content").classList.remove("platform-view");
-    const router = settingsDraft?.kind === "router" ? settingsDraft.input : data.router;
+    const router = settingsFor("router")?.input || data.router;
     $("#document-title").textContent = "选择工作流的 Agent";
     $("#toolbar-actions").innerHTML = '<span id="platform-save-state" class="save-status">自动保存</span>';
-    $("#content").innerHTML = `<article class="document platform-document"><div class="eyebrow">DISPATCHER</div><h1>调度设置</h1><p class="platform-description">Autoloop 负责触发和排队；调度 Agent 根据任务内容，从已启用的工作流中选择一个执行。</p><div class="form-field"><label for="router-mode">分配方式</label><select id="router-mode"><option value="ask">由我选择工作流</option><option value="agent">由调度 Agent 自动选择</option></select></div><div class="form-field"><label for="router-agent">调度 Agent</label><select id="router-agent"><option value="">请选择已接入的 Agent</option>${agentOptions(router.agentId)}</select><div class="help">只允许选择现有工作流，调度调用使用只读权限。</div></div><div class="form-field"><label for="router-instruction">分配要求</label><textarea id="router-instruction" rows="7">${e(router.instruction)}</textarea></div><div class="architecture-strip"><span>任务触发</span><b>→</b><span>调度 Agent</span><b>→</b><span>工作流</span><b>→</b><span>外部 Agent / 代码节点</span></div></article>`;
+    $("#content").innerHTML = `<article class="document platform-document"><div class="eyebrow">DISPATCHER</div><h1>调度设置</h1><p class="platform-description">Autoloop 负责触发和排队；调度 Agent 根据任务内容，从已启用的工作流中选择一个执行。</p><div class="form-field"><label for="router-mode">分配方式</label><select id="router-mode"><option value="ask">由我选择工作流</option><option value="agent">由调度 Agent 自动选择</option></select></div><div class="form-field"><label for="router-agent">调度 Agent</label><select id="router-agent"><option value="">请选择已接入的 Agent</option>${agentOptions(router.agentId)}</select><div class="help">只允许选择现有工作流，调度调用使用只读权限。</div></div><div class="form-field"><label for="router-instruction">分配要求</label><textarea id="router-instruction" rows="4">${e(router.instruction)}</textarea></div><div class="architecture-strip"><span>任务触发</span><b>→</b><span>调度 Agent</span><b>→</b><span>工作流</span><b>→</b><span>外部 Agent / 代码节点</span></div></article>`;
+    if (settingsFor("router")) status("草稿已保留，未生效");
     $("#router-mode").value = router.mode;
     $("#router-agent").disabled = router.mode !== "agent";
     const update = () => { $("#router-agent").disabled = $("#router-mode").value !== "agent"; settingsChanged("router", { mode: $("#router-mode").value, agentId: $("#router-agent").value, instruction: $("#router-instruction").value }); };
