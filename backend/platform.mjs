@@ -51,7 +51,7 @@ export class Platform {
     });
     this.pending = operation.catch(() => {}); return operation;
   }
-  async snapshot() {
+  async snapshot({ all = false } = {}) {
     const data = await this.read();
     const directory = path.join(this.directory, "runs");
     const runs = [];
@@ -61,7 +61,7 @@ export class Platform {
         runs.push({ id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun });
       } catch { /* A run directory may be created before its first atomic record. */ }
     }
-    return { ...data, agents: data.agents.map(agent => ({ ...agent, ...agentStatus(agent) })), runs: runs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 100) };
+    return { ...data, agents: data.agents.map(agent => ({ ...agent, ...agentStatus(agent) })), runs: runs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, all ? undefined : 100) };
   }
   scan() { return this.update(null, async data => { data.agents = await detectAgents({ saved: data.agents, node: this.desk.node }); }); }
   reorderAgents(input) {

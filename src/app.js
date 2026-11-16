@@ -17,6 +17,7 @@ import { scheduleOf, scheduleCron } from "../shared/schedule.mjs";
 import { createPlatformUI } from "./platform-ui.js";
 import { confirmAction } from "./dialog.js";
 import { renderRunRow } from "./run-row.js";
+import { historyKey, nativeFinished } from "../shared/history.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -125,9 +126,9 @@ const number = (value) =>
 const allRuns = () =>
   [
     ...new Map(
-      [...(db?.state?.runs ?? []), ...olderRuns].map((run) => [run.id, run]),
+      [...olderRuns, ...(db?.state?.runs ?? [])].map((run) => [run.id, run]),
     ).values(),
-  ].sort((a, b) => b.id - a.id);
+  ].filter(run => !db?.history?.native.includes(historyKey(run)) || !nativeFinished(run)).sort((a, b) => b.id - a.id);
 const currentTask = () => db?.tasks.find((task) => task.name === selectedTask);
 const currentLine = () =>
   db?.state?.lines.find((line) => line.name === selectedTask);
@@ -879,15 +880,20 @@ function renderHistory() {
   if (selectedRun) return renderRecord();
   const runs = allRuns();
   $("#document-title").textContent = "全部记录";
-  $("#toolbar-actions").innerHTML = "";
+  $("#toolbar-actions").innerHTML = `<button class="button danger" id="clear-history" ${db.state && (runs.some(run => run.canDelete) || hasMore) ? "" : "disabled"}>${icon("trash")}清空记录</button>`;
+  $("#clear-history").onclick = () => action(async () => {
+    if (!await confirmAction({ title: "清空运行记录", message: "清空所有已结束的运行记录？运行中、排队中及待确认的记录会保留。底层执行日志保留。", confirmLabel: "清空", danger: true })) return;
+    await applyHistoryRemoval(await window.desk.call("clearHistory"));
+  });
   $("#status-left").textContent = `已加载 ${runs.length} 条记录`;
   $("#content").innerHTML =
     `<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => renderRunRow({
       id: run.id, name: run.rule, summary: run.summary || run.error || "等待执行结果",
       reference: `#${run.id}`, agent: db.agents.find(agent => agent.id === run.agent)?.name || run.agent,
-      datetime: run.createdAt, time: date(run.createdAt), statusLabel: stateLabel(run), statusClass: stateClass(run),
+      canDelete: Boolean(db.state) && run.canDelete, datetime: run.createdAt, time: date(run.createdAt), statusLabel: stateLabel(run), statusClass: stateClass(run),
     }, escape, icon)).join("")}</div>` : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`;
   bindRunButtons($("#content"));
+  bindHistoryDeletion($("#content"));
   if ($("#load-more"))
     $("#load-more").onclick = () =>
       action(async () => {
@@ -902,6 +908,29 @@ function renderHistory() {
       });
 }
 
+async function applyHistoryRemoval(result) {
+  db.history = result.history;
+  olderRuns = [];
+  selectedRun = null;
+  db = await window.desk.call("snapshot");
+  nextBefore = db.state?.nextBefore;
+  hasMore = db.state?.hasMore ?? false;
+  renderConnection();
+  if (view === "history") renderHistory();
+  toast(result.removed.native.length || result.removed.workflow.length ? "运行记录已清理" : "没有可清理的记录");
+}
+
+function bindHistoryDeletion(root) {
+  root.querySelectorAll("[data-delete-history]").forEach(button => {
+    button.onclick = () => action(async () => {
+      if (!await confirmAction({ title: "删除运行记录", message: "删除这条运行记录？底层执行日志保留。", confirmLabel: "删除", danger: true })) return;
+      await applyHistoryRemoval(await window.desk.call("deleteHistory", {
+        kind: button.dataset.deleteHistory, id: Number(button.dataset.historyId), createdAt: button.dataset.historyCreatedAt,
+      }));
+    });
+  });
+}
+
 async function renderRecord() {
   const id = selectedRun;
   const run = allRuns().find((item) => item.id === id);
@@ -910,6 +939,8 @@ async function renderRecord() {
     run && active(run)
       ? `<button class="button danger" data-stop="${id}">${icon("stop")}停止</button>`
       : "";
+  if (run?.canDelete) $("#toolbar-actions").insertAdjacentHTML("beforeend", `<button class="button danger" data-delete-history="native" data-history-id="${id}" data-history-created-at="${escape(run.createdAt)}">${icon("trash")}删除记录</button>`);
+  bindHistoryDeletion($("#toolbar-actions"));
   bindRunButtons($("#toolbar-actions"));
   $("#content").innerHTML =
     `<article class="document"><button class="button subtle back-button" id="back-history">${icon("arrow")}运行记录</button><div class="eyebrow">RUN #${id}</div><h1 class="record-title">${escape(run?.rule || "运行详情")}</h1><div class="record-meta"><span>${escape(run ? stateLabel(run) : "")}</span><span>${escape(date(run?.createdAt))}</span><span>${escape(db.agents.find((agent) => agent.id === run?.agent)?.name || run?.agent || "")}</span></div><div id="record-output" class="markdown"><p class="muted">正在读取…</p></div><details class="details-toggle"><summary>执行详情</summary><pre id="record-timeline" class="timeline"></pre></details></article>`;
@@ -1058,8 +1089,9 @@ async function refresh(initial = false) {
   refreshing = true;
   try {
     const requestRevision = db?.revision;
+    const requestHistoryRevision = db?.history?.revision;
     const next = await window.desk.call("snapshot");
-    if (autoSaving || (requestRevision && db?.revision !== requestRevision))
+    if (autoSaving || (requestRevision && db?.revision !== requestRevision) || db?.history?.revision !== requestHistoryRevision)
       return;
     const previousRunState = db?.state?.runs.find(
       (run) => run.id === selectedRun,
@@ -1068,6 +1100,7 @@ async function refresh(initial = false) {
     const stateChanged =
       !db ||
       next.state?.seq !== db.state?.seq ||
+      next.history?.revision !== db.history?.revision ||
       Boolean(next.state) !== Boolean(db.state);
     db = next;
     if (olderRuns.length === 0) {

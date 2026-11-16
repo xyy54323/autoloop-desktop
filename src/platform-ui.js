@@ -441,14 +441,34 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function renderRuns() {
     const runs = (data.runs || []).filter(run => run.workflowId === selectedId);
     const names = { routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "执行失败", cancelled: "已停止" };
+    const actions = $(".flow-tool-actions");
+    if (!$("#clear-flow-history")) actions.insertAdjacentHTML("afterbegin", `<button class="button danger" id="clear-flow-history" ${data.online ? "" : "disabled"}>清空记录</button>`);
+    $("#clear-flow-history").disabled = !data.online;
+    $("#clear-flow-history").onclick = () => act(async () => {
+      if (!await confirmAction({ title: "清空执行记录", message: "清空这个工作流所有已结束的执行记录？运行中及待确认的记录会保留。底层执行日志保留。", confirmLabel: "清空", danger: true })) return;
+      await removeRunHistory(await call("clearHistory", { workflowId: selectedId }));
+    });
     $("#flow-primary").innerHTML = `<div class="flow-runs">${runs.map(run => renderRunRow({
       workflow: true, id: run.id, name: run.name, summary: run.error || run.summary || "执行中…",
-      reference: `Autoloop #${run.autoloopRun || "—"}`, agent: "LangGraph", datetime: run.createdAt,
+      canDelete: run.canDelete, reference: `Autoloop #${run.autoloopRun || "—"}`, agent: "LangGraph", datetime: run.createdAt,
       time: new Date(run.createdAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }),
       statusLabel: names[run.state] || run.state,
       statusClass: ({ done: "completed", failed: "failed", cancelled: "stopped", waiting: "waiting" })[run.state] || "running",
     }, e, icon)).join("") || '<div class="empty"><h2>尚无执行记录</h2><p>点击右上角运行，观察节点进度和 State。</p></div>'}</div>`;
+    $("#flow-primary").querySelectorAll("[data-delete-history]").forEach(button => button.onclick = () => act(async () => {
+      if (!await confirmAction({ title: "删除执行记录", message: "删除这条执行记录？底层执行日志保留。", confirmLabel: "删除", danger: true })) return;
+      await removeRunHistory(await call("deleteHistory", { kind: "workflow", id: button.dataset.historyId, createdAt: button.dataset.historyCreatedAt }));
+    }));
     $("#flow-primary").querySelectorAll("[data-flow-run]").forEach(button => button.onclick = () => act(async () => { activeRun = button.dataset.flowRun; runDetail = await call("workflowRun", { id: activeRun }); drawer = { type: "run-detail" }; renderDrawer(); }));
+  }
+  async function removeRunHistory(result) {
+    readEpoch++;
+    const requestedId = selectedId;
+    activeRun = null; runDetail = null; drawer = null;
+    data = await call("getPlatform");
+    if (getView() === "workflows" && selectedId === requestedId) { renderRuns(); renderDrawer(); }
+    await nativeRefresh();
+    toast(result.removed.native.length || result.removed.workflow.length ? "运行记录已清理" : "没有可清理的记录");
   }
   async function poll() {
     if (loading || deleting || getView() !== "workflows" || !selectedId || dirty) return;

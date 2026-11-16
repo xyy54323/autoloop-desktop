@@ -784,6 +784,66 @@ try {
     "PASS close before the save reply recovers the committed task without duplication",
   );
 
+  await page.locator('[data-view="history"]').click();
+  await page.waitForSelector('[data-run="1"]');
+  assert.equal(await page.locator(".history-row button").count(), 0, "delete buttons must not be nested inside row buttons");
+  await page.locator('[data-delete-history="native"][data-history-id="1"]').click();
+  await page.locator("[data-confirm-cancel]").click();
+  assert(await page.locator('[data-run="1"]').isVisible());
+  await page.screenshot({ path: "artifacts/history-delete-controls.png" });
+  await page.locator('[data-delete-history="native"][data-history-id="1"]').click();
+  await page.locator("[data-confirm-accept]").click();
+  await page.waitForSelector('[data-run="1"]', { state: "detached" });
+  await page.locator('[data-run="3"]').click();
+  await page.waitForSelector('#toolbar-actions [data-delete-history]');
+  await page.locator('#toolbar-actions [data-delete-history]').click();
+  await page.locator("[data-confirm-accept]").click();
+  await page.waitForSelector('[data-run="2"]');
+  assert.equal(await page.locator('[data-run="3"]').count(), 0);
+
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-workflow="${initialFlow.id}"]`).click();
+  await page.locator('[data-flow-tab="runs"]').click();
+  await page.locator(`[data-delete-history="workflow"][data-history-id="${flowRunId}"]`).click();
+  await page.locator("[data-confirm-accept]").click();
+  await page.waitForSelector(`[data-flow-run="${flowRunId}"]`, { state: "detached" });
+  assert(await readFile(path.join(home, "desk/runs", flowRunId, "run.json"), "utf8"));
+  const nextFlowRun = "00000000-0000-4000-8000-000000000002";
+  await mkdir(path.join(home, "desk/runs", nextFlowRun));
+  await writeFile(path.join(home, "desk/runs", nextFlowRun, "run.json"), JSON.stringify({ workflowId: initialFlow.id, workflow: initialFlow, status: "done", createdAt: now, updatedAt: now, summary: "清空验收" }));
+  await page.waitForSelector(`[data-flow-run="${nextFlowRun}"]`);
+  await page.locator("#clear-flow-history").click();
+  await page.locator("[data-confirm-accept]").click();
+  await page.waitForSelector(`[data-flow-run="${nextFlowRun}"]`, { state: "detached" });
+
+  runs.unshift({ id: 90, rule: "保留运行中", agent: "dsh", state: "claimed", createdAt: now, summary: "正在运行" });
+  runs.unshift({ id: 91, rule: "保留待确认", agent: "dsh", state: "done", createdAt: now, summary: "等待确认" });
+  cards.push({ id: 2, kind: "ask", state: "open", rule: "保留待确认", title: "等待确认", options: ["继续"], createdAt: now });
+  seq++;
+  await page.locator('[data-view="history"]').click();
+  await page.waitForSelector('[data-run="90"]');
+  assert.equal(await page.locator('[data-delete-history][data-history-id="90"]').count(), 0);
+  assert.equal(await page.locator('[data-delete-history][data-history-id="91"]').count(), 0);
+  await page.locator("#clear-history").click();
+  await page.screenshot({ path: "artifacts/history-clear-confirm.png" });
+  await page.locator("[data-confirm-cancel]").click();
+  assert(await page.locator('[data-run="2"]').isVisible());
+  await page.locator("#clear-history").click();
+  await page.locator("[data-confirm-accept]").click();
+  await page.waitForSelector('[data-run="2"]', { state: "detached" });
+  assert.equal(await page.locator(".history-row").count(), 2);
+  assert(await page.locator('[data-run="90"]').isVisible());
+  assert(await page.locator('[data-run="91"]').isVisible());
+  assert(await page.locator("#clear-history").isDisabled());
+  await page.reload();
+  await page.locator('[data-view="history"]').click();
+  await page.waitForSelector('[data-run="90"]');
+  assert.equal(await page.locator(".history-row").count(), 2);
+  assert.equal(runs.length, 5, "clearing UI history must preserve scheduler runs");
+  console.log("PASS history delete/cancel, detail deletion, workflow delete/clear, protected runs, reload persistence and retained logs");
+  await page.locator('[data-view="tasks"]').click();
+  await page.waitForSelector("#task-name");
+
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await page.waitForFunction(

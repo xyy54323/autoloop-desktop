@@ -16,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scheduleCron } from "../shared/schedule.mjs";
 import { Platform } from "./platform.mjs";
+import { History } from "./history.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 
 const exec = promisify(execFile);
@@ -78,6 +79,7 @@ export class DeskService {
         }));
     this.pending = Promise.resolve();
     this.platform = new Platform(this);
+    this.history = new History(this);
   }
 
   async configuration() {
@@ -132,6 +134,17 @@ export class DeskService {
       connectionError =
         error.cause?.code === "ECONNREFUSED" ? "调度服务未启动" : error.message;
     }
+    const platform = await this.platform.snapshot({ all: true });
+    const history = await this.history.read();
+    let visible = this.history.present(state, platform, history);
+    let cursor = before || Infinity;
+    while (visible.state?.hasMore && !visible.state.runs.length) {
+      const next = visible.state.nextBefore;
+      if (!Number.isSafeInteger(next) || next < 1 || next >= cursor) throw new Error("运行记录分页异常");
+      cursor = next;
+      const page = await this.request(`/v1/state?before=${next}`);
+      visible = this.history.present({ ...state, runs: page.runs, hasMore: page.hasMore, nextBefore: page.nextBefore }, platform, history);
+    }
     return {
       revision,
       tasks: rules.rules.map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
@@ -144,9 +157,10 @@ export class DeskService {
         maxActive: agent.maxActive ?? capacity,
       })),
       timezone: rules.timezone ?? "Asia/Shanghai",
-      state,
+      state: visible.state,
+      history,
       connectionError,
-      platform: await this.platform.snapshot(),
+      platform: visible.platform,
     };
   }
 
@@ -408,7 +422,14 @@ export class DeskService {
     });
   }
 
-  getPlatform() { return this.platform.snapshot(); }
+  async getPlatform() {
+    let state = null;
+    try { state = await this.request("/v1/state"); } catch { /* Offline graphs remain readable. */ }
+    const platform = await this.platform.snapshot({ all: true });
+    return this.history.present(state, platform, await this.history.read()).platform;
+  }
+  deleteHistory(input) { return this.history.mutate(input); }
+  clearHistory(input = {}) { return this.history.mutate(input, true); }
   scanAgents() { return this.platform.scan(); }
   reorderAgents(input) { return this.platform.reorderAgents(input); }
   saveExternal(input) { return this.platform.saveExternal(input); }

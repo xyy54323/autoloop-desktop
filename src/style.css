@@ -1190,6 +1190,10 @@ main {
   gap: 8px;
 }
 .history-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.history-entry { position: relative; min-width: 0; }
+.history-entry .history-row { padding-right: 48px; }
+.history-delete { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); color: #73808c; }
+.history-delete:hover { color: var(--danger); background: #fbefef; }
 .history-trailing { display: flex; flex-direction: column; gap: 3px; align-items: flex-end; min-width: 0; max-width: 55%; }
 .history-row .state-text { padding: 1px 8px; line-height: 19px; flex-shrink: 0; }
 .history-completed { display: inline-flex; align-items: center; justify-content: center; width: 21px; height: 21px; color: #27834b; flex-shrink: 0; }

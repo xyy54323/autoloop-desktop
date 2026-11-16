@@ -10,6 +10,7 @@ const allowed = new Set([
   "resolve",
   "stop",
   "runDetails",
+  "deleteHistory", "clearHistory",
   "pickFolder",
   "openFolder",
   "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus", "pickAgent",
