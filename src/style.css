@@ -842,24 +842,6 @@ main {
   font-size: 15px;
   border-color: #cdd4db;
 }
-.history-summary {
-  display: flex;
-  gap: 24px;
-  margin: -8px 0 20px;
-  color: #576571;
-  font-size: 14px;
-  padding: 8px 14px;
-  background: #f4f6f8;
-  border: 1px solid #dce2e7;
-  border-radius: 8px;
-  flex-wrap: wrap;
-}
-.history-summary strong {
-  font-weight: 600;
-  color: #2e3b46;
-  margin-right: 5px;
-  font-size: 18px;
-}
 .history-row {
   display: flex;
   gap: 16px;

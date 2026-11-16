@@ -878,12 +878,11 @@ function bindRunButtons(root) {
 function renderHistory() {
   if (selectedRun) return renderRecord();
   const runs = allRuns();
-  const spending = db.state?.spending?.today;
   $("#document-title").textContent = "全部记录";
   $("#toolbar-actions").innerHTML = "";
   $("#status-left").textContent = `已加载 ${runs.length} 条记录`;
   $("#content").innerHTML =
-    `<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div><div class="history-summary"><span>今日完成 <strong>${spending?.rounds ?? 0}</strong>轮</span><span><strong>${number(spending?.tokens)}</strong>Token</span><span>${spending?.missingCost ? "费用未上报" : spending?.cost ? `$${spending.cost.toFixed(4)}` : ""}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => renderRunRow({
+    `<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => renderRunRow({
       id: run.id, name: run.rule, summary: run.summary || run.error || "等待执行结果",
       reference: `#${run.id}`, agent: db.agents.find(agent => agent.id === run.agent)?.name || run.agent,
       datetime: run.createdAt, time: date(run.createdAt), statusLabel: stateLabel(run), statusClass: stateClass(run),
