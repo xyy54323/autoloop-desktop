@@ -1,3 +1,4 @@
+import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { autoSaveEnabled } from "./preferences.js";
 import { setPageContent } from "./page.js";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
@@ -17,6 +18,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let tab = "graph", selected = null, drawer = null, codeEditor = null, expandedAgent = null;
   let zoom = 1, drag = null, linking = null, connecting = null, dirty = false, saveTimer, saving = Promise.resolve();
   let activeRun = null, runDetail = null, loading = false, readEpoch = 0, deleting = false;
+  let workflowActionBusy = false;
+  let sidebarRename = null, renamePending = Promise.resolve(), sidebarSignature = "", sidebarNode = null;
   const localKey = "autoloop.workflow-drafts.v2";
   let workflowDrafts = {};
   try {
@@ -58,6 +61,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function entry() { return data?.workflows.find(item => item.id === selectedId); }
   async function load() { data = await call("getPlatform"); return data; }
   async function flush({ allowDraft = false, force = false } = {}) {
+    if (sidebarRename) sidebarRename.commit();
+    await renamePending;
     clearTimeout(saveTimer);
     if (dirty && workflow) remember();
     storeSettings();
@@ -155,8 +160,18 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $(".search-wrap").hidden = view === "scheduler";
     const query = $("#search").value.toLowerCase();
     if (view === "workflows") {
-      $("#item-list").innerHTML = (data?.workflows || []).filter(item => item.draft.name.toLowerCase().includes(query)).map(item => `<button class="list-item ${selectedId === item.id ? "selected" : ""}" data-flow="${e(item.id)}">${icon("workflow")}<span class="item-title">${e(item.draft.name)}</span></button>`).join("") || '<div class="list-placeholder">尚未创建工作流</div>';
-      $("#item-list").querySelectorAll("[data-flow]").forEach(button => button.onclick = () => act(() => selectWorkflow(button.dataset.flow)));
+      const list = $("#item-list");
+      if (sidebarRename && list.contains(sidebarRename.input)) return true;
+      const signature = JSON.stringify([selectedId, query, workflowActionBusy, deleting, (data?.workflows || []).map(item => [item.id, item.draft.name, isWorkflowEnabled(item)])]);
+      if (signature === sidebarSignature && list.firstChild === sidebarNode) return true;
+      list.innerHTML = (data?.workflows || []).filter(item => item.draft.name.toLowerCase().includes(query)).map(item => `<div class="sidebar-flow-row ${selectedId === item.id ? "selected" : ""}" data-flow-row="${e(item.id)}"><button class="list-item ${selectedId === item.id ? "selected" : ""}" data-flow="${e(item.id)}">${icon("workflow")}<span class="item-title">${e(item.draft.name)}</span></button><button class="sidebar-more" data-flow-menu="${e(item.id)}" aria-label="${e(item.draft.name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" ${workflowActionBusy || deleting ? "disabled" : ""}>⋯</button></div>`).join("") || '<div class="list-placeholder">尚未创建工作流</div>';
+      sidebarSignature = signature; sidebarNode = list.firstChild;
+      list.querySelectorAll("[data-flow]").forEach(button => button.onclick = () => { closeContextMenu(); act(() => selectWorkflow(button.dataset.flow)); });
+      list.querySelectorAll("[data-flow-menu]").forEach(button => button.onclick = () => showWorkflowMenu(button.dataset.flowMenu));
+      list.querySelectorAll("[data-flow-row]").forEach(row => {
+        row.oncontextmenu = event => { if (event.target.closest("input")) return; event.preventDefault(); showWorkflowMenu(row.dataset.flowRow, { x: event.clientX, y: event.clientY }); };
+        row.onkeydown = event => { if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); showWorkflowMenu(row.dataset.flowRow); } };
+      });
     } else if (["agents", "scheduler"].includes(view)) {
       $("#item-list").innerHTML = (data?.agents || []).filter(agent => agent.name.toLowerCase().includes(query)).map(agent => `<button class="list-item" data-external="${e(agent.id)}">${icon("agent")}<span class="item-title">${e(agent.name)}</span><span class="connection-dot ${isConnectedAgent(agent) ? "online" : ""}"></span></button>`).join("");
       $("#item-list").querySelectorAll("[data-external]").forEach(button => button.onclick = () => { expandedAgent = button.dataset.external; if (getView() === "scheduler") navigate("agents"); else renderAgents(); });
@@ -291,19 +306,81 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const target = data.workflows.find(item => item.id === id); if (!target) return;
     const name = workflow?.id === id ? workflow.name : target.draft.name;
     if (!await confirmAction({ title: "删除工作流", message: `删除工作流“${name}”？已有运行记录会保留。`, confirmLabel: "删除", danger: true })) return;
-    deleting = true; readEpoch++; clearTimeout(saveTimer);
+    deleting = true; sidebarBusy(); readEpoch++; clearTimeout(saveTimer);
     try {
       await saving;
       const fresh = await call("getPlatform");
       data = await call("deleteWorkflow", { revision: fresh.revision, id });
       delete workflowDrafts[id]; storeWorkflowDrafts();
       if (selectedId === id) { dirty = false; workflow = null; base = null; selectedId = null; drawer = null; activeRun = null; runDetail = null; disposeEditor(); }
-      if (getView() === "workflows") { renderOverview(); sidebar("workflows"); }
+      if (getView() === "workflows") { if (!selectedId) renderOverview(); sidebar("workflows"); }
       toast("工作流已删除");
     } finally {
-      deleting = false;
+      deleting = false; sidebarBusy();
       if (autoSaveEnabled() && dirty && workflow) saveTimer = setTimeout(() => act(saveWorkflow), 650);
     }
+  }
+  function sidebarBusy() { $("#item-list").querySelectorAll("[data-flow-menu]").forEach(button => { button.disabled = workflowActionBusy || deleting; }); }
+  function showWorkflowMenu(id, point) {
+    if (workflowActionBusy || deleting) return;
+    const item = data?.workflows.find(item => item.id === id); if (!item) return;
+    const trigger = [...$("#item-list").querySelectorAll("[data-flow-menu]")].find(button => button.dataset.flowMenu === id);
+    if (!point && trigger?.getAttribute("aria-expanded") === "true") { closeContextMenu(true); return; }
+    openContextMenu({
+      anchor: () => [...$("#item-list").querySelectorAll("[data-flow-menu]")].find(button => button.dataset.flowMenu === id), point,
+      items: [
+        { id: "rename", label: "重命名", action: () => renameFromSidebar(id) },
+        { id: "toggle", label: isWorkflowEnabled(item) ? "关闭" : "启用", action: () => switchWorkflow(id, !isWorkflowEnabled(item)) },
+        { id: "delete", label: "删除", danger: true, action: () => removeWorkflow(id) },
+      ], onError: error => toast(error.message, true),
+    });
+  }
+  function renameFromSidebar(id) {
+    if (sidebarRename) sidebarRename.commit();
+    const item = data.workflows.find(item => item.id === id);
+    const row = [...$("#item-list").querySelectorAll("[data-flow-row]")].find(row => row.dataset.flowRow === id);
+    if (!item || !row) return;
+    clearTimeout(saveTimer);
+    if (dirty && workflow) remember();
+    const open = row.querySelector("[data-flow]"), more = row.querySelector("[data-flow-menu]");
+    open.hidden = true; more.hidden = true;
+    const form = document.createElement("form"), input = document.createElement("input");
+    form.className = "sidebar-rename";
+    input.setAttribute("aria-label", "工作流新名称"); input.maxLength = 120; input.value = item.draft.name;
+    form.append(input); row.prepend(form);
+    let finished = false;
+    const cleanup = restoreFocus => {
+      form.remove(); open.hidden = false; more.hidden = false;
+      if (sidebarRename?.input === input) sidebarRename = null;
+      if (restoreFocus && more.isConnected) more.focus();
+      if (autoSaveEnabled() && dirty && workflow) saveTimer = setTimeout(() => act(saveWorkflow), 650);
+    };
+    const commit = () => {
+      if (finished) return; finished = true;
+      const name = input.value.trim();
+      if (name === item.draft.name) { cleanup(false); return; }
+      input.readOnly = true;
+      const pendingSave = saving, previousRename = renamePending;
+      renamePending = (async () => {
+        try {
+          await previousRename; await pendingSave;
+          const fresh = await call("getPlatform");
+          if (fresh.workflows.find(entry => entry.id === id)?.draft.name !== item.draft.name) throw new Error("名称已被其他窗口修改，请刷新后重试");
+          data = await call("renameWorkflow", { revision: fresh.revision, id, name });
+          const updated = data.workflows.find(entry => entry.id === id).draft.name;
+          if (workflowDrafts[id]) { workflowDrafts[id].workflow.name = updated; workflowDrafts[id].base.name = updated; storeWorkflowDrafts(); }
+          if (workflow?.id === id) { workflow.name = updated; if (base) base.name = updated; if (dirty) remember(); if ($("#workflow-name")) $("#workflow-name").value = updated; $("#document-title").textContent = updated; }
+          cleanup(false);
+          if (getView() === "workflows") { if (!selectedId) renderOverview(); sidebar("workflows"); }
+          await nativeRefresh();
+        } catch (error) { cleanup(false); toast(error.message, true); }
+      })();
+    };
+    sidebarRename = { id, input, commit };
+    form.onsubmit = event => { event.preventDefault(); commit(); };
+    input.onblur = commit;
+    input.onkeydown = event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); finished = true; cleanup(true); } };
+    input.focus(); input.select();
   }
   function hasWorkflowChanges(item) {
     if (!item.published) return false;
@@ -311,12 +388,16 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     return JSON.stringify(published) !== JSON.stringify(item.draft);
   }
   async function switchWorkflow(id, enabled) {
-    await flush({ force: true });
-    await saveStoredWorkflow(id);
-    const fresh = await call("getPlatform");
-    data = await call("setWorkflowEnabled", { revision: fresh.revision, id, enabled });
-    renderOverview(); sidebar("workflows"); await nativeRefresh();
-    toast(enabled ? "工作流已启用" : "工作流已关闭");
+    if (workflowActionBusy || deleting) return;
+    workflowActionBusy = true; sidebarBusy();
+    try {
+      await flush({ force: selectedId === null || selectedId === id, allowDraft: true });
+      await saveStoredWorkflow(id);
+      const fresh = await call("getPlatform");
+      data = await call("setWorkflowEnabled", { revision: fresh.revision, id, enabled });
+      if (!selectedId) renderOverview(); sidebar("workflows"); await nativeRefresh();
+      toast(enabled ? "工作流已启用" : "工作流已关闭");
+    } finally { workflowActionBusy = false; sidebarBusy(); }
   }
   function editWorkflowName(button) {
     const id = button.dataset.renameFlow, item = data.workflows.find(item => item.id === id);

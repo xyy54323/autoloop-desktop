@@ -1299,3 +1299,20 @@ main {
 .workflow-open .small-note { font-size: 13px; line-height: 1.4; }
 .workflow-card-actions { align-self: center; gap: 8px; }
 .workflow-card-actions .state-text { margin-right: 4px; }
+
+.sidebar-flow-row { display: flex; align-items: center; border-radius: 4px; margin-bottom: 3px; min-height: 35px; }
+.sidebar-flow-row:hover { background: #eeeee9; }
+.sidebar-flow-row.selected { background: #e4e8ec; }
+.sidebar-flow-row .list-item { flex: 1; min-width: 0; margin: 0; padding-right: 4px; background: transparent; }
+.sidebar-more { width: 27px; height: 28px; flex-shrink: 0; margin-right: 4px; border-radius: 4px; color: #687581; font-size: 20px; line-height: 1; opacity: 0; }
+.sidebar-flow-row:hover .sidebar-more, .sidebar-flow-row:focus-within .sidebar-more, .sidebar-flow-row.selected .sidebar-more { opacity: 1; }
+.sidebar-more:hover, .sidebar-more[aria-expanded=true] { background: #dce1e6; color: #25303a; opacity: 1; }
+.sidebar-flow-row .list-item[hidden], .sidebar-more[hidden] { display: none; }
+.sidebar-rename { display: flex; flex: 1; min-width: 0; padding: 3px 7px; }
+.sidebar-rename input { min-width: 0; width: 100%; border: 1px solid #9aa99f; border-radius: 3px; background: #fff; font-size: 15px; padding: 2px 4px; }
+.context-menu { position: fixed; z-index: 50; min-width: 164px; max-width: calc(100vw - 16px); padding: 5px; background: #fff; border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 5px 20px #1f293722; }
+.context-menu > button { display: block; width: 100%; padding: 7px 11px; text-align: left; border-radius: 4px; font-size: 14px; }
+.context-menu > button:hover, .context-menu > button:focus { background: #eff2f4; outline: none; }
+.context-menu > button.danger { color: var(--danger); }
+.context-menu > button.danger:hover, .context-menu > button.danger:focus { background: #fbefef; }
+@media (hover:none) { .sidebar-more { opacity: 1; } }
