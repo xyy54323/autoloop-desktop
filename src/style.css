@@ -8,14 +8,15 @@
   --danger: #a34949;
   --ui: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
   --document: var(--ui);
+  --compact-row-height: 64px;
 }
 .platform-document { max-width: 1060px; }
 .platform-description { color: #566270; margin: 0 0 18px; font-size: 15px; }
 .platform-loading { padding: 50px; color: var(--muted); }
 .external-list { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .external-item + .external-item { border-top: 1px solid var(--line); }
-.external-row { display: flex; align-items: center; gap: 8px; padding: 0 12px 0 7px; min-height: 64px; }
-.external-expand { display: flex; flex: 1; min-width: 0; align-items: center; text-align: left; gap: 12px; padding: 10px 4px; min-height: 64px; }
+.external-row { display: flex; align-items: center; gap: 8px; padding: 0 12px 0 7px; min-height: var(--compact-row-height); }
+.external-expand { display: flex; flex: 1; min-width: 0; align-items: center; text-align: left; gap: 12px; padding: 10px 4px; min-height: var(--compact-row-height); }
 .external-expand > svg { margin-left: auto; flex-shrink: 0; }
 .expanded .external-expand > svg { transform: rotate(90deg); }
 .external-mark { width: 30px; height: 30px; border-radius: 7px; display: grid; place-items: center; font-weight: 650; font-size: 21px; background: #edf0f3; color: #34455b; flex-shrink: 0; }
@@ -111,7 +112,7 @@
 .state-table td:first-child { min-width: 145px; }
 .state-table .field-description { margin-top: 6px; border-color: transparent !important; font-size: 12px; color: #627282; padding-left: 1px !important; }
 .state-table input[type=checkbox] { margin: 12px 20px; accent-color: #4e765c; }
-.flow-runs { padding: 24px; }
+.flow-runs { padding: 24px; display: flex; flex-direction: column; gap: 8px; }
 .flow-json { white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f7f9; border: 1px solid #e3e8ed; padding: 15px; border-radius: 6px; font: 14px/1.7 Consolas,'Microsoft YaHei',monospace; max-height: 300px; overflow: auto; }
 .flow-event { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); padding: 11px 0; font-size: 14px; }
 .error { color: var(--danger); }
@@ -844,10 +845,10 @@ main {
 .history-summary {
   display: flex;
   gap: 24px;
-  margin: -8px 0 29px;
+  margin: -8px 0 20px;
   color: #576571;
   font-size: 14px;
-  padding: 14px 18px;
+  padding: 8px 14px;
   background: #f4f6f8;
   border: 1px solid #dce2e7;
   border-radius: 8px;
@@ -861,14 +862,14 @@ main {
 }
 .history-row {
   display: flex;
-  grid-template-columns: 65px minmax(0, 1fr) 70px;
-  gap: 11px;
-  align-items: start;
-  padding: 13px 16px;
-  border-bottom: 1px solid var(--line);
+  gap: 16px;
+  align-items: center;
+  padding: 8px 14px;
+  height: var(--compact-row-height);
+  flex-shrink: 0;
+  min-width: 0;
   width: 100%;
   text-align: left;
-  flex-direction: column;
   border: 1px solid #d7dee5;
   border-radius: 10px;
   background: #fff;
@@ -884,24 +885,25 @@ main {
   line-height: 1.8;
 }
 .history-name {
-  font-size: 17px;
+  font-size: 16px;
   color: #25333f;
   margin-bottom: 0;
   font-weight: 600;
-  overflow-wrap: anywhere;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .history-result {
-  font-size: 15px;
+  font-size: 14px;
   color: #4d5b68;
-  white-space: normal;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 100%;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
+  display: block;
   text-align: left;
-  line-height: 1.75;
+  line-height: 1.4;
 }
 .history-id {
   font-size: 13px;
@@ -1203,22 +1205,26 @@ main {
 .history-cards {
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 8px;
 }
+.history-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.history-trailing { display: flex; flex-direction: column; gap: 3px; align-items: flex-end; min-width: 0; max-width: 55%; }
+.history-row .state-text { padding: 1px 8px; line-height: 19px; flex-shrink: 0; }
+.history-reference { font-size: 13px; color: #64727f; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-card-top {
   display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
+  justify-content: flex-end;
+  align-items: center;
   width: 100%;
-  gap: 15px;
+  gap: 10px;
 }
 .history-card-meta {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  width: 100%;
-  padding-top: 2px;
+  justify-content: flex-end;
+  gap: 10px;
+  max-width: 100%;
+  white-space: nowrap;
   color: #64727f;
   font-size: 13px;
 }
@@ -1228,15 +1234,23 @@ main {
   align-items: center;
   gap: 6px;
 }
+.history-card-meta .history-agent { min-width: 0; overflow: hidden; text-overflow: ellipsis; display: block; }
+.history-agent svg { margin-right: 5px; }
+.history-card-meta > time, .history-card-meta > svg { flex-shrink: 0; }
 .history-card-meta svg {
   width: 14px;
   height: 14px;
 }
-.history-card-meta .history-open {
-  margin-left: auto;
-  color: #3f5d78;
-  font-weight: 500;
-}
+.app-confirm { width: 440px; max-width: calc(100vw - 48px); margin: auto; padding: 20px; border: 1px solid var(--line); border-radius: 10px; background: #fff; color: var(--ink); box-shadow: 0 16px 56px #172d4129; }
+.app-confirm::backdrop { background: #1f29374d; }
+.confirm-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.confirm-heading h2 { margin: 0; font: 600 18px/1.5 var(--ui); }
+.confirm-close { color: var(--muted); font-size: 24px; line-height: 1; }
+.app-confirm p { margin: 14px 0 22px; font-size: 16px; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.confirm-actions .button { min-width: 72px; height: 34px; padding: 0 16px; }
+.confirm-actions .danger { border-color: #e0bbbb; background: #fbf3f3; }
+.confirm-actions .danger:hover { border-color: #c98e8e; background: #f7e8e8; color: var(--danger); }
 
 .agent-drag-handle { width: 14px; height: 36px; padding: 0; color: #7c8995; flex-shrink: 0; display: grid; place-items: center; cursor: grab; touch-action: none; }
 .agent-drag-handle svg { width: 12px; height: 18px; pointer-events: none; }

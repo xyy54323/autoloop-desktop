@@ -114,18 +114,6 @@ else {
             const result = await dialog.showOpenDialog(window, { title: "选择本机 Agent CLI", properties: ["openFile"], filters: [{ name: "Agent CLI", extensions: ["exe", "cmd", "ps1", "js", "cjs", "mjs"] }] });
             return { ok: true, data: result.canceled ? null : result.filePaths[0] };
           }
-          if (method === "confirm") {
-            const result = await dialog.showMessageBox(window, {
-              type: "question",
-              title: "Autoloop",
-              message: String(input.message).slice(0, 300),
-              buttons: ["取消", "确认"],
-              defaultId: 0,
-              cancelId: 0,
-              noLink: true,
-            });
-            return { ok: true, data: result.response === 1 };
-          }
           if (method === "openFolder") {
             await shell.openPath(service.home);
             return { ok: true, data: null };

@@ -15,6 +15,8 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { scheduleOf, scheduleCron } from "../shared/schedule.mjs";
 import { createPlatformUI } from "./platform-ui.js";
+import { confirmAction } from "./dialog.js";
+import { renderRunRow } from "./run-row.js";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -753,7 +755,8 @@ function renderTaskToolbar() {
         clearTimeout(autoSaveTimer);
         if (autoSaving) await autoSaving.catch(() => {});
         if (
-          !(await window.desk.call("confirm", {
+          !(await confirmAction({
+            title: "删除任务", confirmLabel: "删除", danger: true,
             message: `删除任务“${selectedTask}”？已有运行记录会保留。`,
           }))
         )
@@ -815,7 +818,8 @@ function renderInbox() {
     section.querySelector("[data-resolve]").onclick = () =>
       action(async () => {
         if (
-          !(await window.desk.call("confirm", {
+          !(await confirmAction({
+            title: "结束事项", confirmLabel: "结束",
             message: "结束此事项？任务不会因这次结案而继续执行。",
           }))
         )
@@ -861,7 +865,7 @@ function bindRunButtons(root) {
       (button.onclick = () =>
         action(async () => {
           if (
-            !(await window.desk.call("confirm", { message: "停止这次执行？" }))
+            !(await confirmAction({ title: "停止运行", message: "停止这次执行？", confirmLabel: "停止", danger: true }))
           )
             return;
           await window.desk.call("stop", { id: Number(button.dataset.stop) });
@@ -879,7 +883,11 @@ function renderHistory() {
   $("#toolbar-actions").innerHTML = "";
   $("#status-left").textContent = `已加载 ${runs.length} 条记录`;
   $("#content").innerHTML =
-    `<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div><div class="history-summary"><span>今日完成 <strong>${spending?.rounds ?? 0}</strong>轮</span><span><strong>${number(spending?.tokens)}</strong>Token</span><span>${spending?.missingCost ? "费用未上报" : spending?.cost ? `$${spending.cost.toFixed(4)}` : ""}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => `<button class="history-row" data-run="${run.id}"><span class="history-card-top"><span class="history-name">${escape(run.rule)}</span><span class="state-text ${stateClass(run)}">${escape(stateLabel(run))}</span></span><span class="history-result">${escape(run.summary || run.error || "等待执行结果")}</span><span class="history-card-meta"><span>#${run.id}</span><span>${icon("agent")}${escape(db.agents.find((agent) => agent.id === run.agent)?.name || run.agent)}</span><time datetime="${escape(run.createdAt)}">${icon("clock")}${escape(date(run.createdAt))}</time><span class="history-open">查看详情${icon("chevron")}</span></span></button>`).join("")}</div>` : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`;
+    `<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div><div class="history-summary"><span>今日完成 <strong>${spending?.rounds ?? 0}</strong>轮</span><span><strong>${number(spending?.tokens)}</strong>Token</span><span>${spending?.missingCost ? "费用未上报" : spending?.cost ? `$${spending.cost.toFixed(4)}` : ""}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => renderRunRow({
+      id: run.id, name: run.rule, summary: run.summary || run.error || "等待执行结果",
+      reference: `#${run.id}`, agent: db.agents.find(agent => agent.id === run.agent)?.name || run.agent,
+      datetime: run.createdAt, time: date(run.createdAt), statusLabel: stateLabel(run), statusClass: stateClass(run),
+    }, escape, icon)).join("")}</div>` : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`;
   bindRunButtons($("#content"));
   if ($("#load-more"))
     $("#load-more").onclick = () =>
@@ -1000,7 +1008,8 @@ function renderAgentForm() {
         clearTimeout(autoSaveTimer);
         if (autoSaving) await autoSaving.catch(() => {});
         if (
-          !(await window.desk.call("confirm", {
+          !(await confirmAction({
+            title: "删除智能体", confirmLabel: "删除", danger: true,
             message: `删除智能体“${agent.name}”？`,
           }))
         )

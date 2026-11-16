@@ -1,4 +1,6 @@
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
+import { confirmAction } from "./dialog.js";
+import { renderRunRow } from "./run-row.js";
 import { EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
@@ -249,7 +251,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   async function removeWorkflow(id) {
     if (deleting) return;
     const target = data.workflows.find(item => item.id === id); if (!target) return;
-    if (!await call("confirm", { message: `删除工作流“${target.draft.name}”？` })) return;
+    const name = workflow?.id === id ? workflow.name : target.draft.name;
+    if (!await confirmAction({ title: "删除工作流", message: `删除工作流“${name}”？已有运行记录会保留。`, confirmLabel: "删除", danger: true })) return;
     deleting = true; readEpoch++; clearTimeout(saveTimer);
     try {
       await saving;
@@ -438,7 +441,13 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function renderRuns() {
     const runs = (data.runs || []).filter(run => run.workflowId === selectedId);
     const names = { routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "执行失败", cancelled: "已停止" };
-    $("#flow-primary").innerHTML = `<div class="flow-runs">${runs.map(run => `<button class="history-row" data-flow-run="${e(run.id)}"><span class="history-card-top"><span class="history-name">${e(run.name)}</span><span class="state-text ${run.state === "done" ? "completed" : run.state === "failed" ? "failed" : "running"}">${names[run.state] || e(run.state)}</span></span><span class="history-result">${e(run.error || run.summary || "执行中…")}</span><span class="history-card-meta"><time>${e(new Date(run.createdAt).toLocaleString("zh-CN"))}</time><span>Autoloop #${run.autoloopRun || "—"}</span></span></button>`).join("") || '<div class="empty"><h2>尚无执行记录</h2><p>点击右上角运行，观察节点进度和 State。</p></div>'}</div>`;
+    $("#flow-primary").innerHTML = `<div class="flow-runs">${runs.map(run => renderRunRow({
+      workflow: true, id: run.id, name: run.name, summary: run.error || run.summary || "执行中…",
+      reference: `Autoloop #${run.autoloopRun || "—"}`, agent: "LangGraph", datetime: run.createdAt,
+      time: new Date(run.createdAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }),
+      statusLabel: names[run.state] || run.state,
+      statusClass: ({ done: "completed", failed: "failed", cancelled: "stopped", waiting: "waiting" })[run.state] || "running",
+    }, e, icon)).join("") || '<div class="empty"><h2>尚无执行记录</h2><p>点击右上角运行，观察节点进度和 State。</p></div>'}</div>`;
     $("#flow-primary").querySelectorAll("[data-flow-run]").forEach(button => button.onclick = () => act(async () => { activeRun = button.dataset.flowRun; runDetail = await call("workflowRun", { id: activeRun }); drawer = { type: "run-detail" }; renderDrawer(); }));
   }
   async function poll() {

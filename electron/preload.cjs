@@ -11,7 +11,6 @@ const allowed = new Set([
   "stop",
   "runDetails",
   "pickFolder",
-  "confirm",
   "openFolder",
   "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus", "pickAgent",
 ]);

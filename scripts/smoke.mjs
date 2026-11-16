@@ -50,6 +50,12 @@ await writeFile(path.join(home, "desk/platform.json"), JSON.stringify({ version:
   router: { mode: "ask", agentId: "dsh", instruction: "根据任务选择工作流" }
 }));
 const now = new Date().toISOString();
+const flowRunId = "00000000-0000-4000-8000-000000000001";
+await mkdir(path.join(home, "desk/runs", flowRunId), { recursive: true });
+await writeFile(path.join(home, "desk/runs", flowRunId, "run.json"), JSON.stringify({
+  workflowId: initialFlow.id, workflow: initialFlow, status: "done", createdAt: now, updatedAt: now,
+  summary: "工作流长摘要。".repeat(100), autoloopRun: 99, state: { output: "完整工作流结果" },
+}));
 let seq = 1;
 let paused = false;
 let nextRunId = 3;
@@ -73,7 +79,7 @@ const runs = [
     agent: "dsh",
     state: "done",
     createdAt: now,
-    summary: "已整理 8 篇笔记，提炼 3 项待办。",
+    summary: "已整理 8 篇笔记，提炼 3 项待办。".repeat(30),
     error: "",
     attempts: 0,
   },
@@ -397,10 +403,13 @@ try {
       ),
     }));
   assert(
-    historyMetrics.height >= 100 && parseFloat(historyMetrics.border) >= 0.5,
+    historyMetrics.height === 64 && parseFloat(historyMetrics.border) >= 0.5,
     JSON.stringify(historyMetrics),
   );
-  assert(historyMetrics.titleSize >= 17 && historyMetrics.resultSize >= 15);
+  assert(historyMetrics.titleSize >= 16 && historyMetrics.resultSize >= 14);
+  assert.equal(await page.locator('[data-run="2"]').evaluate(element => element.getBoundingClientRect().height), 64);
+  assert(await page.locator('[data-run="2"] .history-result').evaluate(element => element.scrollWidth > element.clientWidth));
+  assert((await page.locator('[data-run="2"] .history-card-meta').innerText()).includes("DeepSeek Harness"));
   await page.screenshot({ path: "artifacts/history-cards.png" });
   await page.locator('[data-run="3"]').click();
   await page.waitForFunction(() =>
@@ -420,6 +429,7 @@ try {
   assert.equal(await page.locator("#add-item").isVisible(), false);
   const density = await page.evaluate(() => ({ height: document.querySelector(".external-row").getBoundingClientRect().height, font: parseFloat(getComputedStyle(document.body).fontSize) }));
   assert(density.height <= 70, "Agent rows should be compact without reducing the body font");
+  assert.equal(density.height, historyMetrics.height, "History and Agent rows should have the same height");
   assert(density.font >= 16);
   assert.equal(await page.locator(".agent-drag-handle").count(), 3);
   assert(await page.locator('[data-agent-id="claude"] [data-stage="已发现"]').evaluate(element => element.classList.contains("met")));
@@ -548,20 +558,54 @@ try {
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1240, 850));
   console.log("PASS external Agent accordion, settings autosave, router selection, workflow creation/drag/State/Python/code/publish");
 
-  await desktop.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
+  await desktop.evaluate(({ dialog }) => {
+    globalThis.nativeConfirmCount = 0;
+    dialog.showMessageBox = async () => { globalThis.nativeConfirmCount++; throw new Error("Unexpected native confirmation"); };
+  });
+  await page.locator("#back-workflows").click();
+  await page.locator(`[data-workflow="${initialFlow.id}"]`).click();
+  await page.locator('[data-flow-tab="runs"]').click();
+  await page.waitForSelector(`[data-flow-run="${flowRunId}"]`);
+  assert.equal(await page.locator(".history-row").evaluate(element => element.getBoundingClientRect().height), density.height);
+  assert((await page.locator(".history-card-meta").innerText()).includes("LangGraph"));
+  await page.screenshot({ path: "artifacts/workflow-history-compact.png" });
   await page.locator("#back-workflows").click();
   await page.locator("#create-from-preset").click();
   await page.waitForSelector("#workflow-name");
-  await page.locator("#workflow-name").fill("待删除草稿");
+  await page.locator("#workflow-name").fill("待删除 <b>草稿</b>");
   await page.locator("#flow-settings").click();
   await page.locator("#delete-workflow").click();
+  await page.waitForSelector(".app-confirm[open]");
+  assert.equal(await page.locator("#app-confirm-title").innerText(), "删除工作流");
+  assert((await page.locator("#app-confirm-message").innerText()).includes("<b>草稿</b>"));
+  assert.equal(await page.locator("#app-confirm-message b").count(), 0);
+  assert(await page.locator("[data-confirm-cancel]").evaluate(element => element === document.activeElement));
+  await page.screenshot({ path: "artifacts/confirm-delete.png" });
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".app-confirm", { state: "detached" });
+  assert(await page.locator("#delete-workflow").isVisible());
+  await page.locator("#delete-workflow").click();
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".app-confirm", { state: "detached" });
+  await page.locator("#delete-workflow").click();
+  await page.waitForSelector(".app-confirm[open]");
+  await page.mouse.click(5, 110);
+  await page.waitForSelector(".app-confirm", { state: "detached" });
+  await page.locator("#delete-workflow").click();
+  await page.locator(".confirm-close").click();
+  await page.waitForSelector(".app-confirm", { state: "detached" });
+  await page.locator("#delete-workflow").click();
+  await page.keyboard.press("Tab");
+  assert(await page.locator("[data-confirm-accept]").evaluate(element => element === document.activeElement));
+  await page.keyboard.press("Enter");
   await page.waitForSelector("#workflow-preset", { timeout: 10000 });
-  assert(!JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.draft.name === "待删除草稿"));
+  assert(!JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.draft.name === "待删除 <b>草稿</b>"));
   console.log("PASS deleting an incomplete workflow draft");
   await page.locator("#create-from-preset").click();
   await page.locator("#workflow-name").fill("工具栏删除验收");
   assert(await page.locator("#delete-current-workflow").isVisible());
   await page.locator("#delete-current-workflow").click();
+  await page.locator("[data-confirm-accept]").click();
   await page.waitForSelector("#workflow-preset");
   assert(!JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.draft.name === "工具栏删除验收"));
   await page.locator("#create-from-preset").click();
@@ -570,11 +614,12 @@ try {
   await page.waitForSelector("#workflow-preset");
   const deletable = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.draft.name === "列表删除验收");
   assert(await page.locator(`[data-delete-flow="${deletable.id}"]`).isVisible());
-  await desktop.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 0 }); });
   await page.locator(`[data-delete-flow="${deletable.id}"]`).click();
+  await page.locator("[data-confirm-cancel]").click();
+  await page.waitForSelector(".app-confirm", { state: "detached" });
   assert(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.id === deletable.id));
-  await desktop.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
   await page.locator(`[data-delete-flow="${deletable.id}"]`).click();
+  await page.locator("[data-confirm-accept]").click();
   await page.waitForFunction(async id => !(await window.desk.call("getPlatform")).workflows.some(item => item.id === id), deletable.id);
   await page.locator('[data-view="history"]').click();
   await page.waitForSelector(".history-row");
@@ -584,6 +629,8 @@ try {
   assert(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.id === initialFlow.id));
   await page.screenshot({ path: "artifacts/workflow-delete-list.png" });
   console.log("PASS visible workflow deletion from toolbar and cards, cancel, draft cleanup and no resurrection");
+  assert.equal(await desktop.evaluate(() => globalThis.nativeConfirmCount), 0);
+  console.log("PASS in-app confirmation, safe text, default cancel, keyboard, Escape, close and backdrop dismissal");
 
   await page.locator('[data-view="inbox"]').click();
   await page.waitForSelector('[data-card="1"]');
