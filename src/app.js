@@ -1,3 +1,4 @@
+import { autoSaveEnabled, setAutoSave } from "./preferences.js";
 import { setPageContent } from "./page.js";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { EditorState } from "@codemirror/state";
@@ -31,6 +32,7 @@ const escape = (value) =>
       ],
   );
 const paths = {
+  settings: '<path d="M3 4h12M3 9h12M3 14h12"/><circle cx="6" cy="4" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="7" cy="14" r="2"/>',
   workflow: '<rect x="1" y="6" width="5" height="6" rx="1"/><rect x="12" y="1" width="5" height="6" rx="1"/><rect x="12" y="11" width="5" height="6" rx="1"/><path d="M6 9h3V4h3M9 9v5h3"/>',
   router: '<path d="M3 4h12M3 9h12M3 14h12"/><circle cx="6" cy="4" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="7" cy="14" r="2"/>',
   file: '<path d="M10 2H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V7z"/><path d="M10 2v5h5M6 10h6M6 13h4"/>',
@@ -89,6 +91,7 @@ const viewNames = {
   agents: "智能体",
   workflows: "工作流",
   scheduler: "调度设置",
+  settings: "设置",
 };
 viewNames.agents = "Agent";
 viewNames.scheduler = "Agent";
@@ -155,7 +158,7 @@ function setDirty(value = true) {
   if (value) {
     persistDraft();
     clearTimeout(autoSaveTimer);
-    autoSaveTimer = setTimeout(() => {
+    if (autoSaveEnabled()) autoSaveTimer = setTimeout(() => {
       autosaveForm();
     }, 800);
   } else showSaveState("已自动保存");
@@ -175,16 +178,17 @@ function showSaveState(message, error = false) {
   saveMessage = message;
   const status = $("#save-state");
   if (status) {
+    status.hidden = !error;
     status.textContent = message;
     status.title = message;
     status.classList.toggle("error", error);
   }
   if (view === "tasks" && editor)
     $("#status-left").textContent =
-      `${editor.state.doc.length.toLocaleString("zh-CN")} 字 · ${message}`;
+      `${editor.state.doc.length.toLocaleString("zh-CN")} 字`;
   else if (view === "agents" && selectedAgent !== undefined)
-    $("#status-left").textContent = message;
-  $("#status-left").title = message;
+    $("#status-left").textContent = error ? message : "";
+  $("#status-left").title = error ? message : "";
 }
 
 function storeDrafts() {
@@ -332,6 +336,7 @@ function recoverCommittedDrafts() {
 
 async function autosaveForm(force = false) {
   clearTimeout(autoSaveTimer);
+  if (!force && !autoSaveEnabled()) return true;
   if (autoSaving) {
     await autoSaving.catch(() => {});
     return autosaveForm(force);
@@ -424,6 +429,7 @@ async function autosaveForm(force = false) {
   } finally {
     autoSaving = null;
     if (
+      autoSaveEnabled() &&
       dirty &&
       drafts[key] &&
       JSON.stringify(drafts[key].input) !== fingerprint
@@ -496,6 +502,10 @@ function renderSidebar() {
   $("#section-title").textContent = viewNames[view];
   $("#window-caption").textContent = viewNames[view];
   if (platformUI.sidebar(view)) return;
+  if (view === "settings") {
+    $("#list-label").textContent = ""; $("#item-list").innerHTML = "";
+    $("#add-item").hidden = true; $(".search-wrap").hidden = true; return;
+  }
   $(".search-wrap").hidden = false;
   const query = $("#search").value.trim().toLowerCase();
   let items;
@@ -623,7 +633,7 @@ function renderTask() {
     <div class="section-label">任务内容</div>
     <div id="form-error" class="form-error" hidden></div>
     <div class="editor-wrap" id="task-editor"></div>
-    <div class="editor-foot"><label class="checkbox-label"><input type="checkbox" id="task-resume" ${(fields?.resume ?? task?.resume) ? "checked" : ""}>沿用上一次会话</label><span>Markdown · 自动保存</span></div>
+    <div class="editor-foot"><label class="checkbox-label"><input type="checkbox" id="task-resume" ${(fields?.resume ?? task?.resume) ? "checked" : ""}>沿用上一次会话</label><span>Markdown</span></div>
     <div id="task-activity" class="task-activity" ${task ? "" : "hidden"}></div>
   </article>`);
   $("#task-schedule").value =
@@ -722,7 +732,7 @@ function renderTaskToolbar() {
   const task = currentTask();
   const line = currentLine();
   $("#toolbar-actions").innerHTML =
-    `${task ? `<button class="icon-button" id="delete-task" title="删除任务" aria-label="删除任务">${icon("trash")}</button><button class="button" id="pause-task" ${db.state ? "" : "disabled"}>${icon(line?.paused ? "play" : "pause")}${line?.paused ? "恢复" : "暂停"}</button>` : ""}<span id="save-state" class="save-status">${escape(saveMessage)}</span><button class="button" id="save-task">保存</button><button class="button primary" id="run-task" ${db.state ? "" : "disabled"}>${icon("play")}运行</button>`;
+    `${task ? `<button class="icon-button" id="delete-task" title="删除任务" aria-label="删除任务">${icon("trash")}</button><button class="button" id="pause-task" ${db.state ? "" : "disabled"}>${icon(line?.paused ? "play" : "pause")}${line?.paused ? "恢复" : "暂停"}</button>` : ""}<span id="save-state" class="save-status" hidden>${escape(saveMessage)}</span><button class="button" id="save-task">保存</button><button class="button primary" id="run-task" ${db.state ? "" : "disabled"}>${icon("play")}运行</button>`;
   $("#save-task").onclick = () => action(saveTask);
   $("#run-task").onclick = () =>
     action(async () => {
@@ -1010,7 +1020,7 @@ function renderAgentForm() {
   dirty = Boolean(draft);
   $("#document-title").textContent = agent?.name || "新建智能体";
   $("#toolbar-actions").innerHTML =
-    `${agent && db.agents.length > 1 ? `<button class="icon-button" id="delete-agent" title="删除智能体" aria-label="删除智能体">${icon("trash")}</button>` : ""}<span id="save-state" class="save-status">自动保存</span><button class="button primary" id="save-agent">保存</button>`;
+    `${agent && db.agents.length > 1 ? `<button class="icon-button" id="delete-agent" title="删除智能体" aria-label="删除智能体">${icon("trash")}</button>` : ""}<span id="save-state" class="save-status" hidden>自动保存</span><button class="button primary" id="save-agent">保存</button>`;
   $("#status-left").textContent = "智能体配置";
   setPageContent(`<article class="document"><button class="button subtle back-button" id="back-agents">${icon("arrow")}全部智能体</button><div class="eyebrow">${agent ? "AGENT" : "NEW AGENT"}</div><h1>${agent ? "编辑智能体" : "添加智能体"}</h1><div class="agent-info">执行工具：DeepSeek Harness<br>复用本机安装与模型配置，每次任务独立执行。</div><div class="form-field"><label for="agent-name">名称</label><input id="agent-name" placeholder="例如：笔记助手" value="${escape(agent?.name || "")}" maxlength="100"></div><div class="form-field"><label for="agent-access">权限</label><select id="agent-access"><option value="read">只读</option><option value="edit">工作目录可写</option></select><div class="help">在任务内容中说明角色与工作要求。</div></div><div class="form-columns"><div class="form-field"><label for="agent-timeout">单次执行上限（分钟）</label><input type="number" id="agent-timeout" min="1" max="180" value="${agent?.timeout ?? 30}"></div><div class="form-field"><label for="agent-parallel">同时执行数量</label><input type="number" id="agent-parallel" min="1" max="8" value="${agent?.maxActive ?? 1}"></div></div><div id="form-error" class="form-error"></div></article>`);
   $("#agent-access").value = agent?.access === "edit" ? "edit" : "read";
@@ -1067,6 +1077,17 @@ async function saveAgent() {
   toast("已保存");
 }
 
+function renderSettings() {
+  $("#toolbar-actions").innerHTML = "";
+  $("#document-title").textContent = "设置";
+  $("#status-left").textContent = "";
+  setPageContent(`<article class="document"><h1>设置</h1><div class="preference-row"><label for="preference-autosave">自动保存</label><input id="preference-autosave" type="checkbox" role="switch" ${autoSaveEnabled() ? "checked" : ""}></div><p class="help">关闭后用“保存”或 Ctrl+S。</p></article>`);
+  $("#preference-autosave").onchange = event => {
+    try { setAutoSave(event.target.checked); clearTimeout(autoSaveTimer); platformUI.preferencesChanged(); }
+    catch (error) { event.target.checked = autoSaveEnabled(); toast(error.message, true); }
+  };
+}
+
 function render() {
   if (!db) return;
   editor?.destroy();
@@ -1076,6 +1097,7 @@ function render() {
   renderSidebar();
   renderConnection();
   $("#dirty-indicator").hidden = !dirty;
+  if (view === "settings") renderSettings();
   if (view === "tasks") renderTask();
   if (view === "inbox") renderInbox();
   if (view === "history") renderHistory();
@@ -1173,7 +1195,7 @@ $("#open-settings").onclick = () =>
 window.desk.onShortcut((type) => {
   if (type === "new-task") openTask();
   else if (type === "save" && view === "tasks") action(saveTask);
-  else if (type === "save" && platformUI.known(view)) action(platformUI.flush);
+  else if (type === "save" && platformUI.known(view)) action(() => platformUI.flush({ force: true }));
 });
 document.addEventListener("click", (event) => {
   if (event.target.closest("a")) event.preventDefault();

@@ -80,6 +80,17 @@ test("saving a task preserves settings, backs up old rules, and never returns th
   );
 });
 
+test("unchanged platform updates do not create repeated files or backups during automatic detection", async t => {
+  const f = await fixture(t);
+  const first = await f.service.platform.update(null, () => {});
+  const file = path.join(f.home, "desk/platform.json");
+  const original = await readFile(file, "utf8");
+  const second = await f.service.platform.update(first.revision, () => {});
+  assert.equal(second.revision, first.revision);
+  assert.equal(await readFile(file, "utf8"), original);
+  assert.deepEqual(await readdir(path.join(f.home, "desk/backups")).catch(() => []), []);
+});
+
 test("two saves based on the same revision cannot silently overwrite one another", async (t) => {
   const f = await fixture(t);
   const input = await f.input();

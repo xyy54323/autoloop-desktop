@@ -39,6 +39,7 @@ export class Platform {
       await change(data);
       delete data.revision;
       const content = JSON.stringify(data, null, 2) + "\n";
+      if (digest(content) === expected) return this.snapshot();
       if (content.length > 4000000) throw new Error("配置过大");
       await mkdir(this.directory, { recursive: true });
       const temporary = path.join(this.directory, `.platform-${randomUUID()}.json`);

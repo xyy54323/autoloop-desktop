@@ -36,7 +36,19 @@ else {
           ? { root: process.env.AUTOLOOP_DESK_CORE }
           : {}),
       });
-      const discovery = process.env.AUTOLOOP_DESK_NO_SCAN === "1" ? Promise.resolve() : service.scanAgents().catch(error => console.error("Agent 检测失败：", error.message));
+      let lastScan = 0, scanning;
+      const scanAutomatically = () => {
+        if (process.env.AUTOLOOP_DESK_NO_SCAN === "1") return Promise.resolve();
+        if (scanning) return scanning;
+        if (Date.now() - lastScan < 60000) return Promise.resolve();
+        lastScan = Date.now();
+        scanning = service.scanAgents().catch(error => console.error("Agent 检测失败：", error.message)).finally(() => { scanning = null; });
+        return scanning;
+      };
+      const discovery = scanAutomatically();
+      const detectionTimer = setInterval(scanAutomatically, 60000);
+      detectionTimer.unref();
+      app.once("before-quit", () => clearInterval(detectionTimer));
       Menu.setApplicationMenu(
         Menu.buildFromTemplate([
           {
@@ -151,6 +163,7 @@ else {
           spellcheck: false,
         },
       });
+      window.on("focus", scanAutomatically);
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       window.webContents.on("will-navigate", (event) => event.preventDefault());
       window.once("ready-to-show", () => window.show());

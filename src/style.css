@@ -451,13 +451,11 @@ main {
   border-color: #c7c7c0;
 }
 .button.primary {
-  background: #b74743;
-  border-color: #b74743;
+  background: #383c36;
+  border-color: #383c36;
   color: white;
 }
-.button.primary:hover {
-  background: #963b38;
-}
+.button.primary:hover { background: #232821; }
 .button.danger { color: #fff; background: #b74743; border-color: #b74743; }
 .button.danger:hover { color: #fff; background: #963b38; border-color: #963b38; }
 .button.subtle {
@@ -1286,3 +1284,18 @@ main {
 .workflow-open > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-open .state-text { flex-shrink: 0; }
 .workflow-rename { grid-column: 1 / -1; grid-row: 2; }
+
+.settings-entry { margin-top: 8px; flex-shrink: 0; }
+.preference-row { display: flex; justify-content: space-between; align-items: center; min-height: 56px; border-bottom: 1px solid var(--line); }
+.preference-row label { font-size: 16px; cursor: pointer; }
+.preference-row input { appearance: none; width: 36px; height: 21px; border-radius: 12px; background: #b5bbc1; position: relative; cursor: pointer; flex-shrink: 0; }
+.preference-row input::after { content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%; background: #fff; }
+.preference-row input:checked { background: #4e6d59; }
+.preference-row input:checked::after { left: 18px; }
+.preference-row input:focus-visible { outline: 2px solid #7c9987; outline-offset: 3px; }
+.workflow-card { min-height: var(--compact-row-height); padding: 8px 14px; gap: 8px 16px; }
+.workflow-open { gap: 2px; }
+.workflow-card strong { font-size: 16px; line-height: 1.35; }
+.workflow-open .small-note { font-size: 13px; line-height: 1.4; }
+.workflow-card-actions { align-self: center; gap: 8px; }
+.workflow-card-actions .state-text { margin-right: 4px; }
