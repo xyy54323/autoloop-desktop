@@ -19,8 +19,9 @@ await new Promise(resolve => closedPort.listen(0, "127.0.0.1", resolve));
 const port = closedPort.address().port; await new Promise(resolve => closedPort.close(resolve));
 async function until(read, predicate, label, timeout = 60000) {
   const start = Date.now();
-  while (Date.now() - start < timeout) { const value = await read().catch(() => null); if (value && predicate(value)) return value; await new Promise(resolve => setTimeout(resolve, 300)); }
-  throw new Error(`等待${label}超时\n${logs.slice(-6000)}`);
+  let last;
+  while (Date.now() - start < timeout) { const value = await read().catch(() => null); last = value; if (value && predicate(value)) return value; const failed = [...(value?.state?.runs || value?.runs || []), ...(value?.platform?.runs || [])].find(run => run.error); if (failed) throw new Error(`${label}执行失败：${failed.error}\n${logs.slice(-6000)}`); await new Promise(resolve => setTimeout(resolve, 300)); }
+  throw new Error(`等待${label}超时\n${JSON.stringify((last?.state?.runs || last?.runs || []).map(({ state, error }) => ({ state, error })))}\n${logs.slice(-6000)}`);
 }
 try {
   await exec(process.execPath, [cli, "init", "--command", "node --version", "--no-service", "--port", String(port)], { env, windowsHide: true, timeout: 30000 });

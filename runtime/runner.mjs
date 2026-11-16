@@ -1,4 +1,6 @@
-import { readFile, writeFile, appendFile, mkdir, rename } from "node:fs/promises";
+import { isConnectedAgent } from "../shared/agents.mjs";
+import { replaceFile } from "../shared/atomic-file.mjs";
+import { readFile, writeFile, appendFile, mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
@@ -9,7 +11,7 @@ import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs"
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
 const totalUsage = (previous = {}, update = {}) => Object.fromEntries([...new Set([...Object.keys(previous), ...Object.keys(update)])].map(key => [key, (previous[key] || 0) + (typeof update[key] === "number" ? update[key] : 0)]));
-async function atomic(file, data) { const temporary = `${file}.${randomUUID()}.tmp`; await writeFile(temporary, JSON.stringify(data, null, 2), { mode: 0o600 }); await rename(temporary, file); }
+async function atomic(file, data) { const temporary = `${file}.${randomUUID()}.tmp`; try { await writeFile(temporary, JSON.stringify(data, null, 2), { mode: 0o600 }); await replaceFile(temporary, file); } finally { await unlink(temporary).catch(() => {}); } }
 const receipt = (summary, ask) => `${summary}${ask ? `\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] })}\n\`\`\`` : ""}`;
 
 export async function runFlow(options, hooks = {}) {
@@ -42,7 +44,7 @@ export async function runFlow(options, hooks = {}) {
           run.workflowId = (Number.isInteger(answered.choice) ? run.catalog[answered.choice] : run.catalog.find(workflow => workflow.name === answered.chosen))?.id || "auto";
         }
         if (run.workflowId === "auto" && run.router.mode === "agent") {
-          const agent = run.agents.find(agent => agent.id === run.router.agentId && agent.enabled);
+          const agent = run.agents.find(agent => agent.id === run.router.agentId && isConnectedAgent(agent));
           if (!agent) throw new Error("调度 Agent 未接入，请在调度设置中选择外部 Agent");
           const catalog = run.catalog.map(workflow => ({ id: workflow.id, name: workflow.name, description: workflow.description || "" }));
           const prompt = `${run.router.instruction}\n你只负责分配，不执行任务，不调用工具。不允许修改目录、读取文件或执行业务。\n只能从候选清单选择一个 id。只输出 JSON：{"workflow_id":"候选 id","reason":"原因"}。\n候选清单：${JSON.stringify(catalog)}\n待分配任务：${JSON.stringify(run.input)}`;

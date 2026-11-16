@@ -1,3 +1,4 @@
+import { isConnectedAgent } from "./agents.mjs";
 export const NODE_TYPES = { agent: "调用 Agent", python: "Python 代码", set: "更新数据", condition: "条件分支", approval: "人工确认" };
 export const FIELD_TYPES = { string: "文本", number: "数字", boolean: "是 / 否", list: "列表", object: "对象" };
 export const OPERATORS = { eq: "等于", ne: "不等于", contains: "包含", gt: "大于", lt: "小于", truthy: "为真" };
@@ -56,7 +57,7 @@ export function validateWorkflow(workflow, agents = []) {
     nodes.set(node.id, node);
     if (!NODE_TYPES[node.type]) errors.push(`未知节点类型：${node.type}`);
     if (node.type === "agent") {
-      if (!agents.some(agent => agent.id === node.agentId && agent.enabled && agent.installed)) errors.push(`节点「${node.name}」请选择已接入的外部 Agent`);
+      if (!agents.some(agent => agent.id === node.agentId && isConnectedAgent(agent))) errors.push(`节点「${node.name}」请选择已接入的外部 Agent`);
       if (!node.prompt?.trim()) errors.push(`节点「${node.name}」需要提示词`);
       for (const name of node.inputFields ?? []) if (!fields.has(name)) errors.push(`节点「${node.name}」读取了不存在的字段 ${name}`);
       for (const match of (node.prompt ?? "").matchAll(/\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}/g)) if (!fields.has(match[1])) errors.push(`节点「${node.name}」提示词引用了不存在的字段 ${match[1]}`);

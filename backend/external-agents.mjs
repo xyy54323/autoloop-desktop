@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
@@ -29,14 +29,30 @@ export function resolveLaunch(program, node = "node") {
   return { executable: absolute, args: [] };
 }
 
-function onPath(name, environment = process.env) {
+function expandPath(value, environment) {
+  const vars = new Map(Object.entries(environment).map(([key, value]) => [key.toLowerCase(), value]));
+  return String(value || "").replace(/%([^%]+)%/g, (all, key) => vars.get(key.toLowerCase()) || all).replace(/^"|"$/g, "");
+}
+async function registryPaths(environment) {
+  if (process.platform !== "win32") return [];
+  const program = path.join(environment.SystemRoot || "C:/Windows", "System32/reg.exe");
+  const results = await Promise.allSettled(["HKCU\\Environment", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"].map(key => exec(program, ["query", key, "/v", "Path"], { windowsHide: true, timeout: 2000, maxBuffer: 256000 })));
+  return results.flatMap(result => result.status === "fulfilled" ? (result.value.stdout.match(/^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.+)$/im)?.[1] || "").split(";") : []).map(value => expandPath(value, environment));
+}
+function onPaths(name, directories) {
   const extensions = process.platform === "win32" ? [".exe", ".cmd", ".ps1", ""] : [""];
-  for (const dir of (environment.PATH || environment.Path || "").split(path.delimiter)) for (const extension of extensions) {
-    if (!dir.trim()) continue;
-    const file = path.join(dir.replace(/^"|"$/g, ""), name + extension);
-    if (existsSync(file)) return file;
-  }
-  return null;
+  return directories.flatMap(directory => extensions.map(extension => path.join(directory, name + extension))).filter(file => existsSync(file));
+}
+export async function inspectProgram(id, program, { node = "node", probe } = {}) {
+  try {
+    const normalized = program.replaceAll("\\", "/");
+    if (id === "claude" && /\/AnthropicClaude\/(?:app-[^/]+\/)?claude\.exe$/i.test(normalized) || id === "codex" && /\/app\/codex\.exe$/i.test(normalized)) throw new Error("这是桌面启动器，请选择内置 CLI 或独立 CLI");
+    const launch = resolveLaunch(program, node);
+    const result = probe ? await probe(launch) : await exec(launch.executable, [...launch.args, "--version"], { windowsHide: true, timeout: 7000, maxBuffer: 1000000, env: { ...process.env, ...launch.env } });
+    const version = (result.stdout || result.stderr || "").match(/\d+\.\d+\.\d+[^\s]*/)?.[0];
+    if (!version) throw new Error("启动入口未返回可识别的版本");
+    return { launch, callable: true, installed: true, version, error: "" };
+  } catch (error) { return { launch: null, callable: false, installed: false, version: "", error: String(error.message).split("\n")[0].slice(0, 240) }; }
 }
 
 export async function claudeDesktopPrograms(local, roaming) {
@@ -61,46 +77,65 @@ export function agentDefinitions(saved = []) {
   return ids.map(id => AGENT_CATALOG.find(agent => agent.id === id)).filter(Boolean);
 }
 
-export async function detectAgents({ saved = [], node = "node", home = homedir() } = {}) {
-  const local = process.env.LOCALAPPDATA || path.join(home, "AppData/Local");
-  const roaming = process.env.APPDATA || path.join(home, "AppData/Roaming");
+export async function detectAgents({ saved = [], node = "node", home = homedir(), environment = process.env, systemPaths = true, probe } = {}) {
+  const local = environment.LOCALAPPDATA || path.join(home, "AppData/Local");
+  const roaming = environment.APPDATA || path.join(home, "AppData/Roaming");
   const desktopClaude = await claudeDesktopPrograms(local, roaming);
-  const bundledCodex = [];
-  const windowsApps = "C:/Program Files/WindowsApps";
-  for (const entry of await readdir(windowsApps).catch(() => [])) if (entry.startsWith("OpenAI.Codex_")) bundledCodex.push(path.join(windowsApps, entry, "app/resources/codex.exe"));
+  const directories = [...new Set([...(environment.PATH || environment.Path || "").split(path.delimiter), ...(systemPaths ? await registryPaths(environment) : []), path.join(home, ".local/bin"), path.join(home, ".bun/bin"), path.join(home, ".volta/bin"), path.join(home, ".cargo/bin"), path.join(roaming, "npm"), path.join(local, "pnpm"), ...(systemPaths ? ["F:/env/npm-global"] : [])].filter(value => value?.trim()).map(value => expandPath(value, environment)))];
+  const packages = systemPaths ? (await readdir(path.join(environment.ProgramFiles || "C:/Program Files", "WindowsApps")).catch(() => [])).map(name => path.join(environment.ProgramFiles || "C:/Program Files", "WindowsApps", name)) : [];
   const candidates = {
-    codex: [onPath("codex"), "F:/env/npm-global/codex.cmd", ...bundledCodex],
-    claude: [onPath("claude"), path.join(home, ".local/bin/claude.exe"), "F:/env/npm-global/claude.cmd", ...desktopClaude],
-    dsh: [onPath("dsh"), "F:/env/npm-global/dsh.cmd"],
+    claude: [...onPaths("claude", directories).map(program => ({ program, source: "cli" })), ...desktopClaude.map(program => ({ program, source: "desktop", sourceLabel: "Claude Desktop 内置" }))],
+    codex: [...onPaths("codex", directories).map(program => ({ program, source: "cli" })), ...packages.filter(folder => path.basename(folder).startsWith("OpenAI.Codex_")).map(folder => ({ program: path.join(folder, "app/resources/codex.exe"), source: "desktop", sourceLabel: "Codex 桌面版内置" }))],
+    dsh: [...onPaths("dsh", directories).map(program => ({ program, source: "cli" })), ...[...(systemPaths ? ["F:/APP/deepseek_harness"] : []), path.join(local, "Programs/deepseek_harness"), path.join(local, "Programs/DeepSeek Harness")].map(folder => ({ program: path.join(folder, "DeepSeek Harness.exe"), source: "desktop", sourceLabel: "Harness 桌面版内置" }))],
   };
+  const evidence = Object.fromEntries(AGENT_CATALOG.map(agent => [agent.id, []]));
+  async function addEvidence(id, kind, file, label) {
+    const info = await stat(file).catch(() => null);
+    if (info && !evidence[id].some(item => item.path === file)) evidence[id].push({ kind, path: file, label });
+  }
+  const configs = {
+    claude: { dir: path.isAbsolute(environment.CLAUDE_CONFIG_DIR || "") ? environment.CLAUDE_CONFIG_DIR : path.join(home, ".claude"), files: ["settings.json"] },
+    codex: { dir: path.isAbsolute(environment.CODEX_HOME || "") ? environment.CODEX_HOME : path.join(home, ".codex"), files: ["config.toml"] },
+    dsh: { dir: path.isAbsolute(environment.DSH_HOME || "") ? environment.DSH_HOME : path.join(home, ".dsh"), files: ["config.yaml", "profiles"] },
+  };
+  const credentialOnly = new Set(["auth.json", ".credentials.json", ".credentials.yaml", ".env"]);
+  for (const definition of AGENT_CATALOG) {
+    const config = configs[definition.id];
+    for (const name of config.files) await addEvidence(definition.id, "config", path.join(config.dir, name), "配置");
+    const entries = await readdir(config.dir).catch(() => []);
+    if (entries.some(name => !credentialOnly.has(name))) await addEvidence(definition.id, "directory", config.dir, "配置目录");
+  }
+  await addEvidence("claude", "desktop", path.join(local, "AnthropicClaude/claude.exe"), "Claude Desktop");
+  for (const folder of packages) {
+    if (/^(Claude_|AnthropicPBC\.Claude_|AnthropicClaude_)/i.test(path.basename(folder))) await addEvidence("claude", "desktop", folder, "Claude Desktop 安装包");
+    if (path.basename(folder).startsWith("OpenAI.Codex_")) await addEvidence("codex", "desktop", folder, "Codex 桌面版");
+  }
+  for (const item of candidates.dsh.filter(item => item.source === "desktop")) await addEvidence("dsh", "desktop", item.program, "Harness 桌面版");
+  for (const root of [path.join(home, ".vscode/extensions"), path.join(home, ".vscode-insiders/extensions"), ...(path.isAbsolute(environment.VSCODE_EXTENSIONS || "") ? [environment.VSCODE_EXTENSIONS] : [])]) {
+    const entries = (await readdir(root, { withFileTypes: true }).catch(() => [])).filter(entry => entry.isDirectory()).sort((a, b) => b.name.localeCompare(a.name, "en", { numeric: true }));
+    for (const entry of entries) {
+      const id = entry.name.startsWith("anthropic.claude-code-") ? "claude" : entry.name.startsWith("openai.chatgpt-") ? "codex" : null;
+      if (!id) continue;
+      const folder = path.join(root, entry.name);
+      await addEvidence(id, "extension", folder, "VS Code 扩展");
+      const files = id === "claude" ? ["resources/native-binary/claude.exe"] : ["bin/windows-x86_64/codex.exe", "bin/windows-arm64/codex.exe"];
+      candidates[id].push(...files.map(name => ({ program: path.join(folder, name), source: "extension", sourceLabel: "VS Code 扩展内置" })));
+    }
+  }
   return Promise.all(agentDefinitions(saved).map(async definition => {
     const previous = saved.find(agent => agent.id === definition.id) || {};
-    const desktopManaged = definition.id === "claude" && (previous.source === "desktop" || desktopClaude.includes(previous.program));
-    let program = !desktopManaged && previous.program && existsSync(previous.program) ? previous.program : candidates[definition.id].find(file => file && existsSync(file));
-    let launch = null;
-    let error = "";
-    if (program) { try {
-      launch = definition.id === "dsh" && /DeepSeek Harness\.exe$/i.test(program)
-        ? { executable: program, args: ["--expose-internals", path.join(path.dirname(program), "resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")], env: { ELECTRON_RUN_AS_NODE: "1" } }
-        : resolveLaunch(program, node);
-    } catch (failure) { error = failure.message; } }
-    if (definition.id === "dsh" && !launch) {
-      for (const folder of ["F:/APP/deepseek_harness", path.join(local, "Programs/deepseek_harness"), path.join(local, "Programs/DeepSeek Harness")]) {
-        const executable = path.join(folder, "DeepSeek Harness.exe");
-        if (!existsSync(executable)) continue;
-        program = executable;
-        launch = { executable, args: ["--expose-internals", path.join(folder, "resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")], env: { ELECTRON_RUN_AS_NODE: "1" } };
-        error = ""; break;
-      }
+    const managed = ["desktop", "extension"].includes(previous.source);
+    const options = [...(!managed && previous.program ? [{ program: previous.program, source: previous.source || "cli", sourceLabel: previous.sourceLabel || "" }] : []), ...candidates[definition.id]];
+    const seen = new Set(); let selected = null, inspected = null, firstError = "";
+    for (const item of options) {
+      if (seen.has(item.program)) continue; seen.add(item.program);
+      if (!(await stat(item.program).catch(() => null))?.isFile()) continue;
+      await addEvidence(definition.id, "cli", item.program, item.sourceLabel || "命令行入口");
+      const result = await inspectProgram(definition.id, item.program, { node, probe });
+      if (result.callable) { selected = item; inspected = result; break; }
+      firstError ||= result.error;
     }
-    let version = "";
-    if (launch) {
-      try {
-        const result = await exec(launch.executable, [...launch.args, "--version"], { windowsHide: true, timeout: 7000, maxBuffer: 1000000, env: { ...process.env, ...launch.env } });
-        version = (result.stdout || result.stderr).match(/\d+\.\d+\.\d+[^\s]*/)?.[0] || "已检测";
-      } catch (failure) { error = String(failure.message).split("\n")[0].slice(0, 240); }
-    }
-    const source = definition.id === "claude" && desktopClaude.includes(program) ? "desktop" : "cli";
-    return { ...definition, enabled: Boolean(previous.enabled), access: previous.access || "read", timeout: previous.timeout || 30, model: previous.model || "", ...previous, program: program || "", launch, installed: Boolean(launch && !error), version, error, source, sourceLabel: source === "desktop" ? "Claude Desktop 内置" : "", detectedAt: new Date().toISOString() };
+    const ready = inspected || { launch: null, callable: false, installed: false, version: "", error: firstError || (evidence[definition.id].length ? "已发现安装或配置，尚未找到可调用的 CLI" : "") };
+    return { ...definition, ...previous, enabled: Boolean(previous.enabled), access: previous.access || "read", timeout: previous.timeout || 30, model: previous.model || "", program: selected?.program || previous.program || "", ...ready, discovered: evidence[definition.id].length > 0, evidence: evidence[definition.id], source: selected?.source || previous.source || "", sourceLabel: selected?.sourceLabel || "", detectedAt: new Date().toISOString() };
   }));
 }

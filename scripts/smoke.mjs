@@ -45,7 +45,7 @@ await writeFile(ruleFile, JSON.stringify(rules));
 await mkdir(path.join(home, "desk"));
 const initialFlow = createWorkflow("", "code"); initialFlow.name = "本机处理";
 await writeFile(path.join(home, "desk/platform.json"), JSON.stringify({ version: 1,
-  agents: AGENT_CATALOG.map(item => ({ ...item, enabled: item.id === "dsh", installed: item.id === "dsh", version: item.id === "dsh" ? "0.2.2-test" : "", program: process.execPath, launch: { executable: process.execPath, args: [] }, access: "read", timeout: 30, model: "" })),
+  agents: AGENT_CATALOG.map(item => ({ ...item, enabled: item.id === "dsh", installed: item.id === "dsh", discovered: item.id !== "codex", callable: item.id === "dsh", evidence: item.id === "claude" ? [{ kind: "config", label: "配置文件", path: "fixture/.claude/settings.json" }] : [], version: item.id === "dsh" ? "0.2.2-test" : "", program: process.execPath, launch: { executable: process.execPath, args: [] }, access: "read", timeout: 30, model: "" })),
   workflows: [{ id: initialFlow.id, draft: initialFlow, published: initialFlow }],
   router: { mode: "ask", agentId: "dsh", instruction: "根据任务选择工作流" }
 }));
@@ -422,6 +422,10 @@ try {
   assert(density.height <= 70, "Agent rows should be compact without reducing the body font");
   assert(density.font >= 16);
   assert.equal(await page.locator(".agent-drag-handle").count(), 3);
+  assert(await page.locator('[data-agent-id="claude"] [data-stage="已发现"]').evaluate(element => element.classList.contains("met")));
+  assert(!await page.locator('[data-agent-id="claude"] [data-stage="可调用"]').evaluate(element => element.classList.contains("met")));
+  assert(await page.locator('[data-connect-agent="claude"]').isDisabled());
+  assert(await page.locator('[data-agent-id="dsh"] [data-stage="已接入"]').evaluate(element => element.classList.contains("met")));
   const dragHandle = await page.locator('[data-drag-agent="dsh"]').boundingBox();
   const beforeClaude = await page.locator('[data-agent-id="claude"]').boundingBox();
   await page.mouse.move(dragHandle.x + dragHandle.width / 2, dragHandle.y + dragHandle.height / 2);
@@ -543,6 +547,43 @@ try {
   await page.locator("#close-flow-drawer").click();
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1240, 850));
   console.log("PASS external Agent accordion, settings autosave, router selection, workflow creation/drag/State/Python/code/publish");
+
+  await desktop.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
+  await page.locator("#back-workflows").click();
+  await page.locator("#create-from-preset").click();
+  await page.waitForSelector("#workflow-name");
+  await page.locator("#workflow-name").fill("待删除草稿");
+  await page.locator("#flow-settings").click();
+  await page.locator("#delete-workflow").click();
+  await page.waitForSelector("#workflow-preset", { timeout: 10000 });
+  assert(!JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.draft.name === "待删除草稿"));
+  console.log("PASS deleting an incomplete workflow draft");
+  await page.locator("#create-from-preset").click();
+  await page.locator("#workflow-name").fill("工具栏删除验收");
+  assert(await page.locator("#delete-current-workflow").isVisible());
+  await page.locator("#delete-current-workflow").click();
+  await page.waitForSelector("#workflow-preset");
+  assert(!JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.draft.name === "工具栏删除验收"));
+  await page.locator("#create-from-preset").click();
+  await page.locator("#workflow-name").fill("列表删除验收");
+  await page.locator("#back-workflows").click();
+  await page.waitForSelector("#workflow-preset");
+  const deletable = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.draft.name === "列表删除验收");
+  assert(await page.locator(`[data-delete-flow="${deletable.id}"]`).isVisible());
+  await desktop.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 0 }); });
+  await page.locator(`[data-delete-flow="${deletable.id}"]`).click();
+  assert(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.id === deletable.id));
+  await desktop.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
+  await page.locator(`[data-delete-flow="${deletable.id}"]`).click();
+  await page.waitForFunction(async id => !(await window.desk.call("getPlatform")).workflows.some(item => item.id === id), deletable.id);
+  await page.locator('[data-view="history"]').click();
+  await page.waitForSelector(".history-row");
+  await page.locator('[data-view="workflows"]').click();
+  await page.waitForSelector("#workflow-preset");
+  assert.equal(await page.locator(`[data-delete-flow="${deletable.id}"]`).count(), 0);
+  assert(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.id === initialFlow.id));
+  await page.screenshot({ path: "artifacts/workflow-delete-list.png" });
+  console.log("PASS visible workflow deletion from toolbar and cards, cancel, draft cleanup and no resurrection");
 
   await page.locator('[data-view="inbox"]').click();
   await page.waitForSelector('[data-card="1"]');

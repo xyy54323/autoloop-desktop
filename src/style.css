@@ -1243,3 +1243,19 @@ main {
 .agent-drag-handle:hover { color: #344d60; }
 .agent-drag-handle:active { cursor: grabbing; }
 .agent-moving { opacity: .6; background: #eff4f1; }
+
+.agent-stage { color: #84909c; }
+.agent-stage.met { color: #32634a; }
+.agent-stage.met::before { content: "✓"; margin-right: 3px; font-size: 11px; }
+.stage-arrow { color: #a5afb8; margin: 0 5px; }
+.agent-readiness { margin: 0 0 12px; font-size: 14px; color: #526679; }
+.agent-evidence { margin: 0 0 14px; font-size: 13px; color: #526679; }
+.agent-evidence summary { cursor: pointer; }
+.agent-evidence div { padding: 6px 0; display: flex; flex-direction: column; gap: 2px; }
+.agent-evidence code { overflow-wrap: anywhere; font: 12px/1.5 Consolas,monospace; }
+.workflow-card { position: relative; }
+.workflow-open { display: flex; flex-direction: column; gap: 8px; text-align: left; width: 100%; padding: 0; }
+.workflow-open > span { color: #586575; }
+.workflow-open .workflow-card-top { padding-right: 30px; }
+.workflow-delete { position: absolute; right: 10px; top: 10px; color: #99584e; }
+#delete-current-workflow { color: #99584e; }

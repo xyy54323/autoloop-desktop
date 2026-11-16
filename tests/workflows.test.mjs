@@ -152,3 +152,29 @@ test("platform saves incomplete drafts without replacing enabled versions, rejec
   assert.equal(saved.tasks[0].workflowId, f.workflow.id);
   assert(existsSync(path.join(f.home, "plugins/desk-flow/agent.ts")));
 });
+
+test("workflow deletion protects references and waiting runs, and keeps completed run history", async t => {
+  const f = await fixture(t);
+  const rules = { agents: { bridge: { use: "desk-flow", command: ["--workflow", f.workflow.id] } }, rules: [{ name: "保护任务", to: "bridge" }] };
+  await writeFile(path.join(f.home, "rules.json"), JSON.stringify(rules));
+  const desk = new DeskService({ home: f.home });
+  let revision = (await desk.getPlatform()).revision;
+  await assert.rejects(() => desk.deleteWorkflow({ id: f.workflow.id, revision }), /仍被任务引用.*保护任务/);
+  assert.equal((await desk.getPlatform()).workflows.length, 1);
+  rules.rules = []; await writeFile(path.join(f.home, "rules.json"), JSON.stringify(rules));
+  const directory = path.join(f.home, "desk/runs/saved-run"); await mkdir(directory, { recursive: true });
+  const runFile = path.join(directory, "run.json");
+  await writeFile(runFile, JSON.stringify({ workflowId: f.workflow.id, status: "waiting", workflow: f.workflow, createdAt: new Date().toISOString() }));
+  await assert.rejects(() => desk.deleteWorkflow({ id: f.workflow.id, revision }), /仍在运行或等待确认/);
+  await writeFile(runFile, JSON.stringify({ workflowId: f.workflow.id, status: "done", workflow: f.workflow, createdAt: new Date().toISOString(), state: { output: "保留结果" } }));
+  const deleted = await desk.deleteWorkflow({ id: f.workflow.id, revision });
+  assert.equal(deleted.workflows.length, 0);
+  assert.equal(JSON.parse(await readFile(runFile)).state.output, "保留结果");
+  await assert.rejects(() => desk.deleteWorkflow({ id: f.workflow.id, revision: deleted.revision }), /工作流不存在/);
+});
+
+test("a discovered but unavailable Agent cannot be used by a workflow", () => {
+  const workflow = createWorkflow("claude");
+  const errors = validateWorkflow(workflow, [{ id: "claude", enabled: true, installed: true, discovered: true, callable: false }]);
+  assert(errors.some(error => error.includes("请选择已接入")));
+});

@@ -2,7 +2,6 @@ import {
   readFile,
   writeFile,
   mkdir,
-  rename,
   unlink,
   stat,
   readdir,
@@ -17,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scheduleCron } from "../shared/schedule.mjs";
 import { Platform } from "./platform.mjs";
+import { replaceFile } from "../shared/atomic-file.mjs";
 
 const exec = promisify(execFile);
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -174,7 +174,7 @@ export class DeskService {
           current.raw,
           { mode: 0o600 },
         );
-        await rename(draft, path.join(this.home, "rules.json"));
+        await replaceFile(draft, path.join(this.home, "rules.json"), { beforeReplace: async () => { if ((await this.configuration()).revision !== revision) throw new Error("配置已被修改，请刷新后重试。"); } });
       } finally {
         await unlink(draft).catch(() => {});
       }

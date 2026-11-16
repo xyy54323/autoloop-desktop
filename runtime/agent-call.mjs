@@ -1,5 +1,7 @@
+import { isConnectedAgent } from "../shared/agents.mjs";
+import { replaceFile } from "../shared/atomic-file.mjs";
 import { spawn, execFile } from "node:child_process";
-import { readFile, writeFile, mkdir, rename } from "node:fs/promises";
+import { readFile, writeFile, mkdir, unlink } from "node:fs/promises";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -7,12 +9,12 @@ import { randomUUID } from "node:crypto";
 async function atomic(file, data) {
   await mkdir(path.dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;
-  await writeFile(temporary, JSON.stringify(data), { mode: 0o600 }); await rename(temporary, file);
+  try { await writeFile(temporary, JSON.stringify(data), { mode: 0o600 }); await replaceFile(temporary, file); } finally { await unlink(temporary).catch(() => {}); }
 }
 
 export async function executeAgent(job) {
   const agent = job.agent;
-  if (!agent?.enabled || !agent.launch?.executable || !["dsh", "codex", "claude"].includes(agent.id)) throw new Error("外部 Agent 未接入或启动入口不可用");
+  if (!isConnectedAgent(agent) || !agent.launch?.executable || !["dsh", "codex", "claude"].includes(agent.id)) throw new Error("外部 Agent 未接入或启动入口不可用");
   const adapter = (await import(pathToFileURL(path.join(job.core, "plugins", agent.id, "agent.ts")).href)).default;
   let previous;
   if (job.cacheFile) { try { previous = JSON.parse(await readFile(job.cacheFile, "utf8")); } catch {} }

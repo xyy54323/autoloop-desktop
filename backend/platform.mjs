@@ -1,11 +1,13 @@
-import { readFile, writeFile, mkdir, rename, unlink, readdir, stat, open } from "node:fs/promises";
+import { readFile, writeFile, mkdir, unlink, readdir, stat, open } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { detectAgents, AGENT_CATALOG, resolveLaunch } from "./external-agents.mjs";
+import { detectAgents, AGENT_CATALOG, inspectProgram } from "./external-agents.mjs";
+import { agentStatus, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
+import { replaceFile } from "../shared/atomic-file.mjs";
 import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
 const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -43,7 +45,7 @@ export class Platform {
       try {
         if ((await this.read()).revision !== expected) throw new Error("设置被其他窗口修改，请刷新后重试");
         if (existsSync(this.file)) { await mkdir(path.join(this.directory, "backups"), { recursive: true }); await writeFile(path.join(this.directory, "backups", `platform-${Date.now()}-${randomUUID().slice(0, 6)}.json`), await readFile(this.file), { mode: 0o600 }); }
-        await rename(temporary, this.file);
+        await replaceFile(temporary, this.file, { beforeReplace: async () => { if ((await this.read()).revision !== expected) throw new Error("设置被其他窗口修改，请刷新后重试"); } });
       } finally { await unlink(temporary).catch(() => {}); }
       return this.snapshot();
     });
@@ -59,7 +61,7 @@ export class Platform {
         runs.push({ id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun });
       } catch { /* A run directory may be created before its first atomic record. */ }
     }
-    return { ...data, runs: runs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 100) };
+    return { ...data, agents: data.agents.map(agent => ({ ...agent, ...agentStatus(agent) })), runs: runs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 100) };
   }
   scan() { return this.update(null, async data => { data.agents = await detectAgents({ saved: data.agents, node: this.desk.node }); }); }
   reorderAgents(input) {
@@ -78,16 +80,19 @@ export class Platform {
       if (typeof input.model !== "string" || input.model.length > 200) throw new Error("模型名称无效");
       if (input.program !== agent.program) {
         if (typeof input.program !== "string" || !path.isAbsolute(input.program)) throw new Error("请使用绝对路径");
-        agent.launch = resolveLaunch(input.program, this.desk.node); agent.program = input.program; agent.installed = true; agent.version = "手动指定"; agent.source = "manual"; agent.sourceLabel = "";
+        const inspected = await inspectProgram(agent.id, input.program, { node: this.desk.node });
+        const exists = (await stat(input.program).catch(() => null))?.isFile();
+        Object.assign(agent, inspected, { program: input.program, discovered: Boolean(agent.discovered || exists), source: "manual", sourceLabel: "手动指定" });
+        if (exists) agent.evidence = [...(agent.evidence || []).filter(item => item.kind !== "manual"), { kind: "manual", path: input.program, label: "手动指定入口" }];
       }
-      if (input.enabled && (!agent.installed || !agent.launch)) throw new Error("请先检测或指定可用的本机 CLI");
+      if (input.enabled && (!canCallAgent(agent) || !agent.launch)) throw new Error("启动入口尚不可调用，请先重新检测或指定可用 CLI");
       Object.assign(agent, { enabled: Boolean(input.enabled), access: input.access, timeout, model: input.model.trim() });
     });
   }
   saveRouter(input) {
     return this.update(input.revision, data => {
       if (!["ask", "agent"].includes(input.mode)) throw new Error("调度方式无效");
-      if (input.mode === "agent" && !data.agents.some(agent => agent.id === input.agentId && agent.enabled)) throw new Error("请选择已接入的外部 Agent");
+      if (input.mode === "agent" && !data.agents.some(agent => agent.id === input.agentId && isConnectedAgent(agent))) throw new Error("请选择已接入的外部 Agent");
       if (typeof input.instruction !== "string" || input.instruction.length > 20000) throw new Error("调度说明无效");
       data.router = { mode: input.mode, agentId: input.agentId || "", instruction: input.instruction };
     });
@@ -115,8 +120,10 @@ export class Platform {
   }
   deleteWorkflow(input) {
     return this.update(input.revision, async data => {
+      if (!validId(input.id) || !data.workflows.some(entry => entry.id === input.id)) throw new Error("工作流不存在，请刷新列表");
       const { rules } = await this.desk.configuration();
-      if (rules.rules.some(rule => this.workflowOf(rule, rules.agents) === input.id)) throw new Error("请先解除触发任务与该工作流的关联");
+      const references = rules.rules.filter(rule => this.workflowOf(rule, rules.agents) === input.id);
+      if (references.length) throw new Error(`工作流仍被任务引用：${references.map(rule => rule.name).slice(0, 3).join("、")}。请先解除关联`);
       if ((await this.snapshot()).runs.some(run => run.workflowId === input.id && ["running", "waiting", "routing"].includes(run.state))) throw new Error("工作流仍在运行或等待确认");
       data.workflows = data.workflows.filter(entry => entry.id !== input.id);
     });
@@ -127,7 +134,7 @@ export class Platform {
     for (const run of (await this.snapshot()).runs.filter(run => run.autoloopRun === autoloopRun && ["running", "routing"].includes(run.state))) {
       const file = path.join(this.directory, "runs", run.id, "run.json");
       const data = JSON.parse(await readFile(file, "utf8")); data.status = "cancelled"; data.summary = "已停止"; data.updatedAt = new Date().toISOString();
-      const temporary = `${file}.${randomUUID()}.tmp`; await writeFile(temporary, JSON.stringify(data), { mode: 0o600 }); await rename(temporary, file);
+      const temporary = `${file}.${randomUUID()}.tmp`; try { await writeFile(temporary, JSON.stringify(data), { mode: 0o600 }); await replaceFile(temporary, file); } finally { await unlink(temporary).catch(() => {}); }
     }
   }
   async ensureBridge() {
