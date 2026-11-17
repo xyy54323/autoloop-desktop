@@ -10,8 +10,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 from langgraph.types import interrupt
+from langgraph.errors import GraphInterrupt
 
 
 def merge_dict(previous, update):
@@ -63,15 +65,26 @@ class WorkflowContext:
 
     def checked(self, function, node_id):
         def wrapped(state):
-            emit({"type": "node_start", "node": node_id})
+            started = time.perf_counter()
+            emit({"type": "node_start", "node": node_id, "input": state})
             token = self.current_node.set(node_id)
             try:
                 with contextlib.redirect_stdout(sys.stderr):
                     update = function(state)
+                update = self.validate_update(update)
+            except GraphInterrupt:
+                emit({"type": "node_waiting", "node": node_id})
+                raise
+            except Exception as error:
+                emit({"type": "node_error", "node": node_id, "error": str(error), "durationMs": round((time.perf_counter() - started) * 1000)})
+                raise
             finally:
                 self.current_node.reset(token)
-            update = self.validate_update(update)
-            emit({"type": "node_end", "node": node_id, "update": update})
+            emit({"type": "node_end", "node": node_id, "update": update, "durationMs": round((time.perf_counter() - started) * 1000)})
+            edges = [edge for edge in self.workflow["edges"] if edge["source"] == node_id]
+            if not any(edge.get("condition") for edge in edges):
+                for edge in edges:
+                    emit({"type": "edge_taken", "source": node_id, "target": edge["target"]})
             return update
         return wrapped
 
@@ -122,7 +135,9 @@ class WorkflowContext:
             except (TypeError, KeyError):
                 matches = False
             if matches:
+                emit({"type": "edge_taken", "source": node_id, "target": edge["target"]})
                 return edge["target"]
         if fallback is None:
             raise ValueError(f"节点 {node_id} 没有匹配条件，也没有“否则”连线")
+        emit({"type": "edge_taken", "source": node_id, "target": fallback})
         return fallback

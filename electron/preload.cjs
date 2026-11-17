@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer } = require("electron");
 const allowed = new Set([
-  "snapshot",
+  "snapshot", "editStatus",
   "saveTask",
   "deleteTask",
   "saveAgent",
@@ -13,7 +13,7 @@ const allowed = new Set([
   "deleteHistory", "clearHistory",
   "pickFolder",
   "openFolder",
-  "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "setWorkflowEnabled", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus", "pickAgent",
+  "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "setWorkflowEnabled", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "workflowCheckpoints", "runtimeStatus", "pickAgent",
 ]);
 contextBridge.exposeInMainWorld("desk", {
   async call(method, input) {

@@ -229,6 +229,12 @@ export class Platform {
     const events = source.trim().split("\n").filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean).slice(-300);
     return { ...run, events };
   }
+  async checkpoints(input) {
+    if (!validId(input.id) || (input.before !== undefined && !validId(input.before))) throw new Error("检查点编号无效");
+    const directory = path.join(this.directory, "runs", input.id);
+    const { stdout } = await exec(this.python, [path.join(project, "runtime/read_checkpoints.py"), directory, input.before || ""], { windowsHide: true, timeout: 15000, maxBuffer: 16000000, env: { ...process.env, PYTHONIOENCODING: "utf-8" } });
+    return JSON.parse(stdout);
+  }
   async runtimeStatus() {
     try { const { stdout } = await exec(this.python, ["-c", "import importlib.metadata; print(importlib.metadata.version('langgraph'))"], { windowsHide: true, timeout: 15000 }); return { available: true, version: stdout.trim(), python: this.python }; }
     catch { return { available: false, version: "", python: this.python }; }

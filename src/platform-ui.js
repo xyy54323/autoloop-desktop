@@ -1,3 +1,4 @@
+import { runVisuals } from "../shared/run-visuals.mjs";
 import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { autoSaveEnabled } from "./preferences.js";
 import { setPageContent } from "./page.js";
@@ -18,6 +19,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let tab = "graph", selected = null, drawer = null, codeEditor = null, expandedAgent = null;
   let zoom = 1, drag = null, linking = null, connecting = null, dirty = false, saveTimer, saving = Promise.resolve();
   let activeRun = null, runDetail = null, loading = false, readEpoch = 0, deleting = false;
+  let monitorEpoch = 0;
+  let monitoring = false, autoFollow = true, awaitedNative = null, watchLoading = false, checkpointData = { checkpoints: [] }, checkpointSelected = null, checkpointError = "";
   let workflowActionBusy = false;
   let sidebarRename = null, renamePending = Promise.resolve(), sidebarSignature = "", sidebarNode = null;
   const localKey = "autoloop.workflow-drafts.v2";
@@ -141,8 +144,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     selectedId = id; workflow = structuredClone(data.workflows.find(item => item.id === id)?.draft || null); base = structuredClone(workflow);
     dirty = false;
     const local = workflowDrafts[id]; if (local?.workflow) { workflow = structuredClone(local.workflow); base = structuredClone(local.base); dirty = true; if (autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650); }
-    tab = "graph"; selected = null; drawer = null; activeRun = null; runDetail = null;
-    renderWorkflow(); sidebar("workflows");
+    monitorEpoch++;
+    tab = "graph"; selected = null; drawer = null; activeRun = null; runDetail = null; monitoring = false; autoFollow = true; awaitedNative = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = "";
+    renderWorkflow(); sidebar("workflows"); await syncRun();
   }
   async function addWorkflow() {
     await flush();
@@ -441,7 +445,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function renderIssues() {
     const box = $("#flow-issues"); if (!box || !workflow) return;
-    const errors = validateWorkflow(workflow, data.agents);
+    const errors = monitoring ? [] : validateWorkflow(workflow, data.agents);
     box.hidden = !errors.length;
     box.innerHTML = `<details><summary>${errors.length} 项需要完善后才能启用</summary>${errors.map(error => `<div>${e(error)}</div>`).join("")}</details>`;
   }
@@ -451,8 +455,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#content").classList.add("platform-view");
     $("#document-title").textContent = workflow.name;
     $("#toolbar-actions").innerHTML = saveControls();
-    setPageContent(`<section class="flow-workspace"><div class="flow-heading"><button class="icon-button" id="back-workflows" title="全部工作流">${icon("arrow")}</button><input id="workflow-name" value="${e(workflow.name)}" aria-label="工作流名称" maxlength="120"></div><div class="flow-tools"><div class="flow-tabs"><button data-flow-tab="graph" class="${tab === "graph" ? "selected" : ""}">流程图</button><button data-flow-tab="state" class="${tab === "state" ? "selected" : ""}">State 字段</button><button data-flow-tab="runs" class="${tab === "runs" ? "selected" : ""}">执行记录</button></div><div class="flow-tool-actions"><button class="button subtle" id="flow-settings">流程设置</button><button class="button subtle" id="flow-source">代码</button><button class="button primary" id="run-workflow">运行测试</button></div></div><div id="flow-issues" class="flow-issues" hidden></div><div class="flow-body"><div id="flow-primary" class="flow-primary"></div><aside id="flow-drawer" class="flow-drawer" hidden></aside></div></section>`);
+    setPageContent(`<section class="flow-workspace"><div class="flow-heading"><button class="icon-button" id="back-workflows" title="全部工作流">${icon("arrow")}</button><input id="workflow-name" value="${e(workflow.name)}" aria-label="工作流名称" maxlength="120"></div><div class="flow-tools"><div class="flow-tabs"><button data-flow-tab="graph" class="${tab === "graph" ? "selected" : ""}">流程图</button><button data-flow-tab="state" class="${tab === "state" ? "selected" : ""}">State 字段</button><button data-flow-tab="runs" class="${tab === "runs" ? "selected" : ""}">执行记录</button><button data-flow-tab="checkpoints" class="${tab === "checkpoints" ? "selected" : ""}">Checkpoint</button></div><div class="flow-tool-actions"><button class="button subtle" id="flow-settings">流程设置</button><button class="button subtle" id="flow-source">代码</button><button class="button primary" id="run-workflow">运行测试</button></div></div><div id="flow-issues" class="flow-issues" hidden></div><div class="flow-body"><div id="flow-primary" class="flow-primary"></div><aside id="flow-drawer" class="flow-drawer" hidden></aside></div></section>`);
     bindManualSave();
+    $("#workflow-name").readOnly = monitoring;
+    if (monitoring && runDetail?.workflow) $("#workflow-name").value = runDetail.workflow.name;
+    $("#flow-settings").disabled = monitoring;
+    $("#run-workflow").hidden = monitoring;
     $("#workflow-name").oninput = () => { workflow.name = $("#workflow-name").value; $("#document-title").textContent = workflow.name; change(); };
     $("#back-workflows").onclick = () => act(async () => { await flush(); renderOverview(); sidebar("workflows"); });
     $("#run-workflow").onclick = () => { drawer = { type: "run" }; renderDrawer(); };
@@ -461,17 +469,90 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#content").querySelectorAll("[data-flow-tab]").forEach(button => button.onclick = () => { tab = button.dataset.flowTab; drawer = null; renderWorkflow(); });
     renderIssues();
     if (tab === "graph") renderGraph();
-    if (tab === "state") renderFields();
+    if (tab === "state") { if (monitoring) $("#flow-primary").innerHTML = `<div class="state-editor">${stateMarkup(runDetail?.state)}</div>`; else renderFields(); }
     if (tab === "runs") renderRuns();
+    if (tab === "checkpoints") { renderCheckpoints(); loadCheckpoints(); }
     renderDrawer(); status(dirty ? "草稿已保存" : "已自动保存");
   }
 
+  const runNames = { routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "失败", cancelled: "已停止" };
+  const graphWorkflow = () => monitoring ? runDetail?.workflow : workflow;
+  const stateMarkup = value => `<h3>State</h3><pre class="flow-json">${e(value === undefined ? "尚无数据" : JSON.stringify(value, null, 2))}</pre>`;
+  function updateMarkup(element, html) { if (element._markup === html) return; const scroll = element.scrollTop; element.innerHTML = html; element._markup = html; element.scrollTop = scroll; }
+  function runOptions() { return (data?.runs || []).filter(run => run.workflowId === selectedId).map(run => `<option value="${e(run.id)}" ${activeRun === run.id ? "selected" : ""}>${e(runNames[run.state] || run.state)} · ${e(new Date(run.createdAt).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }))}</option>`).join(""); }
+  function renderWatch() {
+    const bar = $("#run-watch"); if (!bar) return;
+    const html = `<select id="watch-run" aria-label="查看运行实例"><option value="" ${!monitoring ? "selected" : ""}>编辑草稿</option>${awaitedNative && !activeRun ? `<option value="pending" selected>排队 #${awaitedNative}</option>` : ""}${runOptions()}</select>${monitoring ? `<span class="live-run-status ${e(runDetail?.status || "routing")}">${e(runNames[runDetail?.status] || "排队中")}</span><button class="button subtle" id="watch-state">State</button><button class="button subtle" id="watch-checkpoints">Checkpoint</button>` : ""}`;
+    if (bar._markup === html) return;
+    bar.innerHTML = html; bar._markup = html;
+    $("#watch-run").onchange = event => act(() => chooseRun(event.target.value));
+    if ($("#watch-state")) $("#watch-state").onclick = () => { drawer = { type: "run-detail" }; renderDrawer(); };
+    if ($("#watch-checkpoints")) $("#watch-checkpoints").onclick = () => { tab = "checkpoints"; drawer = null; renderWorkflow(); };
+  }
+  async function chooseRun(id) {
+    const epoch = ++monitorEpoch;
+    if (id === "pending") return;
+    autoFollow = false; awaitedNative = null; checkpointSelected = null; checkpointData = { checkpoints: [] }; checkpointError = ""; drawer = null;
+    if (!id) { monitoring = false; activeRun = null; runDetail = null; renderWorkflow(); return; }
+    const requested = selectedId, detail = await call("workflowRun", { id });
+    if (getView() !== "workflows" || requested !== selectedId || epoch !== monitorEpoch) return;
+    activeRun = id; runDetail = detail; monitoring = true; renderWorkflow();
+  }
+  async function syncRun() {
+    if (watchLoading || !selectedId) return;
+    const requested = selectedId, epoch = monitorEpoch;
+    let candidate = activeRun;
+    if (autoFollow && (!candidate || ["done", "cancelled", "failed"].includes(runDetail?.status))) candidate = (data?.runs || []).find(run => run.workflowId === selectedId && (awaitedNative ? run.autoloopRun === awaitedNative : ["running", "waiting", "routing"].includes(run.state)))?.id || activeRun;
+    if (!candidate) return;
+    watchLoading = true;
+    try {
+      const detail = await call("workflowRun", { id: candidate });
+      if (getView() !== "workflows" || requested !== selectedId || epoch !== monitorEpoch) return;
+      const switched = !monitoring || activeRun !== candidate || !runDetail?.workflow !== !detail.workflow;
+      if (activeRun !== candidate) { checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = ""; }
+      activeRun = candidate; runDetail = detail; monitoring = true; awaitedNative = null;
+      if (switched && ["graph", "state"].includes(tab)) { drawer = null; renderWorkflow(); }
+    } finally { watchLoading = false; }
+  }
+  function nodeDetailMarkup(id) {
+    const value = runVisuals(runDetail).nodes.get(id);
+    if (!value) return '<p class="small-note">尚未执行</p>';
+    return `<p>${e(({ running: "运行中", completed: "已完成", waiting: "等待确认", failed: "失败", stopped: "已停止" })[value.status] || value.status)}${value.durationMs !== undefined ? ` · ${e(value.durationMs)} ms` : ""}</p>${value.error ? `<p class="error">${e(value.error)}</p>` : ""}<h3>输入</h3><pre class="flow-json">${e(value.input === undefined ? "未记录" : JSON.stringify(value.input, null, 2))}</pre><h3>输出更新</h3><pre class="flow-json">${e(value.output === undefined ? "尚无输出" : JSON.stringify(value.output, null, 2))}</pre>`;
+  }
+  async function loadCheckpoints(before) {
+    if (tab !== "checkpoints") return;
+    if (!activeRun) {
+      const latest = (data?.runs || []).find(run => run.workflowId === selectedId);
+      if (latest) { await chooseRun(latest.id); return; }
+      renderCheckpoints(); return;
+    }
+    const id = activeRun;
+    try {
+      const page = await call("workflowCheckpoints", { id, ...(before ? { before } : {}) });
+      if (tab !== "checkpoints" || activeRun !== id || getView() !== "workflows") return;
+      const items = [...new Map([...checkpointData.checkpoints, ...page.checkpoints].map(item => [item.id, item])).values()].sort((a,b) => b.id.localeCompare(a.id));
+      checkpointData = { ...page, checkpoints: items, nextBefore: before ? page.nextBefore : checkpointData.nextBefore || page.nextBefore, hasMore: before ? page.hasMore : checkpointData.checkpoints.length > 30 ? checkpointData.hasMore : page.hasMore };
+      checkpointError = ""; renderCheckpoints();
+    } catch (error) { if (activeRun === id) { checkpointError = error.message; renderCheckpoints(); } }
+  }
+  function renderCheckpoints() {
+    const target = $("#flow-primary"); if (!target) return;
+    const selected = checkpointData.checkpoints.find(item => item.id === checkpointSelected) || checkpointData.checkpoints[0];
+    const html = `<div class="checkpoint-view"><select id="checkpoint-run" aria-label="检查点所属运行"><option value="">选择运行记录</option>${runOptions()}</select>${checkpointError ? `<p class="error">${e(checkpointError)}</p>` : ""}<div class="checkpoint-layout"><div class="checkpoint-timeline">${checkpointData.checkpoints.map(item => `<button class="checkpoint-item ${selected?.id === item.id ? "selected" : ""}" data-checkpoint="${e(item.id)}"><strong>Step ${e(item.step ?? "—")}</strong><time>${e(item.createdAt ? new Date(item.createdAt).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "")}</time><span>${e((item.next || []).join("、") || "无后续节点")}</span></button>`).join("") || '<p class="small-note">尚无检查点</p>'}${checkpointData.hasMore ? '<button class="button" id="older-checkpoints">加载更早</button>' : ""}</div><div class="checkpoint-snapshot">${selected ? `<h3>Step ${e(selected.step ?? "—")}</h3><p class="small-note">变更字段：${e(selected.changed.join("、") || "无")}</p><p class="small-note">下一步：${e(selected.next.join("、") || "无")}</p><code>${e(selected.id)}</code>${stateMarkup(selected.state)}` : ""}</div></div></div>`;
+    updateMarkup(target, html);
+    $("#checkpoint-run").onchange = event => { if (event.target.value) act(() => chooseRun(event.target.value)); };
+    target.querySelectorAll("[data-checkpoint]").forEach(button => button.onclick = () => { checkpointSelected = button.dataset.checkpoint; renderCheckpoints(); });
+    if ($("#older-checkpoints")) $("#older-checkpoints").onclick = () => act(() => loadCheckpoints(checkpointData.nextBefore));
+  }
+
   function positions() {
-    const maxX = Math.max(300, ...workflow.nodes.map(node => node.x || 300));
-    return [{ id: "__start__", name: "开始", x: workflow.positions?.start?.x ?? 40, y: workflow.positions?.start?.y ?? 100, width: 90, height: 54, system: true }, ...workflow.nodes.map(node => ({ ...node, x: node.x ?? 300, y: node.y ?? 100, width: 190, height: 86 })), { id: "__end__", name: "结束", x: workflow.positions?.end?.x ?? maxX + 270, y: workflow.positions?.end?.y ?? 100, width: 90, height: 54, system: true }];
+    const graph = graphWorkflow(); if (!graph) return [];
+    const maxX = Math.max(300, ...graph.nodes.map(node => node.x || 300));
+    return [{ id: "__start__", name: "开始", x: graph.positions?.start?.x ?? 40, y: graph.positions?.start?.y ?? 100, width: 90, height: 54, system: true }, ...graph.nodes.map(node => ({ ...node, x: node.x ?? 300, y: node.y ?? 100, width: 190, height: 86 })), { id: "__end__", name: "结束", x: graph.positions?.end?.x ?? maxX + 270, y: graph.positions?.end?.y ?? 100, width: 90, height: 54, system: true }];
   }
   function renderGraph() {
-    $("#flow-primary").innerHTML = `<div class="graph-toolbar"><select id="node-kind" aria-label="节点类型">${Object.entries(NODE_TYPES).map(([value, name]) => `<option value="${value}">${name}</option>`).join("")}</select><button class="button" id="add-node">添加节点</button><button class="button subtle" id="add-edge">添加连线</button><button class="button subtle" id="auto-layout">自动布局</button><span class="graph-zoom"><button class="icon-button" id="zoom-out" aria-label="缩小流程图">−</button><span id="zoom-label">${Math.round(zoom * 100)}%</span><button class="icon-button" id="zoom-in" aria-label="放大流程图">+</button></span></div><div class="graph-canvas" id="graph-canvas"><svg id="workflow-graph" role="img" aria-label="工作流图"></svg><div class="graph-hint">拖动节点调整位置 · 从右侧圆点连到下一节点的左侧圆点</div></div>`;
+    $("#flow-primary").innerHTML = `<div class="run-watch" id="run-watch"></div><div class="graph-toolbar" ${monitoring ? "hidden" : ""}><select id="node-kind" aria-label="节点类型">${Object.entries(NODE_TYPES).map(([value, name]) => `<option value="${value}">${name}</option>`).join("")}</select><button class="button" id="add-node">添加节点</button><button class="button subtle" id="add-edge">添加连线</button><button class="button subtle" id="auto-layout">自动布局</button><span class="graph-zoom"><button class="icon-button" id="zoom-out" aria-label="缩小流程图">−</button><span id="zoom-label">${Math.round(zoom * 100)}%</span><button class="icon-button" id="zoom-in" aria-label="放大流程图">+</button></span></div><div class="graph-canvas" id="graph-canvas"><svg id="workflow-graph" role="img" aria-label="工作流图"></svg><div class="graph-hint">${monitoring ? (runDetail?.workflow ? "点击节点查看执行输入和输出" : "等待运行实例启动…") : "拖动节点调整位置 · 从右侧圆点连到下一节点的左侧圆点"}</div></div>`;
+    renderWatch();
     $("#add-node").onclick = addNode;
     $("#add-edge").onclick = () => { selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); };
     $("#auto-layout").onclick = () => { const levels = new Map([["__start__", 0]]); const queue = ["__start__"]; for (const source of queue) for (const edge of workflow.edges.filter(edge => edge.source === source)) if (!levels.has(edge.target)) { levels.set(edge.target, (levels.get(source) || 0) + 1); queue.push(edge.target); } const rows = new Map(); for (const item of positions()) { const level = levels.get(item.id) ?? 1, row = rows.get(level) || 0; rows.set(level, row + 1); setPosition(item.id, 35 + level * 245, 90 + row * 135); } change(); };
@@ -479,6 +560,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#zoom-out").onclick = () => { zoom = Math.max(.5, zoom - .1); drawGraph(); };
     const canvas = $("#graph-canvas");
     canvas.onpointerdown = event => {
+      if (monitoring) return;
       const handle = event.target.closest("[data-out]");
       if (handle) { linking = { source: handle.dataset.out, point: point(event) }; canvas.setPointerCapture(event.pointerId); event.preventDefault(); return; }
       const node = event.target.closest("[data-node]");
@@ -492,21 +574,25 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (linking) { const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-in]")?.dataset.in; if (target && target !== "__start__") { workflow.edges.push({ id: crypto.randomUUID(), source: linking.source, target }); change(); } linking = null; drawGraph(); }
       if (drag) { if (drag.moved) change(); else selectNode(drag.id); drag = null; }
     };
-    canvas.onclick = event => { const edge = event.target.closest("[data-edge]"); if (edge) { selected = null; drawer = { type: "edge", edge: workflow.edges.find(item => item.id === edge.dataset.edge) }; renderDrawer(); drawGraph(); } const from = event.target.closest("[data-out]"); if (from) connecting = from.dataset.out; const to = event.target.closest("[data-in]"); if (to && connecting) { workflow.edges.push({ id: crypto.randomUUID(), source: connecting, target: to.dataset.in }); connecting = null; change(); } };
+    canvas.onclick = event => { if (monitoring) { const node = event.target.closest("[data-node]"); if (node) selectNode(node.dataset.node); return; } const edge = event.target.closest("[data-edge]"); if (edge) { selected = null; drawer = { type: "edge", edge: workflow.edges.find(item => item.id === edge.dataset.edge) }; renderDrawer(); drawGraph(); } const from = event.target.closest("[data-out]"); if (from) connecting = from.dataset.out; const to = event.target.closest("[data-in]"); if (to && connecting) { workflow.edges.push({ id: crypto.randomUUID(), source: connecting, target: to.dataset.in }); connecting = null; change(); } };
     drawGraph();
   }
   function point(event) { const svg = $("#workflow-graph"); return new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse()); }
   function setPosition(id, x, y) { if (id.startsWith("__")) { workflow.positions ||= {}; workflow.positions[id === "__start__" ? "start" : "end"] = { x, y }; } else Object.assign(workflow.nodes.find(node => node.id === id), { x, y }); }
   function drawGraph() {
-    const svg = $("#workflow-graph"); if (!svg || !workflow) return;
+    const svg = $("#workflow-graph"), graph = graphWorkflow(); if (!svg) return; if (!graph) { svg.innerHTML = ""; svg._markup = ""; return; }
     const nodes = positions(), width = Math.max(900, ...nodes.map(node => node.x + node.width + 60)), height = Math.max(500, ...nodes.map(node => node.y + node.height + 80));
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`); svg.style.width = `${width * zoom}px`; svg.style.height = `${height * zoom}px`; svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
-    const states = new Map(); for (const event of runDetail?.events || []) { if (event.type === "node_start") states.set(event.node, "running"); if (event.type === "node_end") states.set(event.node, "completed"); }
+    const visual = monitoring ? runVisuals(runDetail) : { nodes: new Map(), edges: new Set() };
+    const states = new Map([...visual.nodes].map(([id, value]) => [id, value.status]));
+    if (monitoring && visual.edges.size) states.set("__start__", "completed");
+    if (monitoring && runDetail?.status === "done") states.set("__end__", "completed");
     const curve = (source, target) => { const x1 = source.x + source.width, y1 = source.y + source.height / 2, x2 = target.x, y2 = target.y + target.height / 2, delta = Math.max(60, Math.abs(x2 - x1) * .5); return `M${x1},${y1} C${x1 + delta},${y1} ${x2 - delta},${y2} ${x2},${y2}`; };
-    svg.innerHTML = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${workflow.edges.map(edge => { const source = nodes.find(node => node.id === edge.source), target = nodes.find(node => node.id === edge.target); if (!source || !target) return ""; const label = edge.condition ? `${edge.condition.field} ${OPERATORS[edge.condition.op] || ""} ${edge.condition.op === "truthy" ? "" : JSON.stringify(edge.condition.value)}` : workflow.edges.some(other => other.source === edge.source && other.condition) ? "否则" : ""; const d = curve(source, target); return `<g class="graph-edge ${drawer?.edge?.id === edge.id ? "selected" : ""}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" marker-end="url(#flow-arrow)"/>${label ? `<text x="${(source.x + source.width + target.x) / 2}" y="${(source.y + source.height / 2 + target.y + target.height / 2) / 2 - 13}" text-anchor="middle">${e(label)}</text>` : ""}</g>`; }).join("")}${linking ? `<path class="edge-draft" d="M${nodes.find(node => node.id === linking.source).x + nodes.find(node => node.id === linking.source).width},${nodes.find(node => node.id === linking.source).y + nodes.find(node => node.id === linking.source).height / 2} L${linking.point.x},${linking.point.y}"/>` : ""}${nodes.map(node => `<g class="graph-node ${node.system ? "system" : ""} ${selected === node.id ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(node.name.length > 14 ? node.name.slice(0, 13) + "…" : node.name)}</text>${node.system ? "" : `<text class="node-type" x="16" y="58">${e(NODE_TYPES[node.type])}${node.type === "agent" ? ` · ${e(data.agents.find(agent => agent.id === node.agentId)?.name || "未选择")}` : ""}</text>`}${node.id !== "__start__" ? `<circle class="node-handle" data-in="${e(node.id)}" cx="0" cy="${node.height / 2}" r="6"/>` : ""}${node.id !== "__end__" ? `<circle class="node-handle" data-out="${e(node.id)}" cx="${node.width}" cy="${node.height / 2}" r="6"/>` : ""}</g>`).join("")}`;
+    const markup = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${graph.edges.map(edge => { const source = nodes.find(node => node.id === edge.source), target = nodes.find(node => node.id === edge.target); if (!source || !target) return ""; const label = edge.condition ? `${edge.condition.field} ${OPERATORS[edge.condition.op] || ""} ${edge.condition.op === "truthy" ? "" : JSON.stringify(edge.condition.value)}` : graph.edges.some(other => other.source === edge.source && other.condition) ? "否则" : ""; const d = curve(source, target); return `<g class="graph-edge ${drawer?.edge?.id === edge.id ? "selected" : ""} ${visual.edges.has(`${edge.source}:${edge.target}`) ? (states.get(edge.target) === "running" ? "running" : "traversed") : ""}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" marker-end="url(#flow-arrow)"/>${label ? `<text x="${(source.x + source.width + target.x) / 2}" y="${(source.y + source.height / 2 + target.y + target.height / 2) / 2 - 13}" text-anchor="middle">${e(label)}</text>` : ""}</g>`; }).join("")}${linking ? `<path class="edge-draft" d="M${nodes.find(node => node.id === linking.source).x + nodes.find(node => node.id === linking.source).width},${nodes.find(node => node.id === linking.source).y + nodes.find(node => node.id === linking.source).height / 2} L${linking.point.x},${linking.point.y}"/>` : ""}${nodes.map(node => `<g class="graph-node ${node.system ? "system" : ""} ${selected === node.id ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(node.name.length > 14 ? node.name.slice(0, 13) + "…" : node.name)}</text>${node.system ? "" : `<text class="node-type" x="16" y="58">${e(NODE_TYPES[node.type])}${node.type === "agent" ? ` · ${e(data.agents.find(agent => agent.id === node.agentId)?.name || "未选择")}` : ""}</text>`}${node.id !== "__start__" ? `<circle class="node-handle" data-in="${e(node.id)}" cx="0" cy="${node.height / 2}" r="6"/>` : ""}${node.id !== "__end__" ? `<circle class="node-handle" data-out="${e(node.id)}" cx="${node.width}" cy="${node.height / 2}" r="6"/>` : ""}</g>`).join("")}`;
+    if (svg._markup !== markup) { svg.innerHTML = markup; svg._markup = markup; }
     if ($("#zoom-label")) $("#zoom-label").textContent = `${Math.round(zoom * 100)}%`;
   }
-  function selectNode(id) { if (id.startsWith("__")) { selected = null; drawer = { type: "settings" }; } else { selected = id; drawer = { type: "node", id }; } renderDrawer(); drawGraph(); }
+  function selectNode(id) { if (monitoring) { selected = id; drawer = { type: "run-node", id }; renderDrawer(); drawGraph(); return; } if (id.startsWith("__")) { selected = null; drawer = { type: "settings" }; } else { selected = id; drawer = { type: "node", id }; } renderDrawer(); drawGraph(); }
   function addNode() {
     const type = $("#node-kind").value, id = `node_${crypto.randomUUID().slice(0, 8)}`;
     const last = workflow.nodes.at(-1);
@@ -535,7 +621,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     disposeEditor(); const panel = $("#flow-drawer"); if (!panel) return;
     panel.hidden = !drawer; if (!drawer) return;
     let title = "流程设置", body = "";
-    if (drawer.type === "node") {
+    if (drawer.type === "run-node") { title = runDetail?.workflow?.nodes.find(node => node.id === drawer.id)?.name || drawer.id; body = `<div id="live-node-detail">${nodeDetailMarkup(drawer.id)}</div>`; }
+    else if (drawer.type === "node") {
       const node = workflow.nodes.find(node => node.id === drawer.id); if (!node) { drawer = null; panel.hidden = true; return; }
       title = node.name;
       body = `<div class="drawer-tabs"><button id="node-config-tab" class="${drawer.code ? "" : "selected"}">配置</button><button id="node-code-tab" class="${drawer.code ? "selected" : ""}">代码</button></div>${drawer.code ? `<div class="code-note">${node.type === "python" ? "编辑函数体，state 是当前共享数据；返回要更新的字段。" : "以下代码由节点配置生成，与实际执行一致。"}</div><div id="node-code-editor" class="python-editor"></div>` : `<div class="form-field"><label>节点名称</label><input id="node-name" value="${e(node.name)}"></div><div class="form-field"><label>节点类型</label><select id="node-type">${Object.entries(NODE_TYPES).map(([id, label]) => `<option value="${id}" ${node.type === id ? "selected" : ""}>${label}</option>`).join("")}</select></div>${node.type === "agent" ? `<div class="form-field"><label>Agent</label><select id="node-agent"><option value="">请选择已接入的 Agent</option>${agentOptions(node.agentId)}</select></div><div class="form-field"><label>提示词</label><textarea id="node-prompt" rows="7">${e(node.prompt || "")}</textarea><div class="help">用 {{字段名}} 引用 State，例如 {{input}}。</div></div><div class="form-field"><label>读取字段</label><div class="field-checks">${workflow.fields.map(field => `<label><input type="checkbox" data-node-input="${e(field.name)}" ${(node.inputFields || []).includes(field.name) ? "checked" : ""}>${e(field.name)}</label>`).join("")}</div></div>` : ""}${["agent", "approval"].includes(node.type) ? `<div class="form-field"><label>结果写入</label><select id="node-output">${stateOptions(node.outputField)}</select></div>` : ""}${node.type === "python" ? '<p class="code-note">打开“代码”编辑本机执行的 Python 函数体。</p>' : ""}${node.type === "set" ? `<div class="form-field"><label>写入 State（JSON 对象）</label><textarea id="node-updates" rows="8">${e(node._updatesText ?? JSON.stringify(node.updates || {}, null, 2))}</textarea></div>` : ""}${node.type === "approval" ? `<div class="form-field"><label>确认问题</label><textarea id="node-question" rows="3">${e(node.question || "")}</textarea></div><div class="form-field"><label>选项，每行一个</label><textarea id="node-options" rows="4">${e((node.options || []).join("\n"))}</textarea></div>` : ""}${node.type === "condition" ? '<p class="code-note">点击连线设置判断条件，并保留一条“否则”连线。</p>' : ""}<button class="button danger" id="delete-node">删除节点</button>`}`;
@@ -576,7 +663,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const update = () => { edge.source = $("#edge-source").value; edge.target = $("#edge-target").value; if ($("#edge-conditional").checked) { let value = $("#edge-value")?.value ?? "true"; try { value = JSON.parse(value); } catch {} edge.condition = { field: $("#edge-field")?.value || workflow.fields[0]?.name, op: $("#edge-op")?.value || "eq", value }; } else delete edge.condition; if (!drawer.fresh) change(); };
       $("#flow-drawer").querySelectorAll("input, select").forEach(input => input.oninput = () => { update(); if (["edge-conditional", "edge-op"].includes(input.id)) renderDrawer(); });
       $("#edge-action").onclick = () => { update(); if (drawer.fresh) workflow.edges.push(edge); else workflow.edges = workflow.edges.filter(item => item.id !== edge.id); drawer = null; change(); renderDrawer(); };
-    } else if (drawer.type === "source") makeEditor($("#full-code-editor"), generateWorkflowCode(workflow), false);
+    } else if (drawer.type === "source") makeEditor($("#full-code-editor"), monitoring ? runDetail?.source || "" : generateWorkflowCode(workflow), false);
     else if (drawer.type === "settings") {
       $("#workflow-description").oninput = () => { workflow.description = $("#workflow-description").value; change(); };
       $("#workflow-cwd").oninput = () => { workflow.cwd = $("#workflow-cwd").value; change(); };
@@ -588,7 +675,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         const initialState = {}; for (const input of $("#flow-drawer").querySelectorAll("[data-run-field]")) { const field = workflow.fields.find(field => field.name === input.dataset.runField); initialState[field.name] = field.type === "string" ? input.value : JSON.parse(input.value); }
         const cwd = $("#flow-run-cwd").value; await flush({ force: true });
         const result = await call("runWorkflow", { id: selectedId, test: true, cwd, input: typeof initialState.input === "string" && initialState.input || "运行此工作流", initialState });
-        drawer = null; tab = "runs"; renderWorkflow(); await nativeRefresh(); toast(`测试已排队，第 ${result.run} 轮`);
+        monitorEpoch++; drawer = null; activeRun = null; runDetail = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = ""; awaitedNative = result.run; autoFollow = true; monitoring = true; tab = "graph"; renderWorkflow(); await nativeRefresh(); await syncRun(); toast(`测试已排队，第 ${result.run} 轮`);
       });
     }
   }
@@ -618,14 +705,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (!await confirmAction({ title: "删除执行记录", message: "删除这条执行记录？底层执行日志保留。", confirmLabel: "删除", danger: true })) return;
       await removeRunHistory(await call("deleteHistory", { kind: "workflow", id: button.dataset.historyId, createdAt: button.dataset.historyCreatedAt }));
     }));
-    $("#flow-primary").querySelectorAll("[data-flow-run]").forEach(button => button.onclick = () => act(async () => { activeRun = button.dataset.flowRun; runDetail = await call("workflowRun", { id: activeRun }); drawer = { type: "run-detail" }; renderDrawer(); }));
+    $("#flow-primary").querySelectorAll("[data-flow-run]").forEach(button => button.onclick = () => act(async () => { await chooseRun(button.dataset.flowRun); drawer = { type: "run-detail" }; renderDrawer(); }));
   }
   async function removeRunHistory(result) {
     readEpoch++;
     const requestedId = selectedId;
-    activeRun = null; runDetail = null; drawer = null;
+    monitorEpoch++; activeRun = null; runDetail = null; drawer = null; monitoring = false; autoFollow = false; awaitedNative = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = "";
     data = await call("getPlatform");
-    if (getView() === "workflows" && selectedId === requestedId) { renderRuns(); renderDrawer(); }
+    if (getView() === "workflows" && selectedId === requestedId) renderWorkflow();
     await nativeRefresh();
     toast(result.removed.native.length || result.removed.workflow.length ? "运行记录已清理" : "没有可清理的记录");
   }
@@ -635,17 +722,20 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       try { const next = await call("getPlatform"); if (getView() !== "agents") return; if (JSON.stringify(next.agents) !== JSON.stringify(data?.agents)) { data = next; renderAgents(); sidebar("agents"); } } catch {}
       return;
     }
-    if (loading || deleting || getView() !== "workflows" || !selectedId || dirty) return;
+    if (loading || deleting || getView() !== "workflows" || !selectedId) return;
     try {
       const epoch = readEpoch, requestedId = selectedId;
       const next = await call("getPlatform");
       if (epoch !== readEpoch || deleting || getView() !== "workflows" || selectedId !== requestedId) return;
       const changed = JSON.stringify(next.runs) !== JSON.stringify(data?.runs); data = next;
-      if (activeRun) runDetail = await call("workflowRun", { id: activeRun });
+      await syncRun();
       if (epoch !== readEpoch || deleting || getView() !== "workflows" || selectedId !== requestedId) return;
       if (changed && tab === "runs") renderRuns();
       if (activeRun && drawer?.type === "run-detail" && $("#flow-run-detail")) $("#flow-run-detail").innerHTML = runDetailMarkup();
-      if (activeRun && tab === "graph") drawGraph();
+      if (monitoring && tab === "graph") { drawGraph(); renderWatch(); }
+      if (monitoring && tab === "state") $("#flow-primary").innerHTML = `<div class="state-editor">${stateMarkup(runDetail?.state)}</div>`;
+      if (drawer?.type === "run-node" && $("#live-node-detail")) updateMarkup($("#live-node-detail"), nodeDetailMarkup(drawer.id));
+      if (tab === "checkpoints") await loadCheckpoints();
     } catch { /* The connection banner is maintained by the main workspace poll. */ }
   }
   setInterval(poll, 1800);

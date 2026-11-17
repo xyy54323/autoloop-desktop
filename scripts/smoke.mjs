@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createWorkflow } from "../shared/workflows.mjs";
 import { AGENT_CATALOG } from "../backend/external-agents.mjs";
 import { createRequire } from "node:module";
@@ -576,7 +578,8 @@ try {
   await page.locator("#run-workflow").click();
   await page.locator("#flow-run-cwd").fill(home);
   await page.locator("#start-flow-run").click();
-  await page.waitForSelector('[data-flow-tab="runs"].selected');
+  await page.waitForSelector('[data-flow-tab="graph"].selected');
+  await page.locator("#watch-run").selectOption("");
   renamed = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.id === tested.id);
   assert.equal(renamed.enabled, false, "testing must not enable a workflow");
   assert.equal(renamed.published.nodes[0].code, tested.published.nodes[0].code);
@@ -1086,6 +1089,62 @@ try {
   await page.locator(".cm-content").fill("自动保存恢复");
   await waitForRule(rules => rules.some(rule => rule.name === "手动保存验收" && rule.prompt === "自动保存恢复"));
   console.log("PASS persistent autosave preference, manual task/workflow/Agent/router saving, independent flow drafts, Ctrl+S, compact aligned rows and restored button colors");
+
+  const liveId = "live-monitor";
+  const liveDirectory = path.join(home, "desk/runs", liveId);
+  await mkdir(liveDirectory, { recursive: true });
+  const executedWorkflow = structuredClone(initialFlow);
+  executedWorkflow.name = "执行快照";
+  executedWorkflow.nodes.push({ id: "later", name: "执行中步骤", type: "python", x: 550, y: 90, code: 'return {}' });
+  executedWorkflow.edges = [{ id: "watch-start", source: "__start__", target: "process" }, { id: "watch-next", source: "process", target: "later" }, { id: "watch-end", source: "later", target: "__end__" }];
+  const liveRecord = { id: liveId, workflowId: initialFlow.id, workflow: executedWorkflow, status: "running", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: { input: "测试", output: "第一步" }, activeNodes: ["later"], nodes: { process: { status: "completed", input: { input: "测试" }, output: { output: "第一步" }, durationMs: 5 }, later: { status: "running", input: { output: "第一步" } } }, edges: [{ source: "__start__", target: "process" }, { source: "process", target: "later" }] };
+  await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
+  execFileSync("F:/env/agent-autoloop/Scripts/python.exe", ["-c", `import sqlite3,json,sys
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+c=sqlite3.connect(sys.argv[1])
+c.execute('CREATE TABLE checkpoints (thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, parent_checkpoint_id TEXT, type TEXT, checkpoint BLOB, metadata TEXT)')
+serde=JsonPlusSerializer()
+for step,output,next_node in [(0,'','process'),(1,'第一步','later')]:
+ ident='00000000-0000-0000-0000-00000000000'+str(step+1)
+ kind,blob=serde.dumps_typed({'ts':'2026-11-17T01:00:00+00:00','channel_values':{'input':'测试','output':output,'branch:to:'+next_node:None}})
+ c.execute('INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?)',('live-monitor','',ident,None if step==0 else '00000000-0000-0000-0000-000000000001',kind,blob,json.dumps({'step':step})))
+c.commit()
+c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true });
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${initialFlow.id}"]`).click();
+  await page.waitForSelector('[data-node="later"].running');
+  assert.equal(await page.locator("#workflow-name").inputValue(), "执行快照");
+  assert(await page.locator("#workflow-name").evaluate(element => element.readOnly));
+  assert.equal(await page.locator('[data-node="later"] rect').evaluate(element => getComputedStyle(element).animationName), "node-live");
+  assert.equal(await page.locator('[data-edge="watch-next"] .edge-line').evaluate(element => getComputedStyle(element).animationName), "edge-live");
+  await page.locator('[data-node="later"] rect').click();
+  await page.waitForSelector("#live-node-detail");
+  assert((await page.locator("#live-node-detail").innerText()).includes("第一步"));
+  await page.screenshot({ path: "artifacts/live-workflow.png" });
+  liveRecord.status = "done"; liveRecord.state.output = "第二步"; liveRecord.nodes.later = { ...liveRecord.nodes.later, status: "completed", output: { output: "第二步" }, durationMs: 10 }; liveRecord.edges.push({ source: "later", target: "__end__" });
+  await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
+  await page.waitForSelector('[data-node="later"].completed');
+  await page.waitForFunction(() => document.querySelector("#live-node-detail")?.textContent.includes("第二步"));
+  await page.locator('[data-flow-tab="checkpoints"]').click();
+  await page.waitForSelector("[data-checkpoint]");
+  assert.equal(await page.locator("[data-checkpoint]").count(), 2);
+  assert((await page.locator(".checkpoint-snapshot").innerText()).includes("第一步"));
+  assert((await page.locator(".checkpoint-snapshot").innerText()).includes("later"));
+  await page.locator("[data-checkpoint]").last().click();
+  assert((await page.locator(".checkpoint-snapshot").innerText()).includes("Step 0"));
+  assert.equal(JSON.parse(await readFile(path.join(liveDirectory, "run.json"))).state.output, "第二步");
+  await page.screenshot({ path: "artifacts/live-checkpoints.png" });
+  const nextLiveDirectory = path.join(home, "desk/runs/live-next");
+  await mkdir(nextLiveDirectory, { recursive: true });
+  await writeFile(path.join(nextLiveDirectory, "run.json"), JSON.stringify({ ...liveRecord, id: "live-next", status: "running", createdAt: new Date().toISOString() }));
+  await page.waitForFunction(() => document.querySelector("#checkpoint-run")?.value === "live-next");
+  await page.waitForFunction(() => document.querySelectorAll("[data-checkpoint]").length === 0);
+  assert(!existsSync(path.join(nextLiveDirectory, "checkpoints.sqlite")), "monitoring a queued run must not create a checkpoint database");
+  await page.locator('[data-flow-tab="graph"]').click();
+  await page.locator("#watch-run").selectOption("");
+  assert.equal(await page.locator('[data-node="later"]').count(), 0, "returning to edit must restore the draft graph");
+  assert.equal(await page.locator("#workflow-name").inputValue(), "手动流程 B");
+  console.log("PASS automatic live run binding, execution snapshot, real node/edge animations, live node I/O, completion, checkpoint State/next/diff and preserved draft");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

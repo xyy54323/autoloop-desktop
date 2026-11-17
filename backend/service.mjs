@@ -119,6 +119,20 @@ export class DeskService {
     return data;
   }
 
+  async editStatus(input) {
+    const { rules, revision } = await this.configuration();
+    if (input.kind === "task") {
+      const rule = rules.rules.find(rule => rule.name === input.name);
+      return { revision, target: rule ? { ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) } : null };
+    }
+    if (input.kind === "agent") {
+      const agent = rules.agents[input.id];
+      const config = JSON.parse(await readFile(path.join(this.home, "config.json"), "utf8"));
+      return { revision, target: agent ? { id: input.id, name: agent.name, use: agent.use, access: agent.access ?? "edit", timeout: agent.timeout ?? 180, maxActive: agent.maxActive ?? config.worker?.capacity ?? 2 } : null };
+    }
+    throw new Error("编辑类型无效");
+  }
+
   async snapshot(before) {
     const { rules, revision } = await this.configuration();
     const localConfig = JSON.parse(
@@ -444,6 +458,7 @@ export class DeskService {
   deleteWorkflow(input) { return this.platform.deleteWorkflow(input); }
   workflowCode(input) { return this.platform.code(input); }
   runWorkflow(input) { return this.platform.runWorkflow(input); }
+  workflowCheckpoints(input) { return this.platform.checkpoints(input); }
   workflowRun(input) { return this.platform.runDetail(input); }
   runtimeStatus() { return this.platform.runtimeStatus(); }
 }

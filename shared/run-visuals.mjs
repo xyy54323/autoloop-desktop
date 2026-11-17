@@ -1,0 +1,17 @@
+export function runVisuals(run) {
+  const nodes = new Map(Object.entries(run?.nodes || {}));
+  const edges = new Set((run?.edges || []).map(edge => `${edge.source}:${edge.target}`));
+  for (const event of run?.events || []) {
+    const previous = nodes.get(event.node) || {};
+    if (event.type === "node_start") nodes.set(event.node, { ...previous, status: "running", input: event.input, startedAt: event.at, output: undefined, error: undefined });
+    if (event.type === "node_end") nodes.set(event.node, { ...previous, status: "completed", output: event.update, durationMs: event.durationMs });
+    if (event.type === "node_waiting") nodes.set(event.node, { ...previous, status: "waiting" });
+    if (event.type === "node_error") nodes.set(event.node, { ...previous, status: "failed", error: event.error, durationMs: event.durationMs });
+    if (event.type === "edge_taken") edges.add(`${event.source}:${event.target}`);
+  }
+  for (const [id, value] of nodes) {
+    if (run?.status === "cancelled" && value.status === "running") nodes.set(id, { ...value, status: "stopped" });
+    if (run?.status === "failed" && value.status === "running") nodes.set(id, { ...value, status: "failed", error: run.error });
+  }
+  return { nodes, edges };
+}

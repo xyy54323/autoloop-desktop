@@ -109,6 +109,30 @@ test("two saves based on the same revision cannot silently overwrite one another
   assert.equal((await f.service.configuration()).rules.rules.length, 1);
 });
 
+test("edit preflight distinguishes unrelated configuration changes from edits to the same target without exposing credentials", async t => {
+  const f = await fixture(t);
+  await f.service.saveTask(await f.input());
+  const before = await f.service.editStatus({ kind: "task", name: "整理笔记" });
+  const original = await f.service.configuration();
+  original.rules.timezone = "UTC";
+  await writeFile(path.join(f.home, "rules.json"), JSON.stringify(original.rules));
+  const unrelated = await f.service.editStatus({ kind: "task", name: "整理笔记" });
+  assert.notEqual(unrelated.revision, before.revision);
+  assert.deepEqual(unrelated.target, before.target);
+  const edited = await f.service.configuration();
+  edited.rules.rules[0].prompt = "其他窗口修改";
+  await writeFile(path.join(f.home, "rules.json"), JSON.stringify(edited.rules));
+  const sameTarget = await f.service.editStatus({ kind: "task", name: "整理笔记" });
+  assert.notDeepEqual(sameTarget.target, before.target);
+  await assert.rejects(f.service.saveTask({ ...await f.input(), originalName: "整理笔记", revision: unrelated.revision }), /其他窗口更新/);
+  const agent = await f.service.editStatus({ kind: "agent", id: "dsh" });
+  assert.deepEqual(agent.target, (await f.service.snapshot()).agents[0]);
+  assert(!JSON.stringify(agent).includes("test-owner-secret"));
+  assert(!JSON.stringify(agent).includes("trusted"));
+  assert.equal((await f.service.editStatus({ kind: "task", name: "不存在" })).target, null);
+  await assert.rejects(f.service.editStatus({ kind: "invalid" }), /编辑类型无效/);
+});
+
 test("an external edit during validation survives instead of being overwritten", async (t) => {
   const f = await fixture(t);
   f.service.validator = async () => {

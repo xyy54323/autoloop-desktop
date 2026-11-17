@@ -351,21 +351,14 @@ async function autosaveForm(force = false) {
   if (!record) return false;
   if (!force && !completeDraft(record)) return false;
   const input = record.input;
-  const target =
-    record.kind === "task"
-      ? (db.tasks.find((task) => task.name === input.originalName) ?? null)
-      : (db.agents.find((agent) => agent.id === input.id) ?? null);
-  if (
-    input.revision !== db.revision &&
-    JSON.stringify(target) === JSON.stringify(record.base)
-  )
-    input.revision = db.revision;
   const fingerprint = JSON.stringify(drafts[key].input);
   const newTask = record.kind === "task" && !input.originalName;
   if (newTask && currentDraftKey() === key) $("#task-name").readOnly = true;
   showSaveState("保存中…");
   autoSaving = (async () => {
     try {
+      const latest = await window.desk.call("editStatus", { kind: record.kind, name: input.originalName, id: input.id });
+      if (input.revision !== latest.revision && JSON.stringify(latest.target) === JSON.stringify(record.base)) input.revision = latest.revision;
       const next = await window.desk.call(
         record.kind === "task" ? "saveTask" : "saveAgent",
         input,

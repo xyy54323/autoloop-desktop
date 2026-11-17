@@ -138,7 +138,57 @@ test("real LangGraph runs generated Python and checkpoints the result", { skip: 
   assert(f.events.some(event => event.type === "node_end"));
   const record = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")));
   assert.equal(record.status, "done"); assert.equal(record.state.output, "中文输入");
+  assert.equal(record.nodes.process.status, "completed");
+  assert.equal(record.nodes.process.input.input, "  中文输入  ");
+  assert(record.nodes.process.durationMs >= 0);
+  assert(f.events.some(event => event.type === "state_update"));
+  assert(f.events.some(event => event.type === "checkpoint" && event.id));
+  const desk = new DeskService({ home: f.home });
+  const database = path.join(f.home, "desk/runs/flow-test/checkpoints.sqlite");
+  const databaseBefore = await readFile(database);
+  const checkpoints = await desk.workflowCheckpoints({ id: "flow-test" });
+  assert(checkpoints.checkpoints.length >= 3);
+  assert.equal(checkpoints.checkpoints[0].state.output, "中文输入");
+  assert(checkpoints.checkpoints.some(item => item.next.includes("process")));
+  assert(checkpoints.checkpoints[0].changed.includes("output"));
+  assert.deepEqual(await readFile(database), databaseBefore, "viewing checkpoints cannot modify the database");
+  const older = await desk.workflowCheckpoints({ id: "flow-test", before: checkpoints.checkpoints[0].id });
+  assert(older.checkpoints.every(item => item.id < checkpoints.checkpoints[0].id));
+  await assert.rejects(desk.workflowCheckpoints({ id: "../outside" }), /编号无效/);
   const length = f.events.length; assert((await f.invoke()).cached); assert.equal(f.events.length, length + 2);
+});
+
+test("checkpoint lookup before graph startup creates no database and executes no workflow code", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.home, "desk/runs/queued");
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, "run.json"), JSON.stringify({ id: "queued", workflow: f.workflow }));
+  await writeFile(path.join(directory, "workflow.py"), 'raise RuntimeError("must not execute")');
+  assert.deepEqual(await new DeskService({ home: f.home }).workflowCheckpoints({ id: "queued" }), { checkpoints: [], hasMore: false });
+  assert(!existsSync(path.join(directory, "checkpoints.sqlite")));
+});
+
+test("running graph exposes committed State and readable checkpoints before the next node finishes", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  f.workflow.nodes.push({ id: "slow", name: "慢步骤", type: "python", code: 'import time\ntime.sleep(2)\nreturn {"output": "最终结果"}', x: 550, y: 90 });
+  f.workflow.edges = [{ id: "start", source: "__start__", target: "process" }, { id: "next", source: "process", target: "slow" }, { id: "end", source: "slow", target: "__end__" }];
+  await f.save();
+  const execution = f.invoke();
+  let live, checkpoints;
+  try {
+    for (let index = 0; index < 60; index++) {
+      live = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")).catch(() => "{}"));
+      if (live.nodes?.slow?.status === "running" && live.state?.output === "中文输入") {
+        checkpoints = await new DeskService({ home: f.home }).workflowCheckpoints({ id: "flow-test" });
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  } finally { await execution; }
+  assert.equal(live.nodes.slow.status, "running");
+  assert.equal(live.nodes.slow.input.output, "中文输入");
+  assert(checkpoints.checkpoints.some(item => item.state.output === "中文输入" && item.next.includes("slow")));
+  assert.equal(JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json"))).state.output, "最终结果");
 });
 test("approval resumes the saved graph and branches on the user's actual choice", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
@@ -149,11 +199,18 @@ test("approval resumes the saved graph and branches on the user's actual choice"
   w.edges = [{ source: "__start__", target: "process" }, { source: "process", target: "approve" }, { source: "approve", target: "accepted", condition: { field: "approved", op: "eq", value: true } }, { source: "approve", target: "rejected" }, { source: "accepted", target: "__end__" }, { source: "rejected", target: "__end__" }].map((edge, i) => ({ ...edge, id: `edge-${i}` }));
   await f.save();
   const waiting = await f.invoke(); assert.equal(waiting.error, undefined); assert.match(waiting.text, /agent-autoloop/);
+  const pausedRecord = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")));
+  assert.equal(pausedRecord.nodes.approve.status, "waiting");
+  const pausedCheckpoints = await new DeskService({ home: f.home }).workflowCheckpoints({ id: "flow-test" });
+  assert(pausedCheckpoints.checkpoints[0].next.includes("approve"));
   // Mutating published configuration cannot alter the graph already waiting for approval.
   f.settings.workflows = []; await f.save();
   const context = path.join(f.home, "answer.json");
   await writeFile(context, JSON.stringify({ answers: [{ title: "是否继续？", choice: 1, chosen: "取消" }] }));
   const done = await f.invoke({ context }); assert.equal(done.error, undefined); assert.equal(done.text, "已取消");
+  const finishedRecord = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")));
+  assert(finishedRecord.edges.some(edge => edge.source === "approve" && edge.target === "rejected"));
+  assert(!finishedRecord.edges.some(edge => edge.source === "approve" && edge.target === "accepted"));
   assert.equal(await readFile(path.join(f.home, "executions.txt"), "utf8"), "x");
 });
 test("actual graph Agent node invokes registered CLI and appends messages", { skip: !runtimeAvailable }, async t => {

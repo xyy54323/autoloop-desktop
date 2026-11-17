@@ -29,9 +29,15 @@ def main():
             value = {field["name"]: field.get("default") for field in request["workflow"]["fields"]}
             value.update(request.get("initialState", {}))
             context.validate_update(value)
-        for update in graph.stream(value, config, stream_mode="updates"):
-            if "__interrupt__" in update:
-                continue
+        if value is not None and not isinstance(value, Command):
+            for edge in request["workflow"]["edges"]:
+                if edge["source"] == "__start__":
+                    emit({"type": "edge_taken", "source": "__start__", "target": edge["target"]})
+        for mode, update in graph.stream(value, config, stream_mode=["values", "checkpoints"]):
+            if mode == "values":
+                emit({"type": "state_update", "state": update})
+            elif mode == "checkpoints":
+                emit({"type": "checkpoint", "id": update["config"]["configurable"]["checkpoint_id"], "createdAt": update.get("created_at"), "step": update.get("metadata", {}).get("step"), "state": update.get("values", {}), "next": update.get("next", [])})
         snapshot = graph.get_state(config)
         pending = [item for task in snapshot.tasks for item in task.interrupts]
         if pending:

@@ -1316,3 +1316,27 @@ main {
 .context-menu > button.danger { color: var(--danger); }
 .context-menu > button.danger:hover, .context-menu > button.danger:focus { background: #fbefef; }
 @media (hover:none) { .sidebar-more { opacity: 1; } }
+
+.run-watch { display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.run-watch select, .checkpoint-view > select { border: 1px solid var(--line); border-radius: 4px; padding: 5px 9px; background: #fff; font-size: 14px; max-width: 100%; }
+.graph-toolbar[hidden] { display: none; }
+.live-run-status { font-size: 14px; color: #52616d; }
+.live-run-status.running { color: #316ca1; }
+.live-run-status.failed { color: var(--danger); }
+.graph-node.running > rect { stroke: #327bad; fill: #edf6ff; animation: node-live 1.5s ease-in-out infinite; }
+.graph-node.waiting > rect { stroke: #b78a30; fill: #fff6df; }
+.graph-node.failed > rect { stroke: #b74743; fill: #fff0ee; }
+.graph-node.stopped > rect { stroke: #7b8892; fill: #f1f3f5; }
+.graph-edge.traversed .edge-line { stroke: #6d997c; stroke-width: 2; }
+.graph-edge.running .edge-line { stroke: #327bad; stroke-width: 2.5; stroke-dasharray: 8 5; animation: edge-live .8s linear infinite; }
+@keyframes edge-live { to { stroke-dashoffset: -26; } }
+@keyframes node-live { 50% { stroke-width: 3; fill: #dcebfa; } }
+@media(prefers-reduced-motion:reduce) { .graph-node.running > rect, .graph-edge.running .edge-line { animation: none; } }
+.checkpoint-view { padding: 20px; }
+.checkpoint-layout { display: grid; grid-template-columns: 190px minmax(0,1fr); gap: 20px; margin-top: 16px; }
+.checkpoint-item { display: flex; flex-direction: column; gap: 3px; width: 100%; text-align: left; padding: 10px; border-left: 2px solid var(--line); font-size: 14px; }
+.checkpoint-item time, .checkpoint-item span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.checkpoint-item.selected { background: #eef3f0; border-color: #577863; }
+.checkpoint-snapshot { min-width: 0; }
+.checkpoint-snapshot code { font-size: 11px; overflow-wrap: anywhere; color: var(--muted); }
+@media(max-width:1000px) { .checkpoint-layout { grid-template-columns: 145px minmax(0,1fr); gap: 12px; } }

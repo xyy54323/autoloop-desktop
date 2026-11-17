@@ -100,7 +100,7 @@ else {
           return { ok: false, error: "不允许的来源。" };
         try {
           const methods = [
-            "snapshot",
+            "snapshot", "editStatus",
             "saveTask",
             "deleteTask",
             "saveAgent",
@@ -111,7 +111,7 @@ else {
             "stop",
             "runDetails",
             "deleteHistory", "clearHistory",
-            "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "setWorkflowEnabled", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "runtimeStatus",
+            "getPlatform", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "setWorkflowEnabled", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "workflowCheckpoints", "runtimeStatus",
           ];
           if (method === "pickFolder") {
             const result = await dialog.showOpenDialog(window, {

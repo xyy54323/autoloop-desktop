@@ -99,9 +99,18 @@ export async function runFlow(options, hooks = {}) {
           let event; try { event = JSON.parse(line); } catch { continue; }
           emit(event);
           if (event.type === "usage") Object.assign(usage, totalUsage(usage, event.usage));
-          if (event.type === "node_start") run.node = event.node;
           if (["graph_done", "graph_waiting", "graph_error"].includes(event.type)) finalEvent = event;
-          pending = pending.then(async () => { await appendFile(path.join(directory, "events.jsonl"), JSON.stringify({ ...event, at: new Date().toISOString() }) + "\n", { mode: 0o600 }); await save(); });
+          const eventAt = new Date().toISOString();
+          pending = pending.then(async () => {
+            run.nodes ||= {}; run.edges ||= []; run.activeNodes ||= [];
+            const previous = run.nodes[event.node] || {};
+            if (event.type === "node_start") { run.node = event.node; run.activeNodes = [...new Set([...run.activeNodes, event.node])]; run.nodes[event.node] = { status: "running", input: event.input, startedAt: eventAt }; }
+            if (["node_end", "node_error", "node_waiting"].includes(event.type)) { run.activeNodes = run.activeNodes.filter(id => id !== event.node); run.nodes[event.node] = { ...previous, status: { node_end: "completed", node_error: "failed", node_waiting: "waiting" }[event.type], output: event.update, error: event.error, durationMs: event.durationMs }; }
+            if (event.type === "edge_taken" && !run.edges.some(edge => edge.source === event.source && edge.target === event.target)) run.edges.push({ source: event.source, target: event.target });
+            if (["state_update", "checkpoint", "graph_done", "graph_waiting"].includes(event.type)) run.state = event.state;
+            if (event.type === "checkpoint") { run.checkpointId = event.id; run.next = event.next; }
+            await appendFile(path.join(directory, "events.jsonl"), JSON.stringify({ ...event, at: eventAt }) + "\n", { mode: 0o600 }); await save();
+          });
         }
       });
       child.stderr.on("data", chunk => { stderr = (stderr + chunk.toString()).slice(-15000); });
