@@ -66,7 +66,9 @@
 .graph-zoom { margin-left: auto; display: flex; align-items: center; font-size: 13px; color: #5c6a77; }
 .graph-canvas { flex: 1; min-height: 200px; overflow: auto; position: relative; background-color: #fafbfc; background-image: radial-gradient(#dfe4e8 .8px,transparent .8px); background-size: 19px 19px; touch-action: none; }
 #workflow-graph { display: block; stroke-width: 1.5; overflow: visible; }
-.graph-hint { position: sticky; left: 20px; bottom: 15px; width: fit-content; max-width: calc(100% - 30px); padding: 5px 12px; font-size: 13px; color: #5a6c7a; background: #fafbfce8; pointer-events: none; }
+.graph-selection-box { fill: #4f7a6119; stroke: #4f7a61; stroke-width: 1; stroke-dasharray: 5 3; pointer-events: none; }
+.graph-canvas:focus { outline: none; }
+.graph-canvas:focus-visible { outline: 2px solid #8da598; outline-offset: -2px; }
 .graph-node { cursor: grab; }
 .graph-node > rect { fill: #fff; stroke: #cbd4dc; filter: drop-shadow(0 2px 3px #172d4110); }
 .graph-node.system > rect { fill: #eef2f5; stroke: #bfcbd6; }
@@ -1339,4 +1341,31 @@ main {
 .checkpoint-item.selected { background: #eef3f0; border-color: #577863; }
 .checkpoint-snapshot { min-width: 0; }
 .checkpoint-snapshot code { font-size: 11px; overflow-wrap: anywhere; color: var(--muted); }
+.checkpoint-timeline { min-width: 0; }
+.checkpoint-item strong { overflow-wrap: anywhere; font-size: 14px; }
+.checkpoint-meta { margin-top: 18px; color: var(--muted); font-size: 13px; }
+.checkpoint-meta summary, .state-view summary { cursor: pointer; }
+.state-view > h3 { margin: 18px 0 12px; font-size: 17px; }
+.state-fields { display: grid; gap: 12px; }
+.state-field { padding: 14px 16px; border: 1px solid var(--line); border-radius: 7px; background: #fff; min-width: 0; }
+.state-field-label { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.state-field-label strong { font-size: 15px; }
+.state-field-label code { font-size: 12px; color: var(--muted); }
+.state-changed { border-left: 3px solid #759d81; }
+.state-change-mark { color: #426c50; font-size: 12px; margin-left: auto; }
+.state-value-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 16px; line-height: 1.65; }
+.state-empty { color: var(--muted); font-size: 14px; }
+.state-markdown { font-size: 16px; line-height: 1.75; overflow: auto; }
+.state-markdown > :first-child { margin-top: 0; }
+.state-markdown > :last-child { margin-bottom: 0; }
+.state-properties { margin: 0; }
+.state-properties > div { display: grid; grid-template-columns: minmax(60px, 25%) minmax(0,1fr); gap: 12px; padding: 7px 0; border-bottom: 1px solid #edf0f2; }
+.state-properties dt { color: var(--muted); overflow-wrap: anywhere; }
+.state-properties dd { margin: 0; min-width: 0; }
+.state-list { padding-left: 22px; margin: 0; }
+.state-list > li + li { margin-top: 10px; }
+.state-messages { display: grid; gap: 10px; margin-top: 12px; }
+.state-messages > details { border-top: 1px solid var(--line); padding-top: 10px; }
+.state-messages summary { margin-bottom: 8px; }
+.state-raw { color: var(--muted); font-size: 13px; margin-top: 16px; }
 @media(max-width:1000px) { .checkpoint-layout { grid-template-columns: 145px minmax(0,1fr); gap: 12px; } }

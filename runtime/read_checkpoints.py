@@ -33,7 +33,8 @@ def main():
                 if row:
                     previous = serde.loads_typed((row[0], row[1])).get("channel_values", {})
             changed = [key for key in fields if (key in state) != (key in previous) or state.get(key) != previous.get(key)]
-            result.append({"id": identifier, "parentId": parent, "createdAt": checkpoint.get("ts"), "step": json.loads(metadata or "{}").get("step"), "state": state, "next": [key[len("branch:to:"):] for key in values if key.startswith("branch:to:")], "changed": sorted(changed)})
+            nodes = [key[len("branch:to:"):] for key in previous if key.startswith("branch:to:")]
+            result.append({"id": identifier, "parentId": parent, "createdAt": checkpoint.get("ts"), "step": json.loads(metadata or "{}").get("step"), "nodes": nodes, "state": state, "next": [key[len("branch:to:"):] for key in values if key.startswith("branch:to:")], "changed": sorted(changed)})
         print(json.dumps({"checkpoints": result, "hasMore": len(rows) > 30, "nextBefore": result[-1]["id"] if len(rows) > 30 else None}, ensure_ascii=False, default=str))
 
 

@@ -151,6 +151,7 @@ test("real LangGraph runs generated Python and checkpoints the result", { skip: 
   assert.equal(checkpoints.checkpoints[0].state.output, "中文输入");
   assert(checkpoints.checkpoints.some(item => item.next.includes("process")));
   assert(checkpoints.checkpoints[0].changed.includes("output"));
+  assert.deepEqual(checkpoints.checkpoints[0].nodes, ["process"]);
   assert.deepEqual(await readFile(database), databaseBefore, "viewing checkpoints cannot modify the database");
   const older = await desk.workflowCheckpoints({ id: "flow-test", before: checkpoints.checkpoints[0].id });
   assert(older.checkpoints.every(item => item.id < checkpoints.checkpoints[0].id));

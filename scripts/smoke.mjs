@@ -524,6 +524,45 @@ try {
   const box = await node.boundingBox();
   await page.mouse.move(box.x + 60, box.y + 35);
   await page.mouse.down(); await page.mouse.move(box.x + 80, box.y + 90, { steps: 8 }); await page.mouse.up();
+  assert.equal(await page.locator(".graph-hint").count(), 0);
+  const nodePositions = () => page.locator(".graph-node").evaluateAll(nodes => Object.fromEntries(nodes.map(node => { const m = node.transform.baseVal.getItem(0).matrix; return [node.dataset.node, { x: m.e, y: m.f }]; })));
+  const canvasBox = await page.locator("#graph-canvas").boundingBox();
+  const graphBoxes = await page.locator(".graph-node > rect").evaluateAll(nodes => nodes.map(node => { const r = node.getBoundingClientRect(); return { right: r.right, bottom: r.bottom }; }));
+  await page.mouse.move(canvasBox.x + 5, canvasBox.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(Math.max(...graphBoxes.map(b => b.right)) + 10, Math.max(...graphBoxes.map(b => b.bottom)) + 10, { steps: 10 });
+  assert.equal(await page.locator(".graph-selection-box").count(), 1);
+  await page.mouse.up();
+  assert.equal(await page.locator(".graph-node.selected").count(), 3);
+  await node.click({ modifiers: ["Control"] });
+  assert.equal(await page.locator(".graph-node.selected").count(), 2);
+  await node.click({ modifiers: ["Control"] });
+  assert.equal(await page.locator(".graph-node.selected").count(), 3);
+  const groupBefore = await nodePositions(), groupBox = await node.boundingBox();
+  await page.mouse.move(groupBox.x + 60, groupBox.y + 30); await page.mouse.down();
+  await page.mouse.move(groupBox.x + 108, groupBox.y + 66, { steps: 10 }); await page.mouse.up();
+  const groupAfter = await nodePositions();
+  for (const id of Object.keys(groupBefore)) {
+    assert(Math.abs(groupAfter[id].x - groupBefore[id].x - 48) < 1, "selected nodes must share the same horizontal delta");
+    assert(Math.abs(groupAfter[id].y - groupBefore[id].y - 36) < 1, "selected nodes must share the same vertical delta");
+  }
+  await page.waitForFunction(async expected => (await window.desk.call("getPlatform")).workflows.some(item => item.draft.nodes[0]?.x === expected), groupAfter.process.x);
+  await page.locator("#zoom-out").click();
+  const scaledBefore = await nodePositions(), scaledBox = await node.boundingBox();
+  await page.mouse.move(scaledBox.x + 30, scaledBox.y + 20); await page.mouse.down();
+  await page.mouse.move(scaledBox.x + 66, scaledBox.y + 47, { steps: 8 }); await page.mouse.up();
+  const scaledAfter = await nodePositions();
+  for (const id of Object.keys(scaledBefore)) {
+    assert(Math.abs(scaledAfter[id].x - scaledBefore[id].x - 40) < 1);
+    assert(Math.abs(scaledAfter[id].y - scaledBefore[id].y - 30) < 1);
+  }
+  const cancelBox = await node.boundingBox(), beforeCancel = await nodePositions();
+  await page.mouse.move(cancelBox.x + 25, cancelBox.y + 20); await page.mouse.down();
+  await page.mouse.move(cancelBox.x + 65, cancelBox.y + 40, { steps: 5 });
+  await page.keyboard.press("Escape"); await page.mouse.up();
+  assert.deepEqual(await nodePositions(), beforeCancel, "Escape must restore the original layout");
+  await page.locator("#zoom-in").click();
+  console.log("PASS rectangle selection, Ctrl toggle, group drag, zoom coordinates, saved layout and cancelled drag");
   await page.locator("#flow-source").click();
   assert((await page.locator("#full-code-editor .cm-content").innerText()).includes("StateGraph"));
   await page.screenshot({ path: "artifacts/workflow-code.png" });
@@ -1095,6 +1134,7 @@ try {
   await mkdir(liveDirectory, { recursive: true });
   const executedWorkflow = structuredClone(initialFlow);
   executedWorkflow.name = "执行快照";
+  executedWorkflow.fields.push({ name: "metrics", type: "object", default: {}, reducer: "replace", description: "检查结果" });
   executedWorkflow.nodes.push({ id: "later", name: "执行中步骤", type: "python", x: 550, y: 90, code: 'return {}' });
   executedWorkflow.edges = [{ id: "watch-start", source: "__start__", target: "process" }, { id: "watch-next", source: "process", target: "later" }, { id: "watch-end", source: "later", target: "__end__" }];
   const liveRecord = { id: liveId, workflowId: initialFlow.id, workflow: executedWorkflow, status: "running", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: { input: "测试", output: "第一步" }, activeNodes: ["later"], nodes: { process: { status: "completed", input: { input: "测试" }, output: { output: "第一步" }, durationMs: 5 }, later: { status: "running", input: { output: "第一步" } } }, edges: [{ source: "__start__", target: "process" }, { source: "process", target: "later" }] };
@@ -1104,9 +1144,9 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 c=sqlite3.connect(sys.argv[1])
 c.execute('CREATE TABLE checkpoints (thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, parent_checkpoint_id TEXT, type TEXT, checkpoint BLOB, metadata TEXT)')
 serde=JsonPlusSerializer()
-for step,output,next_node in [(0,'','process'),(1,'第一步','later')]:
+for step,output,next_node in [(0,'','process'),(1,'## 第一步\\n\\n|天气|温度|\\n|---|---|\\n|晴|10℃|\\n\\n<img src=x onerror=alert(1)><script>window.checkpointInjected=1</script>','later')]:
  ident='00000000-0000-0000-0000-00000000000'+str(step+1)
- kind,blob=serde.dumps_typed({'ts':'2026-11-17T01:00:00+00:00','channel_values':{'input':'测试','output':output,'branch:to:'+next_node:None}})
+ kind,blob=serde.dumps_typed({'ts':'2026-11-17T01:00:00+00:00','channel_values':{'input':'测试','output':output,'messages':[{'agent':'dsh','output':'**消息内容**'}],'metrics':{'count':2,'approved':True},'branch:to:'+next_node:None}})
  c.execute('INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?)',('live-monitor','',ident,None if step==0 else '00000000-0000-0000-0000-000000000001',kind,blob,json.dumps({'step':step})))
 c.commit()
 c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true });
@@ -1129,9 +1169,22 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.waitForSelector("[data-checkpoint]");
   assert.equal(await page.locator("[data-checkpoint]").count(), 2);
   assert((await page.locator(".checkpoint-snapshot").innerText()).includes("第一步"));
-  assert((await page.locator(".checkpoint-snapshot").innerText()).includes("later"));
+  assert((await page.locator(".checkpoint-snapshot").innerText()).includes("执行中步骤"));
+  assert.equal(await page.locator(".checkpoint-snapshot > h3").innerText(), `${executedWorkflow.nodes[0].name} · 完成`);
+  assert.equal(await page.locator('[data-state-field="output"] h2').innerText(), "第一步");
+  assert.equal(await page.locator('[data-state-field="output"] table tbody td').last().innerText(), "10℃");
+  assert.equal(await page.locator('.checkpoint-snapshot img, .checkpoint-snapshot script').count(), 0);
+  assert.equal(await page.evaluate(() => window.checkpointInjected), undefined);
+  assert((await page.locator('[data-state-field="metrics"]').innerText()).includes("检查结果"));
+  assert((await page.locator('[data-state-field="metrics"]').innerText()).includes("是"));
+  assert.equal(await page.locator(".state-raw").evaluate(item => item.open), false);
+  await page.locator('[data-state-field="messages"] > details > summary').click();
+  await page.locator('.state-messages > details > summary').click();
+  assert.equal(await page.locator(".state-messages strong").innerText(), "消息内容");
+  await page.waitForTimeout(2100);
+  assert(await page.locator('[data-state-field="messages"] > details').evaluate(item => item.open));
   await page.locator("[data-checkpoint]").last().click();
-  assert((await page.locator(".checkpoint-snapshot").innerText()).includes("Step 0"));
+  assert.equal(await page.locator(".checkpoint-snapshot > h3").innerText(), "开始");
   assert.equal(JSON.parse(await readFile(path.join(liveDirectory, "run.json"))).state.output, "第二步");
   await page.screenshot({ path: "artifacts/live-checkpoints.png" });
   const nextLiveDirectory = path.join(home, "desk/runs/live-next");
