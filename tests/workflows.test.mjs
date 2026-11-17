@@ -33,6 +33,7 @@ test("workflow names and enabled state persist without changing running snapshot
   entry.draft.nodes[0].code = 'return {"output": "新的正式结果"}';
   await desk.saveWorkflow({ workflow: entry.draft });
   assert.equal((await desk.platform.read()).workflows.find(item => item.id === f.workflow.id).enabled, false);
+  assert.notEqual((await desk.platform.read()).workflows.find(item => item.id === f.workflow.id).published.nodes[0].code, entry.draft.nodes[0].code);
   await desk.setWorkflowEnabled({ id: f.workflow.id, enabled: true });
   assert.equal((await f.invoke({ session: "enabled-direct" })).text, "新的正式结果");
   await desk.renameWorkflow({ id: f.workflow.id, name: "再次改名" });
@@ -206,6 +207,10 @@ test("approval resumes the saved graph and branches on the user's actual choice"
   assert.equal(pausedRecord.nodes.approve.status, "waiting");
   const pausedCheckpoints = await new DeskService({ home: f.home }).workflowCheckpoints({ id: "flow-test" });
   assert(pausedCheckpoints.checkpoints[0].next.includes("approve"));
+  const revised = structuredClone(w); revised.nodes.find(node => node.id === "rejected").updates.output = "新版取消结果";
+  const updated = await new DeskService({ home: f.home }).saveWorkflow({ workflow: revised });
+  assert.equal(updated.workflows[0].published.nodes.find(node => node.id === "rejected").updates.output, "新版取消结果");
+  assert.equal(JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json"))).workflow.nodes.find(node => node.id === "rejected").updates.output, "已取消");
   // Mutating published configuration cannot alter the graph already waiting for approval.
   f.settings.workflows = []; await f.save();
   const context = path.join(f.home, "answer.json");
@@ -271,7 +276,7 @@ test("manual routing waits for a card answer and then executes the selected grap
   assert.equal((await f.invoke({ workflow: "auto", context })).text, "中文输入");
   assert.equal(JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json"))).dispatch.mode, "manual");
 });
-test("platform saves incomplete drafts without replacing enabled versions, rejects stale revisions and bad Python", { skip: !runtimeAvailable }, async t => {
+test("enabled workflows apply valid saves automatically and keep the last runnable version for invalid drafts", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   await writeFile(path.join(f.home, "rules.json"), JSON.stringify({ timezone: "Asia/Shanghai", sources: { local: {} }, channels: {}, agents: { dsh: { name: "DSH", worker: "fixture", use: "dsh" } }, rules: [] }));
   await writeFile(path.join(f.home, "config.json"), JSON.stringify({ url: "http://127.0.0.1:3350", owner: "test-only" }));
@@ -279,9 +284,16 @@ test("platform saves incomplete drafts without replacing enabled versions, rejec
   let data = await desk.getPlatform(); const original = data.revision;
   f.workflow.nodes[0].code = 'return {"output": "changed"}';
   data = await desk.saveWorkflow({ revision: original, workflow: f.workflow });
-  assert.notEqual(data.workflows[0].draft.nodes[0].code, data.workflows[0].published.nodes[0].code);
+  assert.equal(data.workflows[0].draft.nodes[0].code, data.workflows[0].published.nodes[0].code);
+  assert.equal((await f.invoke({ session: "auto-updated" })).text, "changed");
   await assert.rejects(() => desk.saveWorkflow({ revision: original, workflow: f.workflow }), /设置已更新/);
   f.workflow.nodes[0].code = "return { broken syntax";
+  data = await desk.saveWorkflow({ revision: data.revision, workflow: f.workflow });
+  assert.equal(data.workflows[0].draft.nodes[0].code, f.workflow.nodes[0].code);
+  assert.equal(data.workflows[0].published.nodes[0].code, 'return {"output": "changed"}');
+  assert(data.workflows[0].errors.some(error => error.includes("Python 代码检查失败")));
+  assert.equal(data.workflows[0].enabled, true);
+  assert.equal((await f.invoke({ session: "last-valid" })).text, "changed");
   await assert.rejects(() => desk.saveWorkflow({ revision: data.revision, workflow: f.workflow, publish: true }), /Python 代码检查失败/);
   assert.equal((await desk.getPlatform()).revision, data.revision);
   const saved = await desk.saveTask({ revision: (await desk.configuration()).revision, name: "流程任务", workflowId: f.workflow.id, agent: "dsh", cwd: f.home, prompt: "处理内容", schedule: "manual" });

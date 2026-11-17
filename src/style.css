@@ -1300,6 +1300,13 @@ main {
 .workflow-card strong { font-size: 16px; line-height: 1.35; }
 .workflow-open .small-note { font-size: 13px; line-height: 1.4; }
 .workflow-card-actions { align-self: center; gap: 8px; }
+.workflow-switch { width: 36px; height: 21px; padding: 0; border: 0; border-radius: 12px; background: #b5bbc1; position: relative; flex-shrink: 0; }
+.workflow-switch > span { position: absolute; left: 3px; top: 3px; width: 15px; height: 15px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.workflow-switch[aria-checked=true] { background: #4e6d59; }
+.workflow-switch[aria-checked=true] > span { transform: translateX(15px); }
+.workflow-switch:focus-visible { outline: 2px solid #7c9987; outline-offset: 3px; }
+.workflow-switch:disabled { opacity: .55; cursor: wait; }
+@media(prefers-reduced-motion:reduce) { .workflow-switch > span { transition: none; } }
 .workflow-card-actions .state-text { margin-right: 4px; }
 
 .sidebar-flow-row { display: flex; align-items: center; border-radius: 4px; margin-bottom: 3px; min-height: 35px; }

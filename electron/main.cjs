@@ -71,7 +71,7 @@ else {
           {
             label: "编辑",
             submenu: [
-              { role: "undo", label: "撤销" },
+              { label: "撤销", accelerator: "CmdOrCtrl+Z", click: () => window.webContents.send("shortcut", "undo") },
               { role: "redo", label: "重做" },
               { type: "separator" },
               { role: "cut", label: "剪切" },
@@ -99,6 +99,7 @@ else {
         )
           return { ok: false, error: "不允许的来源。" };
         try {
+          if (method === "undoText") { window.webContents.undo(); return { ok: true, data: null }; }
           const methods = [
             "snapshot", "editStatus",
             "saveTask",
@@ -164,6 +165,13 @@ else {
         },
       });
       window.on("focus", scanAutomatically);
+      window.webContents.on("before-input-event", (event, input) => {
+        const action = { z: "undo", s: "save" }[input.key.toLowerCase()];
+        if (input.type === "keyDown" && input.control && !input.meta && !input.alt && !input.shift && action) {
+          event.preventDefault();
+          window.webContents.send("shortcut", action);
+        }
+      });
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       window.webContents.on("will-navigate", (event) => event.preventDefault());
       window.once("ready-to-show", () => window.show());

@@ -109,12 +109,18 @@ export class Platform {
       const previous = data.workflows[index];
       const errors = validateWorkflow(workflow, data.agents);
       if (input.publish && errors.length) throw new Error(errors.join("\n"));
-      if (input.publish) {
-        if (data.workflows.some(item => item.id !== workflow.id && item.published?.name === workflow.name)) throw new Error("已启用的工作流名称不能重复");
-        await this.checkWorkflow(workflow, data.agents);
+      let ready = false;
+      if ((input.publish || isWorkflowEnabled(previous)) && !errors.length) {
+        try {
+          this.checkName(data, workflow.id, workflow.name);
+          if (input.publish || !previous?.published || generateWorkflowCode(workflow) !== generateWorkflowCode(previous.published)) await this.checkWorkflow(workflow, data.agents);
+          ready = true;
+        } catch (error) {
+          if (input.publish) throw error;
+          errors.push(error.message);
+        }
       }
-      if (previous?.published && workflow.name.trim() && workflow.name !== previous.draft.name) this.checkName(data, workflow.id, workflow.name);
-      const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published: input.publish ? { ...workflow, publishedAt: new Date().toISOString() } : previous?.published ? { ...previous.published, name: workflow.name.trim() || previous.published.name } : null, errors, updatedAt: new Date().toISOString() };
+      const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published: ready ? { ...workflow, publishedAt: new Date().toISOString() } : previous?.published || null, errors, updatedAt: new Date().toISOString() };
       if (index < 0) data.workflows.push(entry); else data.workflows[index] = entry;
     });
   }

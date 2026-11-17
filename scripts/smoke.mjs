@@ -232,6 +232,14 @@ await writeFile(
 const errors = [];
 let desktop;
 let page;
+async function waitForAsync(predicate, argument, options = {}) {
+  const started = Date.now();
+  while (Date.now() - started < (options.timeout || 30000)) {
+    if (await page.evaluate(predicate, argument)) return;
+    await new Promise(resolve => setTimeout(resolve, 60));
+  }
+  throw new Error("等待异步界面条件超时：" + predicate.toString().slice(0, 200));
+}
 try {
   const env = {
     ...process.env,
@@ -253,7 +261,8 @@ try {
   await page.waitForSelector('[data-overview-node]');
   assert.equal(await page.locator(".trace-card").count(), 0);
   assert((await page.locator(".overview-edge").count()) > 0);
-  await page.locator("#overview-zoom-in").click(); await page.locator("#overview-zoom-in").click();
+  await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].focus());
+  for (let attempt = 0; attempt < 8 && !await page.locator("#overview-traces").evaluate(element => element.scrollWidth > element.clientWidth + 100); attempt++) await page.locator("#overview-zoom-in").click();
   const panCanvas = await page.locator("#overview-traces").boundingBox();
   await page.mouse.move(panCanvas.x + 300, panCanvas.y + 50); await page.mouse.down();
   await page.mouse.move(panCanvas.x + 120, panCanvas.y + 50, { steps: 8 }); await page.mouse.up();
@@ -479,12 +488,12 @@ try {
   const beforeClaude = await page.locator('[data-agent-id="claude"]').boundingBox();
   await page.mouse.move(dragHandle.x + dragHandle.width / 2, dragHandle.y + dragHandle.height / 2);
   await page.mouse.down(); await page.mouse.move(beforeClaude.x + 10, beforeClaude.y + 4, { steps: 15 }); await page.mouse.up();
-  await page.waitForFunction(async () => (await window.desk.call("getPlatform")).agents[0].id === "dsh");
+  await waitForAsync(async () => (await window.desk.call("getPlatform")).agents[0].id === "dsh");
   await page.locator('[data-drag-agent="dsh"]').focus();
   await page.keyboard.press("ArrowDown");
-  await page.waitForFunction(async () => (await window.desk.call("getPlatform")).agents[1].id === "dsh");
+  await waitForAsync(async () => (await window.desk.call("getPlatform")).agents[1].id === "dsh");
   await page.keyboard.press("ArrowUp");
-  await page.waitForFunction(async () => (await window.desk.call("getPlatform")).agents[0].id === "dsh");
+  await waitForAsync(async () => (await window.desk.call("getPlatform")).agents[0].id === "dsh");
   await page.evaluate(() => localStorage.setItem("autoloop.settings-draft.v1", JSON.stringify({ kind: "router", input: { mode: "agent", agentId: "", instruction: "迁移的未完成设置" } })));
   await page.reload();
   await page.locator('[data-view="agents"]').click();
@@ -579,11 +588,16 @@ try {
   await page.mouse.move(groupBox.x + 60, groupBox.y + 30); await page.mouse.down();
   await page.mouse.move(groupBox.x + 108, groupBox.y + 66, { steps: 10 }); await page.mouse.up();
   const groupAfter = await nodePositions();
+  assert(Math.abs(groupAfter.process.x - groupBefore.process.x - 48) < 1.5);
+  assert(Math.abs(groupAfter.process.y - groupBefore.process.y - 36) < 1.5);
   for (const id of Object.keys(groupBefore)) {
-    assert(Math.abs(groupAfter[id].x - groupBefore[id].x - 48) < 1, "selected nodes must share the same horizontal delta");
-    assert(Math.abs(groupAfter[id].y - groupBefore[id].y - 36) < 1, "selected nodes must share the same vertical delta");
+    assert(Math.abs(groupAfter[id].x - groupBefore[id].x - (groupAfter.process.x - groupBefore.process.x)) < .1, "selected nodes must share the same horizontal delta");
+    assert(Math.abs(groupAfter[id].y - groupBefore[id].y - (groupAfter.process.y - groupBefore.process.y)) < .1, "selected nodes must share the same vertical delta");
   }
-  await page.waitForFunction(async expected => (await window.desk.call("getPlatform")).workflows.some(item => item.draft.nodes[0]?.x === expected), groupAfter.process.x);
+  await waitForAsync(async expected => (await window.desk.call("getPlatform")).workflows.some(item => Math.abs((item.draft.nodes[0]?.x ?? NaN) - expected) < .1), groupAfter.process.x);
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction(expected => [...document.querySelectorAll(".graph-node")].every(node => { const m = node.transform.baseVal.getItem(0).matrix; return m.e === expected[node.dataset.node].x && m.f === expected[node.dataset.node].y; }), groupBefore);
+  await waitForAsync(async expected => (await window.desk.call("getPlatform")).workflows.some(item => Math.abs((item.draft.nodes[0]?.x ?? NaN) - expected) < .1), groupBefore.process.x);
   await page.locator("#zoom-out").click();
   const scaledBefore = await nodePositions(), scaledBox = await node.boundingBox();
   await page.mouse.move(scaledBox.x + 30, scaledBox.y + 20); await page.mouse.down();
@@ -600,6 +614,67 @@ try {
   assert.deepEqual(await nodePositions(), beforeCancel, "Escape must restore the original layout");
   await page.locator("#zoom-in").click();
   console.log("PASS rectangle selection, Ctrl toggle, group drag, zoom coordinates, saved layout and cancelled drag");
+  const beforeAutoLayout = await nodePositions();
+  await page.locator("#auto-layout").click();
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction(expected => [...document.querySelectorAll(".graph-node")].every(node => { const m = node.transform.baseVal.getItem(0).matrix; return m.e === expected[node.dataset.node].x && m.f === expected[node.dataset.node].y; }), beforeAutoLayout);
+  await page.locator("#add-node").click();
+  assert.equal(await page.locator(".graph-node").count(), 4);
+  await desktop.evaluate(({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    contents.sendInputEvent({ type: "keyDown", keyCode: "Z", modifiers: ["control"] });
+    contents.sendInputEvent({ type: "keyUp", keyCode: "Z", modifiers: ["control"] });
+  });
+  await page.waitForSelector("#node-name", { state: "detached" });
+  assert.equal(await page.locator(".graph-node").count(), 3);
+  await page.locator('[data-node="process"] rect').click();
+  await page.locator("#delete-node").click();
+  assert.equal(await page.locator('[data-node="process"]').count(), 0);
+  await page.keyboard.press("Control+z");
+  await page.waitForSelector('[data-node="process"]');
+  assert.equal(await page.locator(".graph-edge").count(), 2);
+  await page.locator('[data-node="process"] rect').click();
+  const originalNodeName = await page.locator("#node-name").inputValue();
+  await page.locator("#node-name").focus(); await page.keyboard.press("End"); await page.keyboard.type(" undo");
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction(expected => document.querySelector("#node-name")?.value !== expected + " undo", originalNodeName);
+  for (let attempt = 0; attempt < 6 && await page.locator("#node-name").inputValue() !== originalNodeName; attempt++) {
+    const previousName = await page.locator("#node-name").inputValue(); await page.keyboard.press("Control+z");
+    await page.waitForFunction(previous => document.querySelector("#node-name")?.value !== previous, previousName);
+  }
+  assert.equal(await page.locator("#node-name").inputValue(), originalNodeName);
+  await page.locator("#node-code-tab").click();
+  const originalNodeCode = await page.locator("#node-code-editor .cm-content").innerText();
+  await page.locator("#node-code-editor .cm-content").focus(); await page.keyboard.press("Control+End"); await page.keyboard.type(" # undo");
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction(expected => document.querySelector("#node-code-editor .cm-content")?.textContent === expected, originalNodeCode);
+  assert.equal(await page.locator(".graph-node").count(), 3);
+  await page.locator("#close-flow-drawer").click();
+  console.log("PASS actual Ctrl+Z for saved group drag, auto layout, node add/delete, restored edges, native input and CodeMirror text undo");
+  const undoConcurrentBefore = await nodePositions();
+  await desktop.evaluate(({ ipcMain }) => {
+    const original = ipcMain._invokeHandlers.get("desk");
+    globalThis.undoSaveStarted = false;
+    ipcMain.removeHandler("desk");
+    ipcMain.handle("desk", async (...args) => {
+      if (args[1] === "saveWorkflow") {
+        ipcMain.removeHandler("desk"); ipcMain.handle("desk", original);
+        globalThis.undoSaveStarted = true;
+        await new Promise(resolve => { globalThis.releaseUndoSave = resolve; });
+      }
+      return original(...args);
+    });
+  });
+  const concurrentBox = await node.boundingBox();
+  await page.mouse.move(concurrentBox.x + 30, concurrentBox.y + 20); await page.mouse.down();
+  await page.mouse.move(concurrentBox.x + 70, concurrentBox.y + 45, { steps: 6 }); await page.mouse.up();
+  for (let attempt = 0; attempt < 50 && !await desktop.evaluate(() => globalThis.undoSaveStarted); attempt++) await page.waitForTimeout(50);
+  assert(await desktop.evaluate(() => globalThis.undoSaveStarted));
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction(expected => [...document.querySelectorAll(".graph-node")].every(node => { const m = node.transform.baseVal.getItem(0).matrix; return m.e === expected[node.dataset.node].x && m.f === expected[node.dataset.node].y; }), undoConcurrentBefore);
+  await desktop.evaluate(() => globalThis.releaseUndoSave());
+  await waitForAsync(async expected => document.querySelector("#platform-save-state")?.textContent === "已自动保存" && (await window.desk.call("getPlatform")).workflows.some(item => Math.abs((item.draft.nodes[0]?.x ?? NaN) - expected) < .1), undoConcurrentBefore.process.x);
+  console.log("PASS Ctrl+Z during an in-flight autosave persists the restored layout after both writes complete");
   await page.locator("#flow-source").click();
   assert((await page.locator("#full-code-editor .cm-content").innerText()).includes("StateGraph"));
   await page.screenshot({ path: "artifacts/workflow-code.png" });
@@ -607,8 +682,17 @@ try {
   await page.locator('[data-edge="process-end"] .edge-hit').click();
   await page.locator("#edge-action").click();
   assert.equal(await page.locator(".graph-edge").count(), 1);
+  await page.keyboard.press("Control+z");
+  await page.waitForSelector('[data-edge="process-end"]');
+  assert.equal(await page.locator(".graph-edge").count(), 2);
+  await page.locator('[data-edge="process-end"] .edge-hit').click(); await page.locator("#edge-action").click();
   const from = await page.locator('[data-out="process"]').boundingBox();
   const to = await page.locator('[data-in="__end__"]').boundingBox();
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down(); await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 12 }); await page.mouse.up();
+  assert.equal(await page.locator(".graph-edge").count(), 2);
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction(() => document.querySelectorAll(".graph-edge").length === 1);
   await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
   await page.mouse.down(); await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 12 }); await page.mouse.up();
   assert.equal(await page.locator(".graph-edge").count(), 2);
@@ -635,8 +719,29 @@ try {
   assert.equal(tested.published.nodes[0].code, 'return {"output": "界面验收完成"}');
   assert(tested.published.nodes[0].y > 100);
   assert.equal(tested.published.edges.find(edge => edge.condition)?.condition.value, 0);
+  await page.locator('[data-node="process"] rect').click();
+  await page.locator("#node-code-tab").click();
+  const automaticCode = 'return {"output": "保存后自动生效"}';
+  await page.locator("#node-code-editor .cm-content").fill(automaticCode);
+  await waitForAsync(async ({id,code}) => (await window.desk.call("getPlatform")).workflows.find(item => item.id === id).published.nodes[0].code === code, { id: tested.id, code: automaticCode });
+  await page.locator("#close-flow-drawer").click();
+  await page.keyboard.press("Control+z");
+  await waitForAsync(async ({id,code}) => (await window.desk.call("getPlatform")).workflows.find(item => item.id === id).published.nodes[0].code === code, { id: tested.id, code: tested.published.nodes[0].code });
+  await page.locator('[data-node="process"] rect').click(); await page.locator("#node-code-tab").click();
+  await page.locator("#node-code-editor .cm-content").fill("return { broken syntax");
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows.find(item => item.id === id).errors.some(error => error.includes("Python 代码检查失败")), tested.id);
+  assert((await page.locator("#flow-issues").innerText()).includes("当前修改未生效"));
+  assert.equal((await page.evaluate(() => window.desk.call("getPlatform"))).workflows.find(item => item.id === tested.id).published.nodes[0].code, tested.published.nodes[0].code);
+  await page.locator("#node-code-editor .cm-content").fill(tested.published.nodes[0].code);
+  await waitForAsync(async ({id,code}) => { const item = (await window.desk.call("getPlatform")).workflows.find(item => item.id === id); return item.draft.nodes[0].code === code && !item.errors.length; }, { id: tested.id, code: tested.published.nodes[0].code });
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");
+  assert.equal(await page.locator("[data-apply-flow]").count(), 0);
+  assert.equal(await page.locator(`[data-toggle-flow="${tested.id}"]`).getAttribute("role"), "switch");
+  const switchSize = await page.locator(`[data-toggle-flow="${tested.id}"]`).boundingBox();
+  assert(switchSize.width <= 38 && switchSize.height <= 23);
+  await page.screenshot({ path: "artifacts/workflow-switch.png" });
+  console.log("PASS automatic apply for enabled workflow saves and undo, last-good version for invalid Python, and compact enable switch without apply button");
   await page.locator(`[data-rename-flow="${tested.id}"]`).click();
   await page.locator(`[data-flow-card="${tested.id}"] [aria-label="新名称"]`).fill("重命名验收");
   await page.locator(`[data-flow-card="${tested.id}"] [aria-label="新名称"]`).press("Enter");
@@ -748,7 +853,7 @@ try {
   assert(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.id === deletable.id));
   await page.locator(`[data-delete-flow="${deletable.id}"]`).click();
   await page.locator("[data-confirm-accept]").click();
-  await page.waitForFunction(async id => !(await window.desk.call("getPlatform")).workflows.some(item => item.id === id), deletable.id);
+  await waitForAsync(async id => !(await window.desk.call("getPlatform")).workflows.some(item => item.id === id), deletable.id);
   await page.locator('[data-view="history"]').click();
   await page.waitForSelector(".history-row");
   await page.locator('[data-view="workflows"]').click();
@@ -998,20 +1103,20 @@ try {
   await page.keyboard.press("Enter");
   await page.locator('[aria-label="工作流新名称"]').fill("侧栏 <b>流程</b>");
   await page.locator('[aria-label="工作流新名称"]').press("Enter");
-  await page.waitForFunction(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).draft.name === "侧栏 <b>流程</b>", tested.id);
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).draft.name === "侧栏 <b>流程</b>", tested.id);
   await page.waitForSelector('[aria-label="工作流新名称"]', { state: "detached" });
   assert.equal(await page.locator(`[data-flow="${tested.id}"] .item-title`).innerText(), "侧栏 <b>流程</b>");
   assert.equal(await page.locator(`[data-flow="${tested.id}"] b`).count(), 0);
   assert.equal(await page.locator("#workflow-name").inputValue(), openWorkflowName);
   await page.locator(`[data-flow-menu="${tested.id}"]`).click();
   await page.locator('[data-menu-action="toggle"]').click();
-  await page.waitForFunction(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).enabled === true, tested.id);
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).enabled === true, tested.id);
   assert.equal(await page.locator("#workflow-name").inputValue(), openWorkflowName);
   await page.locator(`[data-flow-menu="${tested.id}"]`).click();
   assert.equal(await page.locator('[data-menu-action="toggle"]').innerText(), "关闭");
   await page.screenshot({ path: "artifacts/sidebar-workflow-menu.png" });
   await page.locator('[data-menu-action="toggle"]').click();
-  await page.waitForFunction(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).enabled === false, tested.id);
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).enabled === false, tested.id);
   await page.locator(`[data-flow-menu="${tested.id}"]`).click();
   await page.locator("#workflow-name").click();
   assert.equal(await page.locator('[role="menu"]').count(), 0);
@@ -1092,6 +1197,8 @@ try {
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");
   await page.locator(`[data-workflow="${initialFlow.id}"]`).click();
+  await page.evaluate(id => window.desk.call("setWorkflowEnabled", { id, enabled: true }), initialFlow.id);
+  assert.equal((await page.evaluate(() => window.desk.call("getPlatform"))).workflows.find(flow => flow.id === initialFlow.id).enabled, true);
   await page.locator("#workflow-name").fill("手动流程 B");
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");
@@ -1104,19 +1211,21 @@ try {
   assert.equal(await page.locator("#workflow-name").inputValue(), "手动流程 A");
   await page.locator(`[data-flow-menu="${tested.id}"]`).click();
   await page.locator('[data-menu-action="toggle"]').click();
-  await page.waitForFunction(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).enabled === true, tested.id);
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).enabled === true, tested.id);
   assert.equal(await page.locator("#workflow-name").inputValue(), "手动流程 A");
   assert.equal((await page.evaluate(() => window.desk.call("getPlatform"))).workflows.find(flow => flow.id === manualWorkflowId).draft.name, originalManualName, "toggling another workflow must not commit this editor's manual draft");
   await page.locator(`[data-flow-menu="${tested.id}"]`).click();
   await page.locator('[data-menu-action="toggle"]').click();
-  await page.waitForFunction(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).enabled === false, tested.id);
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).enabled === false, tested.id);
   await page.locator("#save-platform").click();
-  await page.waitForFunction(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).draft.name === "手动流程 A", manualWorkflowId);
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).draft.name === "手动流程 A", manualWorkflowId);
   await page.locator(`[data-flow="${initialFlow.id}"]`).click();
   await page.waitForSelector(`[data-flow="${initialFlow.id}"].selected`);
   assert.equal(await page.locator("#workflow-name").inputValue(), "手动流程 B");
   await page.keyboard.press("Control+s");
-  await page.waitForFunction(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).draft.name === "手动流程 B", initialFlow.id);
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows.find(flow => flow.id === id).draft.name === "手动流程 B", initialFlow.id);
+  const manuallyApplied = (await page.evaluate(() => window.desk.call("getPlatform"))).workflows.find(flow => flow.id === initialFlow.id);
+  assert.equal(manuallyApplied.published.name, "手动流程 B", JSON.stringify({ enabled: manuallyApplied.enabled, errors: manuallyApplied.errors, draftName: manuallyApplied.draft.name, publishedName: manuallyApplied.published.name }));
 
   await page.locator('[data-view="agents"]').click();
   await page.waitForSelector(".external-item");
@@ -1137,7 +1246,7 @@ try {
   await page.locator('[data-agent-tab="agents"]').click();
   assert.equal(await page.locator("#external-timeout").inputValue(), "51");
   await page.locator("#save-platform").click();
-  await page.waitForFunction(async () => (await window.desk.call("getPlatform")).agents.find(agent => agent.id === "dsh").timeout === 51);
+  await waitForAsync(async () => (await window.desk.call("getPlatform")).agents.find(agent => agent.id === "dsh").timeout === 51);
   await page.locator('[data-agent-tab="scheduler"]').click();
   const oldInstruction = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).router.instruction;
   await page.locator("#router-instruction").fill("手动调度设置");
@@ -1148,7 +1257,7 @@ try {
   await page.locator('[data-agent-tab="scheduler"]').click();
   assert.equal(await page.locator("#router-instruction").inputValue(), "手动调度设置");
   await page.locator("#save-platform").click();
-  await page.waitForFunction(async () => (await window.desk.call("getPlatform")).router.instruction === "手动调度设置");
+  await waitForAsync(async () => (await window.desk.call("getPlatform")).router.instruction === "手动调度设置");
 
   await page.locator('[data-agent-tab="agents"]').click();
   await page.locator("h1").click();

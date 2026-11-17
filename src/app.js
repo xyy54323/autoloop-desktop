@@ -1240,10 +1240,20 @@ $("#search").addEventListener("input", () => { renderSidebar(); if (view === "ta
 $("#open-settings").onclick = () =>
   action(() => window.desk.call("openFolder"));
 window.desk.onShortcut((type) => {
-  if (type === "new-task") openTask();
+  if (type === "undo") { if (!platformUI.undo()) window.desk.call("undoText").catch(error => toast(error.message, true)); }
+  else if (type === "new-task") openTask();
   else if (type === "save" && view === "tasks" && taskPanelOpen) action(saveTask);
   else if (type === "save" && platformUI.known(view)) action(() => platformUI.flush({ force: true }));
 });
+document.addEventListener("keydown", event => {
+  if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  const key = event.key.toLowerCase();
+  if (key === "z" && platformUI.undo()) { event.preventDefault(); event.stopPropagation(); }
+  if (key === "s" && (platformUI.known(view) || view === "tasks" && taskPanelOpen)) {
+    event.preventDefault(); event.stopPropagation();
+    action(view === "tasks" ? saveTask : () => platformUI.flush({ force: true }));
+  }
+}, true);
 document.addEventListener("click", (event) => {
   if (event.target.closest("a")) event.preventDefault();
 });

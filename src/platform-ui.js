@@ -1,6 +1,7 @@
 import { runVisuals } from "../shared/run-visuals.mjs";
 import { checkpointTitle, checkpointNext } from "../shared/checkpoints.mjs";
 import { createStateView } from "./state-view.js";
+import { WorkflowUndo } from "../shared/workflow-undo.mjs";
 import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { autoSaveEnabled } from "./preferences.js";
 import { setPageContent } from "./page.js";
@@ -21,6 +22,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let tab = "graph", selected = null, drawer = null, codeEditor = null, expandedAgent = null;
   let zoom = 1, drag = null, linking = null, connecting = null, dirty = false, saveTimer, saving = Promise.resolve();
   let selectedNodes = new Set(), marquee = null;
+  const editUndo = new WorkflowUndo();
   let activeRun = null, runDetail = null, loading = false, readEpoch = 0, deleting = false;
   let monitorEpoch = 0;
   let monitoring = false, autoFollow = true, awaitedNative = null, watchLoading = false, checkpointData = { checkpoints: [] }, checkpointSelected = null, checkpointError = "";
@@ -84,11 +86,40 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function storeWorkflowDrafts() { localStorage.setItem(localKey, JSON.stringify(workflowDrafts)); }
   function remember() { if (workflow) workflowDrafts[workflow.id] = { workflow: structuredClone(workflow), base: structuredClone(base), updatedAt: Date.now() }; storeWorkflowDrafts(); }
-  function change() {
+  function change({ record = true } = {}) {
+    if (record) {
+      const input = document.activeElement;
+      const typing = input?.matches("input:not([type=checkbox]):not([type=radio]), textarea, [contenteditable=true]");
+      editUndo.record(workflow, { group: typing ? `${tab}:${drawer?.id || ""}:${input.id || input.dataset.field || input.className}` : null });
+    }
     dirty = true; remember(); status("草稿已保存");
     clearTimeout(saveTimer); if (autoSaveEnabled()) saveTimer = setTimeout(() => { act(saveWorkflow); }, 650);
     renderIssues(); if (tab === "graph") drawGraph();
   }
+  function undo() {
+    const focused = document.activeElement;
+    if (getView() !== "workflows" || !workflow || !selectedId || monitoring || $(".app-confirm[open]") || focused?.closest("input:not([type=checkbox]):not([type=radio]), textarea, [contenteditable=true], .cm-editor")) return false;
+    if (loading || deleting || workflowActionBusy) return true;
+    if (drag || marquee || linking) {
+      if (drag?.moved) workflow = drag.before;
+      if (marquee) selectedNodes = marquee.previous;
+      drag = null; marquee = null; linking = null; connecting = null; drawGraph();
+      if (dirty && autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650);
+      return true;
+    }
+    const restored = editUndo.undo(workflow.id); if (!restored) return true;
+    const canvas = $("#graph-canvas"), scroll = canvas && { left: canvas.scrollLeft, top: canvas.scrollTop };
+    workflow = restored;
+    const ids = new Set(["__start__", "__end__", ...workflow.nodes.map(node => node.id)]);
+    selectedNodes = new Set([...selectedNodes].filter(id => ids.has(id)));
+    if (!ids.has(selected)) selected = null;
+    if (drawer?.type === "node" && !workflow.nodes.some(node => node.id === drawer.id)) drawer = null;
+    if (drawer?.type === "edge") { const edge = workflow.edges.find(edge => edge.id === drawer.edge.id); drawer = edge ? { ...drawer, edge } : null; }
+    change({ record: false }); renderWorkflow();
+    if ($("#graph-canvas")) { $("#graph-canvas").focus({ preventScroll: true }); if (scroll) { $("#graph-canvas").scrollLeft = scroll.left; $("#graph-canvas").scrollTop = scroll.top; } }
+    return true;
+  }
+  document.addEventListener("focusin", () => editUndo.breakGroup(workflow?.id));
   function saveWorkflow() {
     const operation = saving.then(async () => {
       if (!dirty || !workflow) return;
@@ -102,7 +133,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       dirty = JSON.stringify(workflow) !== JSON.stringify(sent);
       if (dirty) remember(); else { delete workflowDrafts[sent.id]; storeWorkflowDrafts(); }
       status(dirty ? "草稿已保存" : "已自动保存");
-      if (getView() === "workflows") sidebar("workflows");
+      if (getView() === "workflows") { sidebar("workflows"); renderIssues(); }
     });
     saving = operation.catch(() => {}); return operation;
   }
@@ -145,8 +176,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   async function selectWorkflow(id) {
     await flush(); disposeEditor();
     selectedId = id; workflow = structuredClone(data.workflows.find(item => item.id === id)?.draft || null); base = structuredClone(workflow);
-    dirty = false;
-    const local = workflowDrafts[id]; if (local?.workflow) { workflow = structuredClone(local.workflow); base = structuredClone(local.base); dirty = true; if (autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650); }
+    const current = data.workflows.find(item => item.id === id);
+    dirty = isWorkflowEnabled(current) && hasWorkflowChanges(current) && !current.errors?.length;
+    const local = workflowDrafts[id]; if (local?.workflow) { workflow = structuredClone(local.workflow); base = structuredClone(local.base); dirty = true; }
+    if (dirty) { remember(); if (autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650); }
+    editUndo.bind(workflow);
     monitorEpoch++;
     selectedNodes.clear(); drag = null; marquee = null; linking = null;
     tab = "graph"; selected = null; drawer = null; activeRun = null; runDetail = null; monitoring = false; autoFollow = true; awaitedNative = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = "";
@@ -224,33 +258,34 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function bindAgentSorting() {
     const list = $(".external-list");
-    list.querySelectorAll("[data-drag-agent]").forEach(handle => {
-      let moving = null;
-      handle.onpointerdown = event => {
-        if (event.button !== 0) return;
-        moving = { startY: event.clientY, moved: false };
-        handle.setPointerCapture(event.pointerId); event.preventDefault();
-      };
-      handle.onpointermove = event => {
+    let moving = null;
+    list.onpointerdown = event => {
+      const handle = event.target.closest("[data-drag-agent]");
+      if (!handle || event.button !== 0) return;
+      moving = { startY: event.clientY, moved: false, row: handle.closest("[data-agent-id]") };
+      list.setPointerCapture(event.pointerId); event.preventDefault();
+    };
+    list.onpointermove = event => {
         if (!moving || Math.abs(event.clientY - moving.startY) < 4 && !moving.moved) return;
         moving.moved = true;
-        const row = handle.closest("[data-agent-id]"); row.classList.add("agent-moving");
+        const row = moving.row; row.classList.add("agent-moving");
         const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-agent-id]");
         if (target && target !== row && target.parentElement === list) {
           const box = target.getBoundingClientRect();
           list.insertBefore(row, event.clientY < box.top + box.height / 2 ? target : target.nextSibling);
-          handle.setPointerCapture(event.pointerId);
         }
         const box = $("#content").getBoundingClientRect();
         if (event.clientY > box.bottom - 40) $("#content").scrollTop += 15;
         else if (event.clientY < box.top + 40) $("#content").scrollTop -= 15;
-      };
-      handle.onpointerup = () => {
-        const changed = moving?.moved; moving = null;
-        handle.closest("[data-agent-id]").classList.remove("agent-moving");
-        if (changed) act(() => saveAgentOrder([...list.children].map(row => row.dataset.agentId)));
-      };
-      handle.onpointercancel = () => { moving = null; renderAgents(); };
+    };
+    list.onpointerup = () => {
+      const finished = moving; moving = null;
+      finished?.row.classList.remove("agent-moving");
+      if (finished?.moved) act(() => saveAgentOrder([...list.children].map(row => row.dataset.agentId)));
+    };
+    list.onpointercancel = () => { if (moving) { moving = null; renderAgents(); } };
+    list.onlostpointercapture = () => { if (moving) { moving = null; renderAgents(); } };
+    list.querySelectorAll("[data-drag-agent]").forEach(handle => {
       handle.onkeydown = event => {
         if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
         event.preventDefault();
@@ -319,6 +354,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       await saving;
       const fresh = await call("getPlatform");
       data = await call("deleteWorkflow", { revision: fresh.revision, id });
+      editUndo.remove(id);
       delete workflowDrafts[id]; storeWorkflowDrafts();
       if (selectedId === id) { dirty = false; workflow = null; base = null; selectedId = null; drawer = null; activeRun = null; runDetail = null; disposeEditor(); }
       if (getView() === "workflows") { if (!selectedId) renderOverview(); sidebar("workflows"); }
@@ -328,7 +364,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (autoSaveEnabled() && dirty && workflow) saveTimer = setTimeout(() => act(saveWorkflow), 650);
     }
   }
-  function sidebarBusy() { $("#item-list").querySelectorAll("[data-flow-menu]").forEach(button => { button.disabled = workflowActionBusy || deleting; }); }
+  function sidebarBusy() { document.querySelectorAll("#item-list [data-flow-menu], #content [data-toggle-flow]").forEach(button => { button.disabled = workflowActionBusy || deleting; }); }
   function showWorkflowMenu(id, point) {
     if (workflowActionBusy || deleting) return;
     const item = data?.workflows.find(item => item.id === id); if (!item) return;
@@ -376,6 +412,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
           if (fresh.workflows.find(entry => entry.id === id)?.draft.name !== item.draft.name) throw new Error("名称已被其他窗口修改，请刷新后重试");
           data = await call("renameWorkflow", { revision: fresh.revision, id, name });
           const updated = data.workflows.find(entry => entry.id === id).draft.name;
+          editUndo.rename(id, updated);
           if (workflowDrafts[id]) { workflowDrafts[id].workflow.name = updated; workflowDrafts[id].base.name = updated; storeWorkflowDrafts(); }
           if (workflow?.id === id) { workflow.name = updated; if (base) base.name = updated; if (dirty) remember(); if ($("#workflow-name")) $("#workflow-name").value = updated; $("#document-title").textContent = updated; }
           cleanup(false);
@@ -422,6 +459,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         const fresh = await call("getPlatform");
         if (fresh.workflows.find(entry => entry.id === id)?.draft.name !== item.draft.name) throw new Error("名称已被其他窗口修改，请刷新后重试");
         data = await call("renameWorkflow", { revision: fresh.revision, id, name: input.value });
+        editUndo.rename(id, data.workflows.find(item => item.id === id).draft.name);
         if (workflowDrafts[id]) { workflowDrafts[id].workflow.name = data.workflows.find(item => item.id === id).draft.name; workflowDrafts[id].base.name = workflowDrafts[id].workflow.name; storeWorkflowDrafts(); }
         renderOverview(); sidebar("workflows"); await nativeRefresh();
       } catch (error) { finished = false; toast(error.message, true); input.focus(); }
@@ -437,21 +475,22 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#content").classList.remove("platform-view"); $("#document-title").textContent = "全部工作流";
     $("#toolbar-actions").innerHTML = "";
     setPageContent(`<article class="document platform-document"><div class="eyebrow">WORKFLOWS</div><h1>工作流</h1><p class="platform-description">用节点描述步骤，用 State 传递数据，用连线决定下一步。</p><div class="workflow-create-row"><select id="workflow-preset" aria-label="工作流模板"><option value="single">单步 Agent 处理</option><option value="review">生成 → 检查</option><option value="approval">处理 → 人工确认</option><option value="code">纯 Python 数据处理</option></select><button class="button" id="create-from-preset">从模板创建</button><span class="runtime-badge ${runtime?.available ? "ready" : ""}">${runtime?.available ? `LangGraph ${e(runtime.version)}` : "LangGraph 未安装"}</span></div><div class="workflow-catalog">${data.workflows.map(item => {
-      const enabled = isWorkflowEnabled(item), changed = hasWorkflowChanges(item);
-      return `<article class="workflow-card" data-flow-card="${e(item.id)}"><button class="workflow-open" data-workflow="${e(item.id)}"><span class="workflow-card-top"><strong>${e(item.draft.name || "未命名工作流")}</strong></span><span class="small-note" title="${e(item.draft.description || "")}">${item.draft.description && item.draft.description !== item.draft.name ? e(item.draft.description) + " · " : ""}${item.draft.nodes.length} 个节点 · ${item.draft.fields.length} 个 State 字段${enabled && changed ? " · 有未应用的修改" : ""}</span></button><form class="workflow-rename" hidden><input aria-label="新名称" maxlength="120"><button class="button" type="submit">保存</button><button class="button subtle" type="button" data-cancel-rename>取消</button></form><div class="workflow-card-actions"><button class="button subtle" data-rename-flow="${e(item.id)}">重命名</button>${enabled && changed ? `<button class="button primary" data-apply-flow="${e(item.id)}">应用修改</button>` : ""}<button class="button ${enabled ? "danger" : "primary"}" role="switch" aria-checked="${enabled}" data-toggle-flow="${e(item.id)}">${enabled ? "关闭" : "启用"}</button><button class="icon-button workflow-delete" data-delete-flow="${e(item.id)}" aria-label="删除工作流 ${e(item.draft.name)}" title="删除工作流">${icon("trash")}</button></div></article>`;
+      const enabled = isWorkflowEnabled(item);
+      return `<article class="workflow-card" data-flow-card="${e(item.id)}"><button class="workflow-open" data-workflow="${e(item.id)}"><span class="workflow-card-top"><strong>${e(item.draft.name || "未命名工作流")}</strong></span><span class="small-note" title="${e(item.draft.description || "")}">${item.draft.description && item.draft.description !== item.draft.name ? e(item.draft.description) + " · " : ""}${item.draft.nodes.length} 个节点 · ${item.draft.fields.length} 个 State 字段${enabled && item.errors?.length ? " · 修改未生效" : ""}</span></button><form class="workflow-rename" hidden><input aria-label="新名称" maxlength="120"><button class="button" type="submit">保存</button><button class="button subtle" type="button" data-cancel-rename>取消</button></form><div class="workflow-card-actions"><button class="button subtle" data-rename-flow="${e(item.id)}">重命名</button><button class="workflow-switch" role="switch" aria-label="启用工作流 ${e(item.draft.name)}" aria-checked="${enabled}" title="${enabled ? "关闭" : "启用"}" data-toggle-flow="${e(item.id)}"><span aria-hidden="true"></span></button><button class="icon-button workflow-delete" data-delete-flow="${e(item.id)}" aria-label="删除工作流 ${e(item.draft.name)}" title="删除工作流">${icon("trash")}</button></div></article>`;
     }).join("") || '<div class="empty"><h2>创建你的第一个工作流</h2><p>从模板开始，再调整节点和数据字段。</p></div>'}</div></article>`);
     $("#content").querySelectorAll("[data-delete-flow]").forEach(button => button.onclick = () => act(() => removeWorkflow(button.dataset.deleteFlow)));
     $("#content").querySelectorAll("[data-rename-flow]").forEach(button => button.onclick = () => editWorkflowName(button));
     $("#content").querySelectorAll("[data-toggle-flow]").forEach(button => button.onclick = () => act(() => switchWorkflow(button.dataset.toggleFlow, button.getAttribute("aria-checked") !== "true")));
-    $("#content").querySelectorAll("[data-apply-flow]").forEach(button => button.onclick = () => act(() => switchWorkflow(button.dataset.applyFlow, true)));
     $("#create-from-preset").onclick = () => act(addWorkflow);
     $("#content").querySelectorAll("[data-workflow]").forEach(button => button.onclick = () => act(() => selectWorkflow(button.dataset.workflow)));
   }
   function renderIssues() {
     const box = $("#flow-issues"); if (!box || !workflow) return;
-    const errors = monitoring ? [] : validateWorkflow(workflow, data.agents);
+    const current = entry();
+    const savedErrors = current && JSON.stringify(current.draft) === JSON.stringify(workflow) ? current.errors || [] : [];
+    const errors = monitoring ? [] : [...new Set([...validateWorkflow(workflow, data.agents), ...savedErrors])];
     box.hidden = !errors.length;
-    box.innerHTML = `<details><summary>${errors.length} 项需要完善后才能启用</summary>${errors.map(error => `<div>${e(error)}</div>`).join("")}</details>`;
+    box.innerHTML = `<details><summary>${errors.length} 项${isWorkflowEnabled(current) ? "需要完善，当前修改未生效" : "需要完善后才能启用"}</summary>${errors.map(error => `<div>${e(error)}</div>`).join("")}</details>`;
   }
   function renderWorkflow() {
     disposeEditor();
@@ -807,5 +846,5 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   setInterval(poll, 1800);
   async function openRun(id, run) { loading = true; try { await load(); await selectWorkflow(id); if (run) await chooseRun(run); } finally { loading = false; sidebar("workflows"); } }
-  return { mount, sidebar, flush, preferencesChanged, openRun, add: () => act(addWorkflow), known: view => knownViews.includes(view), dispose: disposeEditor, search: () => sidebar(getView()) };
+  return { mount, sidebar, flush, undo, preferencesChanged, openRun, add: () => act(addWorkflow), known: view => knownViews.includes(view), dispose: disposeEditor, search: () => sidebar(getView()) };
 }
