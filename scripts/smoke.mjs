@@ -45,6 +45,12 @@ const rules = {
 };
 await writeFile(ruleFile, JSON.stringify(rules));
 await mkdir(path.join(home, "desk"));
+const modelRoots = Object.fromEntries(["claude", "codex", "dsh"].map(id => [id, path.join(home, "agent-configs", id)]));
+for (const directory of Object.values(modelRoots)) await mkdir(directory, { recursive: true });
+await writeFile(path.join(modelRoots.claude, "settings.json"), JSON.stringify({ modelPicker: { options: [{ model: "gateway/claude", label: "本机 Claude 模型" }] }, env: { ANTHROPIC_AUTH_TOKEN: "PRIVATE-MODEL-TOKEN" } }));
+await writeFile(path.join(modelRoots.codex, "config.toml"), 'model_catalog_json = "catalog.json"\n');
+await writeFile(path.join(modelRoots.codex, "catalog.json"), JSON.stringify({ models: [{ slug: "gateway/codex", display_name: "本机 Codex 模型", visibility: "list" }, { slug: "hidden-review", visibility: "hide" }] }));
+await writeFile(path.join(modelRoots.dsh, "settings.yaml"), 'llm-pi-ai:\n  providers:\n    gateway:\n      displayName: 本机网关\n      models:\n        - {id: group/deepseek, name: 本机 DeepSeek 模型}\n');
 const initialFlow = createWorkflow("", "code"); initialFlow.name = "本机处理";
 await writeFile(path.join(home, "desk/platform.json"), JSON.stringify({ version: 1,
   agents: AGENT_CATALOG.map(item => ({ ...item, enabled: item.id === "dsh", installed: item.id === "dsh", discovered: item.id !== "codex", callable: item.id === "dsh", evidence: item.id === "claude" ? [{ kind: "config", label: "配置文件", path: "fixture/.claude/settings.json" }] : [], version: item.id === "dsh" ? "0.2.2-test" : "", program: process.execPath, launch: { executable: process.execPath, args: [] }, access: "read", timeout: 30, model: "" })),
@@ -267,6 +273,9 @@ try {
     AUTOLOOP_DESK_HOME: home,
     AUTOLOOP_DESK_NO_SCAN: "1",
     AUTOLOOP_DESK_CORE: core,
+    CLAUDE_CONFIG_DIR: modelRoots.claude,
+    CODEX_HOME: modelRoots.codex,
+    DSH_HOME: modelRoots.dsh,
   };
   delete env.ELECTRON_RUN_AS_NODE;
   desktop = await electron.launch({
@@ -505,6 +514,7 @@ try {
   assert(!await page.locator('[data-agent-id="claude"] [data-stage="可调用"]').evaluate(element => element.classList.contains("met")));
   assert(await page.locator('[data-connect-agent="claude"]').isDisabled());
   assert(await page.locator('[data-agent-id="dsh"] [data-stage="已接入"]').evaluate(element => element.classList.contains("met")));
+  await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].focus());
   const dragHandle = await page.locator('[data-drag-agent="dsh"]').boundingBox();
   const beforeClaude = await page.locator('[data-agent-id="claude"]').boundingBox();
   await page.mouse.move(dragHandle.x + dragHandle.width / 2, dragHandle.y + dragHandle.height / 2);
@@ -522,7 +532,26 @@ try {
   assert.equal(await page.locator("[data-agent-id]").first().getAttribute("data-agent-id"), "dsh");
   assert.equal(await page.evaluate(() => localStorage.getItem("autoloop.settings-draft.v1")), null);
   await page.screenshot({ path: "artifacts/agents-compact.png" });
+  for (const [id, value] of [["claude", "gateway/claude"], ["codex", "gateway/codex"], ["dsh", "gateway/group/deepseek"]]) {
+    await page.locator(`[data-expand-agent="${id}"]`).click();
+    await page.waitForSelector(`#external-model:not(:disabled) option[value="${value}"]`, { state: "attached" });
+    assert.equal(await page.locator("#external-model").evaluate(element => element.tagName), "SELECT");
+    assert.equal(await page.locator('#external-model option[value=""]').innerText(), "沿用默认模型");
+    assert.equal(await page.locator('#external-model option[value="hidden-review"]').count(), 0);
+    assert(!JSON.stringify(await page.evaluate(id => window.desk.call("agentModels", { id }), id)).includes("PRIVATE-MODEL-TOKEN"));
+    await page.locator("#external-model").selectOption(value);
+    await waitForAsync(async ({id,value}) => (await window.desk.call("getPlatform")).agents.find(agent => agent.id === id).model === value, { id, value });
+    await page.locator(`[data-expand-agent="${id}"]`).click();
+  }
+  await page.reload();
+  await page.locator('[data-view="agents"]').click();
   await page.locator('[data-expand-agent="dsh"]').click();
+  await page.waitForSelector('#external-model:not(:disabled) option[value="gateway/group/deepseek"]', { state: "attached" });
+  assert.equal(await page.locator("#external-model").inputValue(), "gateway/group/deepseek");
+  await page.screenshot({ path: "artifacts/agent-models.png" });
+  await page.locator("#external-model").selectOption("");
+  await waitForAsync(async () => (await window.desk.call("getPlatform")).agents.find(agent => agent.id === "dsh").model === "");
+  console.log("PASS native model dropdowns for all Agents, hidden model filtering, autosave, restart persistence, inherited default and credential isolation");
   await page.locator("#external-timeout").fill("45");
   await page.locator('[data-view="agents"]').click();
   await page.locator('[data-agent-tab="scheduler"]').click();
@@ -1278,8 +1307,11 @@ try {
   assert.equal(await page.locator("#scan-agents, .platform-description").count(), 0);
   await page.locator('[data-expand-agent="dsh"]').click();
   await page.locator("#external-timeout").fill("51");
+  await page.waitForSelector('#external-model:not(:disabled) option[value="gateway/group/deepseek"]', { state: "attached" });
+  await page.locator("#external-model").selectOption("gateway/group/deepseek");
   await page.waitForTimeout(1000);
   assert.equal(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).agents.find(agent => agent.id === "dsh").timeout, 50);
+  assert.equal(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).agents.find(agent => agent.id === "dsh").model, "");
   await page.locator('[data-view="workflows"]').click();
   await page.waitForSelector("#save-platform");
   await page.locator("#save-platform").click();
@@ -1293,6 +1325,7 @@ try {
   assert.equal(await page.locator("#external-timeout").inputValue(), "51");
   await page.locator("#save-platform").click();
   await waitForAsync(async () => (await window.desk.call("getPlatform")).agents.find(agent => agent.id === "dsh").timeout === 51);
+  assert.equal(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).agents.find(agent => agent.id === "dsh").model, "gateway/group/deepseek");
   await page.locator('[data-agent-tab="scheduler"]').click();
   const oldInstruction = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).router.instruction;
   await page.locator("#router-instruction").fill("手动调度设置");

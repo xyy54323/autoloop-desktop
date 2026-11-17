@@ -6,7 +6,7 @@
 
 ## 怎么用
 
-1. 打开「Agent」，本机安装会自动检测。Claude Code、Codex、DeepSeek Harness 放在同一个列表里，点击展开设置，按需接入。模型与登录沿用各自的本机配置。支持查找 Claude Desktop 缓存的内置 Claude Code，并显示来源；拖动每行左侧的六点手柄调整顺序，顺序会保存，自动检测更新后仍保留。手柄也支持上下方向键。
+1. 打开「Agent」，本机安装会自动检测。Claude Code、Codex、DeepSeek Harness 放在同一个列表里，点击展开设置，按需接入。模型下拉框读取各 Agent 的本机模型配置，可选择已有模型或沿用默认模型；已保存但暂未检测到的选择会保留。登录沿用各自的本机配置。支持查找 Claude Desktop 缓存的内置 Claude Code，并显示来源；拖动每行左侧的六点手柄调整顺序，顺序会保存，自动检测更新后仍保留。手柄也支持上下方向键。
 2. 打开「工作流」，选择模板创建流程。点击图上的节点配置步骤，空白处拖动框选多个节点，Ctrl + 点击增减选择，拖动选中节点可整体移动（包括开始和结束）；缩放后仍保持相对位置，拖动中按 Esc 取消。单击空白取消选择。从右侧圆点连到下一节点的左侧圆点，也可用「添加连线」。点击连线可以设置条件。Ctrl+Z 撤销工作流草稿编辑，一次单独或整组拖动算一步；自动保存后仍可撤销。各流程的撤销记录相互独立，保留在当前窗口；输入框和代码编辑器使用各自的文字撤销。
 3. 「State 字段」配置步骤间传递的数据。默认 `input` 是任务内容、`output` 是结果、`messages` 是处理记录；列表可追加，对象可合并，其余字段默认覆盖。勾选「启动输入」后，运行前可填写该字段。
 4. 点击节点侧栏的「代码」查看实际逻辑；Python 节点的函数体可以直接编辑。顶部「代码」显示整份生成的 LangGraph 源码。
@@ -48,6 +48,8 @@ F:\tool\uv\uv.exe pip install --python F:\env\agent-autoloop\Scripts\python.exe 
 ```
 
 其他安装位置可通过 `AUTOLOOP_DESK_PYTHON` 指定 Python 可执行文件。`AUTOLOOP_DESK_HOME` 指定本地数据目录，`AUTOLOOP_DESK_CORE` 指定 Autoloop 程序目录。程序默认使用 `%USERPROFILE%\.agent-autoloop`，只通过 Electron 主进程访问本机 API，不提供对外 Web 服务。
+
+Harness 的模型选择通过单次运行配置覆盖传入，结束后清理临时文件，不修改 Harness 的默认模型；Claude Code 和 Codex 使用各自的模型参数。
 
 Agent 节点使用本机 CLI 的权限与模型额度；检测到安装不等于已登录。Python 节点以当前本机用户权限执行所编辑的代码。这里不管理或复制模型凭据，也不提供 Python 操作系统沙箱。
 

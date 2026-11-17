@@ -23,6 +23,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let zoom = 1, drag = null, linking = null, connecting = null, dirty = false, saveTimer, saving = Promise.resolve();
   let selectedNodes = new Set(), marquee = null;
   const editUndo = new WorkflowUndo();
+  const modelLists = new Map();
   let activeRun = null, runDetail = null, loading = false, readEpoch = 0, deleting = false;
   let monitorEpoch = 0;
   let monitoring = false, autoFollow = true, awaitedNative = null, watchLoading = false, checkpointData = { checkpoints: [] }, checkpointSelected = null, checkpointError = "";
@@ -303,6 +304,27 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function bindAgentTabs() {
     $("#content").querySelectorAll("[data-agent-tab]").forEach(button => button.onclick = () => navigate(button.dataset.agentTab));
   }
+  function modelOptions(id, value = "") {
+    const list = modelLists.get(id)?.models || [];
+    return '<option value="">沿用默认模型</option>' + list.map(model => `<option value="${e(model.id)}" ${model.id === value ? "selected" : ""}>${e(model.label)}</option>`).join("")
+      + (value && !list.some(model => model.id === value) ? `<option value="${e(value)}" selected>${e(value)}（已保存）</option>` : "");
+  }
+  function updateModelSelect(id) {
+    const select = $("#external-model"); if (getView() !== "agents" || select?.dataset.modelAgent !== id) return;
+    const list = modelLists.get(id), value = select.value;
+    select.innerHTML = modelOptions(id, value); select.disabled = Boolean(list?.loading);
+    const help = $("#external-model-help");
+    help.textContent = list?.loading ? "正在读取模型…" : list?.models?.length ? "" : list?.error || "未读取到本机模型";
+    help.hidden = !help.textContent;
+  }
+  async function loadAgentModels(id) {
+    const previous = modelLists.get(id);
+    if (previous?.loading) return;
+    const list = { ...previous, loading: true }; modelLists.set(id, list); updateModelSelect(id);
+    try { Object.assign(list, await call("agentModels", { id })); }
+    catch { list.error = "模型列表读取失败"; }
+    finally { list.loading = false; updateModelSelect(id); }
+  }
   function renderAgents() {
     $("#content").classList.remove("platform-view");
     $("#document-title").textContent = "本机 Agent 接入";
@@ -312,7 +334,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const draft = settingsFor("external", agent.id)?.input || agent;
       const state = agentStatus(agent);
       const stages = [["已发现", state.discovered], ["可调用", state.callable], ["已接入", state.connected]].map(([name, met]) => `<span class="agent-stage ${met ? "met" : ""}" data-stage="${name}">${name}</span>`).join('<span class="stage-arrow">›</span>');
-      return `<section class="external-item ${expanded ? "expanded" : ""}" data-agent-id="${e(agent.id)}"><div class="external-row"><button class="agent-drag-handle" data-drag-agent="${e(agent.id)}" aria-label="拖动排序 ${e(agent.name)}" title="拖动排序 · 上下方向键调整">${grip()}</button><button class="external-expand" data-expand-agent="${e(agent.id)}" aria-expanded="${expanded}"><span class="external-mark ${e(agent.id)}">${e(agent.abbreviation)}</span><span class="external-copy"><span class="external-name">${e(agent.name)} <span class="external-version">${e(agent.version || "")}${agent.sourceLabel ? ` · ${e(agent.sourceLabel)}` : ""}</span></span><span class="external-status" title="${e(agentStatusText(agent) + (agent.error ? `：${agent.error}` : ""))}"><span class="connection-dot ${isConnectedAgent(agent) ? "online" : ""}"></span>${stages}</span></span>${icon("chevron")}</button><button class="connection-toggle ${state.connected ? "enabled" : ""}" data-connect-agent="${e(agent.id)}" ${state.callable || agent.enabled ? "" : "disabled"}>${state.connected ? "已接入" : agent.enabled ? "取消接入" : "接入"}</button></div>${expanded ? `<div class="external-settings" data-agent-settings="${e(agent.id)}"><p class="agent-readiness">${e(agent.error || agentStatusText(agent))}</p>${(agent.evidence || []).length ? `<details class="agent-evidence"><summary>发现依据</summary>${agent.evidence.map(item => `<div><span>${e(item.label)}</span><code>${e(item.path)}</code></div>`).join("")}</details>` : ""}<div class="form-field"><label>CLI 启动文件</label><div class="input-action"><input id="external-program" value="${e(draft.program || "")}" placeholder="选择本机 CLI 文件"><button class="button" id="external-browse">浏览</button></div></div><div class="form-columns"><div class="form-field"><label for="external-access">节点执行权限</label><select id="external-access"><option value="read" ${draft.access === "read" ? "selected" : ""}>只读</option><option value="edit" ${draft.access === "edit" ? "selected" : ""}>工作目录可写</option></select></div><div class="form-field"><label for="external-timeout">单次执行上限（分钟）</label><input id="external-timeout" type="number" min="1" max="180" value="${e(draft.timeout)}"></div></div><div class="form-field"><label for="external-model">模型</label><input id="external-model" value="${e(draft.model || "")}" placeholder="沿用该 Agent 的默认模型" ${agent.id === "dsh" ? "disabled" : ""}><div class="help">${agent.id === "dsh" ? "Harness 的模型在其本机设置中选择。" : "留空沿用本机设置，也可填写该 CLI 支持的模型名。"}</div></div></div>` : ""}</section>`;
+      return `<section class="external-item ${expanded ? "expanded" : ""}" data-agent-id="${e(agent.id)}"><div class="external-row"><button class="agent-drag-handle" data-drag-agent="${e(agent.id)}" aria-label="拖动排序 ${e(agent.name)}" title="拖动排序 · 上下方向键调整">${grip()}</button><button class="external-expand" data-expand-agent="${e(agent.id)}" aria-expanded="${expanded}"><span class="external-mark ${e(agent.id)}">${e(agent.abbreviation)}</span><span class="external-copy"><span class="external-name">${e(agent.name)} <span class="external-version">${e(agent.version || "")}${agent.sourceLabel ? ` · ${e(agent.sourceLabel)}` : ""}</span></span><span class="external-status" title="${e(agentStatusText(agent) + (agent.error ? `：${agent.error}` : ""))}"><span class="connection-dot ${isConnectedAgent(agent) ? "online" : ""}"></span>${stages}</span></span>${icon("chevron")}</button><button class="connection-toggle ${state.connected ? "enabled" : ""}" data-connect-agent="${e(agent.id)}" ${state.callable || agent.enabled ? "" : "disabled"}>${state.connected ? "已接入" : agent.enabled ? "取消接入" : "接入"}</button></div>${expanded ? `<div class="external-settings" data-agent-settings="${e(agent.id)}"><p class="agent-readiness">${e(agent.error || agentStatusText(agent))}</p>${(agent.evidence || []).length ? `<details class="agent-evidence"><summary>发现依据</summary>${agent.evidence.map(item => `<div><span>${e(item.label)}</span><code>${e(item.path)}</code></div>`).join("")}</details>` : ""}<div class="form-field"><label>CLI 启动文件</label><div class="input-action"><input id="external-program" value="${e(draft.program || "")}" placeholder="选择本机 CLI 文件"><button class="button" id="external-browse">浏览</button></div></div><div class="form-columns"><div class="form-field"><label for="external-access">节点执行权限</label><select id="external-access"><option value="read" ${draft.access === "read" ? "selected" : ""}>只读</option><option value="edit" ${draft.access === "edit" ? "selected" : ""}>工作目录可写</option></select></div><div class="form-field"><label for="external-timeout">单次执行上限（分钟）</label><input id="external-timeout" type="number" min="1" max="180" value="${e(draft.timeout)}"></div></div><div class="form-field"><label for="external-model">模型</label><select id="external-model" data-model-agent="${e(agent.id)}">${modelOptions(agent.id, draft.model)}</select><div class="help" id="external-model-help" hidden></div></div></div>` : ""}</section>`;
     }).join("")}</div></article>`);
     bindAgentTabs(); bindManualSave();
     $("#content").querySelectorAll("[data-expand-agent]").forEach(button => button.onclick = () => act(async () => { await flush(); expandedAgent = expandedAgent === button.dataset.expandAgent ? null : button.dataset.expandAgent; renderAgents(); }));
@@ -330,6 +352,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const capture = () => settingsChanged("external", { id: agent.id, enabled: agent.enabled, program: $("#external-program").value, access: $("#external-access").value, timeout: $("#external-timeout").value, model: $("#external-model").value });
       $("#content").querySelectorAll(".external-settings input, .external-settings select").forEach(input => input.oninput = capture);
       $("#external-browse").onclick = () => act(async () => { const program = await call("pickAgent"); if (program) { $("#external-program").value = program; capture(); } });
+      loadAgentModels(expandedAgent);
     }
   }
   function renderRouter() {

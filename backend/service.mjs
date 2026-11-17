@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scheduleCron } from "../shared/schedule.mjs";
 import { Platform } from "./platform.mjs";
+import { readAgentModels } from "./agent-models.mjs";
 import { History } from "./history.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 
@@ -449,6 +450,7 @@ export class DeskService {
   deleteHistory(input) { return this.history.mutate(input); }
   clearHistory(input = {}) { return this.history.mutate(input, true); }
   scanAgents() { return this.platform.scan(); }
+  agentModels(input) { return readAgentModels(input?.id); }
   reorderAgents(input) { return this.platform.reorderAgents(input); }
   saveExternal(input) { return this.platform.saveExternal(input); }
   saveRouter(input) { return this.platform.saveRouter(input); }
