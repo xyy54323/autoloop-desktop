@@ -42,6 +42,9 @@ export async function runFlow(options, hooks = {}) {
         if (test.id !== testId || test.workflow.id !== options.workflow) throw new Error("测试快照与工作流不一致");
       }
       run = { id: session, createdAt: new Date().toISOString(), status: "routing", workflowId: options.workflow || "auto", catalog: test ? [test.workflow] : settings.workflows.filter(isWorkflowEnabled).map(entry => entry.published), agents: test?.agents || settings.agents, router: test?.router || settings.router, testId: testId || null, input: options.input ?? options.prompt ?? "", initialState: options.initialState || {}, cwd: options.cwd, autoloopRun: Number(process.env.AGENT_AUTOLOOP_RUN) || null };
+      const mode = run.workflowId !== "auto" ? "direct" : run.router.mode === "agent" ? "agent" : "manual";
+      const dispatcher = mode === "agent" ? run.agents.find(agent => agent.id === run.router.agentId) : null;
+      run.dispatch = { mode, ...(dispatcher ? { agentId: dispatcher.id, agentName: dispatcher.name } : {}) };
       await save();
     }
     if (!run.workflow) {

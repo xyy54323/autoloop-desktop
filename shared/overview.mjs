@@ -1,0 +1,79 @@
+export function dispatchOf(run) {
+  if (["agent", "manual", "direct"].includes(run.dispatch?.mode)) return { mode: run.dispatch.mode, agentId: run.dispatch.agentId, agentName: run.dispatch.agentName };
+  if (run.testId) return { mode: "direct" };
+  if (run.routeReason && run.router?.mode === "agent") return { mode: "agent", agentId: run.router.agentId, agentName: run.agents?.find(agent => agent.id === run.router.agentId)?.name };
+  return { mode: "unknown" };
+}
+
+export function overviewRows(db, nativeRuns) {
+  const nativeById = new Map(nativeRuns.map(run => [run.id, run]));
+  const linked = new Set();
+  const rows = (db.platform?.runs || []).map(flow => {
+    const native = nativeById.get(flow.autoloopRun);
+    if (native) linked.add(native.id);
+    const status = flow.error ? "failed" : flow.state;
+    return { key: `flow:${flow.id}`, task: native?.rule || (flow.autoloopRun ? `运行 #${flow.autoloopRun}` : "工作流运行"), native, flow, status,
+      createdAt: flow.createdAt, dispatch: flow.dispatch || { mode: "unknown" },
+      workflowName: flow.workflowId === "auto" ? "待分配" : flow.hasWorkflow === false ? "尚未启动" : flow.name,
+      summary: flow.error || flow.summary || "等待输出",
+      canOpenWorkflow: db.platform.workflows.some(item => item.id === flow.workflowId),
+    };
+  });
+  for (const native of nativeRuns) {
+    if (linked.has(native.id)) continue;
+    const agent = db.agents.find(agent => agent.id === native.agent);
+    const bridge = agent?.use === "desk-flow";
+    const status = native.error ? "failed" : ({ claimed: "running", queued: "queued", unknown: "unknown", nothing: "done" }[native.state] || native.state);
+    rows.push({ key: `native:${native.id}`, task: native.rule, native, createdAt: native.createdAt, status,
+      dispatch: bridge ? { mode: "pending" } : { mode: "direct-agent", agentId: native.agent, agentName: agent?.name || native.agent },
+      workflowName: bridge ? "尚未启动" : "未使用工作流", summary: native.error || native.summary || "等待输出",
+    });
+  }
+  return rows.sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)) || b.key.localeCompare(a.key));
+}
+
+export function currentOverviewRows(rows) {
+  const seen = new Set();
+  return rows.filter(row => {
+    const key = row.native?.rule || row.flow?.workflowId || row.task;
+    if (["queued", "routing", "running", "waiting", "unknown"].includes(row.status)) { seen.add(key); return true; }
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
+  });
+}
+
+export function overviewGraph(rows) {
+  const nodes = new Map(), edges = new Map();
+  const rank = { failed: 8, running: 7, routing: 6, waiting: 5, queued: 4, unknown: 3, cancelled: 2, done: 1 };
+  function addNode(key, layer, label, type, row, status) {
+    const node = nodes.get(key) || { id: key, layer, label, type, rows: [], status: "idle" };
+    node.rows.push(row);
+    if ((rank[status] || 0) > (rank[node.status] || 0)) node.status = status;
+    nodes.set(key, node); return node;
+  }
+  for (const row of rows) {
+    const mode = row.dispatch.mode;
+    const dispatchName = mode === "agent" ? row.dispatch.agentName || row.dispatch.agentId || "调度 Agent 未记录"
+      : mode === "manual" ? "人工选择" : mode === "direct" ? "指定工作流"
+      : mode === "direct-agent" ? row.dispatch.agentName || "直接执行" : mode === "pending" ? "等待调度" : "分配方式未记录";
+    const task = addNode(`task:${row.task}`, 0, row.task, "task", row, "done");
+    const routing = row.status === "routing" || row.status === "waiting" && row.flow?.workflowId === "auto";
+    const allocationFailed = row.status === "failed" && row.flow?.hasWorkflow === false;
+    const dispatch = addNode(`dispatch:${mode}:${row.dispatch.agentId || ""}:${dispatchName}`, 1, dispatchName, "dispatch", row, mode === "direct-agent" ? row.status : allocationFailed ? "failed" : routing ? row.status : row.status === "queued" ? "queued" : "done");
+    const chain = [task, dispatch];
+    chain.push(addNode(`workflow:${row.flow?.workflowId || mode}:${row.workflowName}`, 2, row.workflowName, "workflow", row, mode === "direct-agent" ? "idle" : allocationFailed || routing || row.status === "queued" ? "queued" : row.status));
+    const output = addNode(`output:${row.key}`, 3, row.status === "done" ? "执行结果" : ({ failed: "执行失败", waiting: "等待确认", cancelled: "已停止" }[row.status] || "等待输出"), "output", row, ["done", "failed", "cancelled"].includes(row.status) ? row.status : "idle");
+    chain.push(output);
+    for (let index = 0; index < chain.length - 1; index++) {
+      const source = chain[index], target = chain[index + 1], key = `${source.id}\0${target.id}`;
+      const edge = edges.get(key) || { source: source.id, target: target.id, live: false, rows: [] };
+      edge.rows.push(row.key);
+      edge.live ||= target.type === "dispatch" && routing || source.type === "dispatch" && row.status === "running" || source.type === "workflow" && row.status === "running";
+      edges.set(key, edge);
+    }
+  }
+  const layers = [0, 1, 2, 3].map(layer => [...nodes.values()].filter(node => node.layer === layer));
+  const height = Math.max(420, ...layers.map(layer => layer.length * 126 + 100));
+  for (const layer of layers) layer.forEach((node, index) => Object.assign(node, { x: [40, 330, 630, 950][node.layer], y: 70 + (height - 100) * (index + .5) / layer.length - 43, width: node.layer === 3 ? 220 : 210, height: 86 }));
+  return { nodes: [...nodes.values()], edges: [...edges.values()], width: 1210, height };
+}

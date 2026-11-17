@@ -21,6 +21,8 @@ import { createPlatformUI } from "./platform-ui.js";
 import { confirmAction } from "./dialog.js";
 import { renderRunRow } from "./run-row.js";
 import { historyKey, nativeFinished } from "../shared/history.mjs";
+import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
+import { createOverview } from "./overview.js";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -57,7 +59,8 @@ for (const element of document.querySelectorAll("[data-icon]"))
   element.innerHTML = icon(element.dataset.icon);
 
 let db;
-let view = "tasks";
+let view = "overview";
+let taskPanelOpen = false;
 let selectedTask = null;
 let selectedAgent = undefined;
 let selectedRun = null;
@@ -85,6 +88,7 @@ let autoSaveTimer;
 let autoSaving = null;
 let saveMessage = "自动保存";
 const viewNames = {
+  overview: "总览",
   tasks: "任务",
   inbox: "待确认",
   history: "运行记录",
@@ -96,6 +100,12 @@ const viewNames = {
 viewNames.agents = "Agent";
 viewNames.scheduler = "Agent";
 const platformUI = createPlatformUI({ call: (...args) => window.desk.call(...args), escape, icon, toast, getView: () => view, navigate: async next => { if (!await leave()) return; view = next; dirty = false; selectedRun = null; $("#search").value = ""; render(); }, nativeRefresh: () => refresh() });
+const overviewUI = createOverview({ escape, icon, call: (...args) => window.desk.call(...args), openTask,
+  openAgent: async () => { if (!await leave()) return; view = "scheduler"; render(); },
+  openWorkflow: async (workflowId, runId) => { if (!await leave()) return; editor?.destroy(); editor = null; view = "workflows"; dirty = false; $("#content").classList.remove("tasks-view", "overview-view"); renderSidebar(); await platformUI.openRun(workflowId, runId); },
+  openInbox: async () => { if (!await leave()) return; view = "inbox"; render(); },
+  getView: () => view,
+});
 const active = (run) => ["claimed", "queued", "unknown"].includes(run.state);
 const stateLabel = (run) =>
   ({
@@ -268,6 +278,7 @@ function persistDraft() {
     storeDrafts();
     showSaveState("草稿已保存");
     renderSidebar();
+    if (view === "tasks") renderTaskList();
     return true;
   } catch (error) {
     showSaveState(`草稿保存失败：${error.message}`, true);
@@ -392,7 +403,7 @@ async function autosaveForm(force = false) {
           $("#document-title").textContent = target.name;
           if (newTask) {
             renderTaskToolbar();
-            $("#content .eyebrow").textContent = "TASK";
+            if ($(".task-panel-heading strong")) $(".task-panel-heading strong").textContent = "编辑任务";
             $("#task-activity").hidden = false;
             renderTaskActivity();
           }
@@ -408,6 +419,7 @@ async function autosaveForm(force = false) {
       }
       renderConnection();
       renderSidebar();
+      if (view === "tasks") renderTaskList();
       return true;
     } catch (error) {
       if (newTask && currentDraftKey() === key && !currentTask())
@@ -439,6 +451,7 @@ async function openDraft(key) {
   if (!draft) return;
   if (draft.kind === "task") {
     view = "tasks";
+    taskPanelOpen = true;
     selectedTask = draft.input.originalName ?? null;
     taskDraftKey = key;
   } else {
@@ -491,11 +504,12 @@ function renderConnection() {
 }
 
 function renderSidebar() {
+  $(".list-heading").hidden = $("#item-list").hidden = ["overview", "settings"].includes(view);
   document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === (view === "scheduler" ? "agents" : view)));
   $("#section-title").textContent = viewNames[view];
   $("#window-caption").textContent = viewNames[view];
   if (platformUI.sidebar(view)) return;
-  if (view === "settings") {
+  if (["settings", "overview"].includes(view)) {
     $("#list-label").textContent = ""; $("#item-list").innerHTML = "";
     $("#add-item").hidden = true; $(".search-wrap").hidden = true; return;
   }
@@ -583,6 +597,7 @@ function renderSidebar() {
 async function openTask(name = null) {
   if (!(await leave())) return;
   view = "tasks";
+  taskPanelOpen = true;
   selectedTask = name;
   taskDraftKey = null;
   selectedRun = null;
@@ -599,7 +614,44 @@ async function openAgent(id = null) {
   render();
 }
 
+function taskPageContent(form = "") {
+  $("#content").classList.add("tasks-view");
+  setPageContent(`<section class="task-workspace ${form ? "with-panel" : ""}"><section class="task-catalog"><header class="section-header"><h1>任务</h1><button class="button" id="new-task">${icon("plus")}新建任务</button></header><div id="task-list"></div></section>${form ? `<aside class="task-panel" aria-label="任务编辑面板"><div class="task-panel-heading"><strong>${currentTask() ? "编辑任务" : "新建任务"}</strong><button class="icon-button" id="close-task-panel" aria-label="关闭任务编辑面板">×</button></div><div class="task-panel-actions"></div>${form}</aside>` : ""}</section>`);
+  if (form) $(".task-panel-actions").append($("#toolbar-actions"));
+  $("#new-task").onclick = () => openTask();
+  if ($("#close-task-panel")) $("#close-task-panel").onclick = async () => {
+    if (!await leave()) return;
+    taskPanelOpen = false; selectedTask = null; taskDraftKey = null; dirty = false; render();
+  };
+  renderTaskList();
+}
+
+function renderTaskList() {
+  const list = $("#task-list"); if (!list) return;
+  const query = $("#search").value.trim().toLowerCase();
+  const entries = db.tasks.map(task => {
+    const line = db.state?.lines.find(line => line.name === task.name);
+    const latest = allRuns().find(run => run.rule === task.name);
+    const waiting = db.state?.cards.some(card => card.rule === task.name);
+    const label = line?.paused ? "已暂停" : waiting ? "待确认" : latest?.error ? "失败" : latest ? stateLabel(latest) : "尚未运行";
+    const status = line?.paused ? "stopped" : waiting ? "waiting" : latest ? stateClass(latest) : "idle";
+    return { task, label, status, name: task.name, latest };
+  });
+  for (const [key, record] of Object.entries(drafts)) {
+    if (record.kind === "task" && !db.tasks.some(task => task.name === record.input.originalName)) entries.push({ key, task: record.input, name: record.input.name || "未命名任务", label: "草稿", status: "idle" });
+  }
+  const html = entries.filter(item => item.name.toLowerCase().includes(query)).map(item => `<button class="task-row ${taskPanelOpen && (item.key ? taskDraftKey === item.key : selectedTask === item.name) ? "selected" : ""}" ${item.key ? `data-edit-draft="${escape(item.key)}"` : `data-edit-task="${escape(item.name)}"`}><span class="task-row-copy"><strong>${escape(item.name)}</strong><span>${escape(taskTarget(item.task, db.platform, db.agents))}</span></span><span class="task-row-trailing"><span class="task-row-status ${escape(item.status)}">${item.status === "completed" ? icon("check") : escape(item.label)}</span><span>${escape(taskSchedule(item.task))}</span></span>${icon("chevron")}</button>`).join("") || `<div class="task-list-empty"><h2>${query ? "没有匹配的任务" : "还没有任务"}</h2><p>${query ? "试试其他名称。" : "新建任务，选择执行流程和时间。"}</p></div>`;
+  if (list._markup === html) return;
+  list.innerHTML = html; list._markup = html;
+  list.querySelectorAll("[data-edit-task]").forEach(button => button.onclick = () => openTask(button.dataset.editTask));
+  list.querySelectorAll("[data-edit-draft]").forEach(button => button.onclick = () => openDraft(button.dataset.editDraft));
+}
+
 function renderTask() {
+  if (!taskPanelOpen) {
+    $("#toolbar-actions").innerHTML = ""; $("#document-title").textContent = "全部任务";
+    $("#status-left").textContent = `${db.tasks.length} 个任务`; taskPageContent(); return;
+  }
   const task = currentTask();
   if (selectedTask && !task) selectedTask = null;
   const [draftKey, draft] = findDraft("task", selectedTask, taskDraftKey);
@@ -613,8 +665,7 @@ function renderTask() {
   dirty = Boolean(draft);
   $("#document-title").textContent = task?.name || "新建任务";
   renderTaskToolbar();
-  setPageContent(`<article class="document">
-    <div class="eyebrow">${task ? "TASK" : "NEW TASK"}</div>
+  taskPageContent(`<article class="document task-form">
     <input class="document-title-input" id="task-name" aria-label="任务名称" placeholder="未命名任务" value="${escape(fields?.name ?? task?.name ?? "")}" maxlength="100" ${task ? "readonly" : ""}>
     <div class="metadata">
       <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}<option value="auto">按调度设置选择</option>${(db.platform?.workflows || []).filter(isWorkflowEnabled).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
@@ -702,7 +753,7 @@ function renderTask() {
       ],
     }),
   });
-  for (const input of $("#content").querySelectorAll("input, select"))
+  for (const input of $(".task-form").querySelectorAll("input, select"))
     input.addEventListener("input", () => {
       setDirty();
       updateSchedule();
@@ -726,6 +777,7 @@ function renderTaskToolbar() {
   const line = currentLine();
   $("#toolbar-actions").innerHTML =
     `${task ? `<button class="icon-button" id="delete-task" title="删除任务" aria-label="删除任务">${icon("trash")}</button><button class="button" id="pause-task" ${db.state ? "" : "disabled"}>${icon(line?.paused ? "play" : "pause")}${line?.paused ? "恢复" : "暂停"}</button>` : ""}<span id="save-state" class="save-status" hidden>${escape(saveMessage)}</span><button class="button" id="save-task">保存</button><button class="button primary" id="run-task" ${db.state ? "" : "disabled"}>${icon("play")}运行</button>`;
+  if ($(".task-panel-actions")) $(".task-panel-actions").append($("#toolbar-actions"));
   $("#save-task").onclick = () => action(saveTask);
   $("#run-task").onclick = () =>
     action(async () => {
@@ -776,7 +828,7 @@ function renderTaskToolbar() {
         delete drafts[taskDraftKey];
         storeDrafts();
         taskDraftKey = null;
-        selectedTask = db.tasks[0]?.name ?? null;
+        selectedTask = null; taskPanelOpen = false;
         render();
         toast("任务已删除");
       });
@@ -1086,11 +1138,12 @@ function render() {
   editor?.destroy();
   editor = null;
   platformUI.dispose();
-  $("#content").classList.remove("platform-view");
+  $("#content").classList.remove("platform-view", "tasks-view", "overview-view");
   renderSidebar();
   renderConnection();
   $("#dirty-indicator").hidden = !dirty;
   if (view === "settings") renderSettings();
+  if (view === "overview") overviewUI.mount(db, allRuns());
   if (view === "tasks") renderTask();
   if (view === "inbox") renderInbox();
   if (view === "history") renderHistory();
@@ -1129,6 +1182,7 @@ async function refresh(initial = false) {
         const [key, draft] = latest;
         if (draft.kind === "task") {
           view = "tasks";
+          taskPanelOpen = true;
           selectedTask = draft.input.originalName ?? null;
           taskDraftKey = key;
         } else {
@@ -1137,15 +1191,15 @@ async function refresh(initial = false) {
           agentDraftKey = null;
         }
       } else {
-        selectedTask = db.tasks[0]?.name ?? null;
-        if (!db.tasks.length) view = "workflows";
+        selectedTask = null;
       }
       render();
     } else {
       renderConnection();
       renderSidebar();
       if (revisionChanged && !dirty && !busy && !platformUI.known(view)) render();
-      else if (view === "tasks") renderTaskActivity();
+      else if (view === "tasks") { renderTaskActivity(); renderTaskList(); }
+      else if (view === "overview") overviewUI.update(db, allRuns());
       else if (
         stateChanged &&
         view === "inbox" &&
@@ -1182,12 +1236,12 @@ document.querySelectorAll(".nav-item").forEach(
     }),
 );
 $("#add-item").onclick = () => view === "workflows" ? action(platformUI.add) : openTask();
-$("#search").addEventListener("input", renderSidebar);
+$("#search").addEventListener("input", () => { renderSidebar(); if (view === "tasks") renderTaskList(); });
 $("#open-settings").onclick = () =>
   action(() => window.desk.call("openFolder"));
 window.desk.onShortcut((type) => {
   if (type === "new-task") openTask();
-  else if (type === "save" && view === "tasks") action(saveTask);
+  else if (type === "save" && view === "tasks" && taskPanelOpen) action(saveTask);
   else if (type === "save" && platformUI.known(view)) action(() => platformUI.flush({ force: true }));
 });
 document.addEventListener("click", (event) => {

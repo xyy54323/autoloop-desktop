@@ -134,10 +134,12 @@ test("external CLI adapter preserves permissions, reuses completed output and co
 });
 test("real LangGraph runs generated Python and checkpoints the result", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
+  f.settings.router.mode = "agent"; await f.save();
   const result = await f.invoke(); assert.equal(result.error, undefined); assert.equal(result.text, "中文输入");
   assert(f.events.some(event => event.type === "node_end"));
   const record = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")));
   assert.equal(record.status, "done"); assert.equal(record.state.output, "中文输入");
+  assert.equal(record.dispatch.mode, "direct", "a specified workflow must bypass the configured routing Agent");
   assert.equal(record.nodes.process.status, "completed");
   assert.equal(record.nodes.process.input.input, "  中文输入  ");
   assert(record.nodes.process.durationMs >= 0);
@@ -255,6 +257,9 @@ test("router only dispatches a published workflow and refuses invented ids", { s
     return { text: JSON.stringify({ workflow_id: f.workflow.id, reason: "适合处理数据" }), usage: { input: 5 } };
   } });
   assert.equal(chosen.error, undefined); assert.equal(chosen.text, "中文输入"); assert.equal(chosen.usage.input, 5);
+  const recorded = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")));
+  assert.deepEqual(recorded.dispatch, { mode: "agent", agentId: "dsh", agentName: "DSH test" });
+  assert.deepEqual((await new DeskService({ home: f.home }).getPlatform()).runs[0].dispatch, recorded.dispatch);
   const invalid = await f.invoke({ workflow: "auto", session: "invalid-router" }, { callAgent: async () => ({ text: '{"workflow_id":"invented"}' }) });
   assert.match(invalid.error, /候选清单之外/);
 });
@@ -264,6 +269,7 @@ test("manual routing waits for a card answer and then executes the selected grap
   const context = path.join(f.home, "route.json");
   await writeFile(context, JSON.stringify({ answers: [{ title: "选择工作流", choice: 0, chosen: f.workflow.name }] }));
   assert.equal((await f.invoke({ workflow: "auto", context })).text, "中文输入");
+  assert.equal(JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json"))).dispatch.mode, "manual");
 });
 test("platform saves incomplete drafts without replacing enabled versions, rejects stale revisions and bad Python", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);

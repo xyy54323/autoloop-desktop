@@ -1,0 +1,57 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { dispatchOf, overviewRows, overviewGraph, currentOverviewRows } from "../shared/overview.mjs";
+import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
+
+test("overview joins native runs with workflow snapshots and preserves the actual routing Agent and workflow name", () => {
+  const native = { id: 10, rule: "日报", agent: "bridge", state: "done", createdAt: "2026-11-17T01:00:00Z" };
+  const flow = { id: "flow", autoloopRun: 10, workflowId: "daily", name: "执行时的日报流程", state: "done", createdAt: native.createdAt, summary: "结果", dispatch: { mode: "agent", agentName: "执行时的调度器", agentId: "old" } };
+  const db = { tasks: [{ name: "日报" }], agents: [{ id: "bridge", use: "desk-flow" }], platform: { router: { mode: "agent", agentId: "new" }, workflows: [{ id: "daily", draft: { name: "后来改名" } }], runs: [flow] } };
+  const rows = overviewRows(db, [native]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].task, "日报");
+  assert.equal(rows[0].workflowName, flow.name);
+  assert.equal(rows[0].dispatch.agentName, "执行时的调度器");
+  db.platform.runs = [];
+  const queued = overviewRows(db, [{ ...native, state: "queued" }])[0];
+  assert.equal(queued.dispatch.mode, "pending");
+  assert.equal(queued.workflowName, "尚未启动");
+  db.platform.runs = [{ ...flow, workflowId: "auto", state: "waiting" }];
+  assert.equal(overviewRows(db, [native])[0].workflowName, "待分配");
+  assert.equal(overviewRows(db, [])[0].task, "运行 #10");
+});
+
+test("legacy dispatch records stay unknown unless a real routing result was saved; summary projection omits credentials", () => {
+  assert.equal(dispatchOf({ router: { mode: "agent", agentId: "a" } }).mode, "unknown");
+  assert.deepEqual(dispatchOf({ dispatch: { mode: "direct", secret: "never-return" } }), { mode: "direct", agentId: undefined, agentName: undefined });
+  assert.equal(dispatchOf({ testId: "test" }).mode, "direct");
+  assert.equal(dispatchOf({ routeReason: "actual selection", router: { mode: "agent", agentId: "a" }, agents: [{ id: "a", name: "Codex" }] }).agentName, "Codex");
+});
+
+test("task list shows readable schedules and distinguishes planned direct, manual, and Agent routing", () => {
+  assert.equal(taskSchedule({ when: { cron: "30 9 * * 1" } }), "每周一 09:30");
+  assert.equal(taskSchedule({ when: { cron: "0 9 * * *" } }), "每天 09:00");
+  assert.equal(taskSchedule({ schedule: "manual" }), "手动运行");
+  const platform = { router: { mode: "agent", agentId: "a" }, agents: [{ id: "a", name: "Codex" }], workflows: [{ id: "w", published: { name: "天气查询" } }] };
+  assert.equal(taskTarget({ workflowId: "auto" }, platform), "自动分配 · Codex");
+  platform.router.mode = "ask";
+  assert.equal(taskTarget({ workflowId: "auto" }, platform), "人工选择工作流");
+  assert.equal(taskTarget({ workflowId: "w" }, platform), "天气查询");
+});
+
+test("overview is a branching node graph with shared dispatcher, distinct workflows and per-run outputs", () => {
+  const base = { task: "任务 A", native: { rule: "任务 A" }, key: "a", status: "running", dispatch: { mode: "agent", agentId: "codex", agentName: "Codex" }, flow: { workflowId: "w1" }, workflowName: "天气查询", summary: "结果" };
+  const second = { ...base, key: "b", task: "任务 B", native: { rule: "任务 B" }, flow: { workflowId: "w2" }, workflowName: "整理笔记", status: "done" };
+  const graph = overviewGraph([base, second]);
+  assert.equal(graph.nodes.filter(node => node.type === "dispatch").length, 1);
+  assert.equal(graph.nodes.filter(node => node.type === "task").length, 2);
+  assert.equal(graph.nodes.filter(node => node.type === "workflow").length, 2);
+  assert.equal(graph.nodes.filter(node => node.type === "output").length, 2);
+  assert.equal(graph.edges.length, 6);
+  assert(graph.edges.some(edge => edge.live));
+  assert.equal(graph.nodes.find(node => node.label === "天气查询").status, "running");
+  assert.equal(currentOverviewRows([base, { ...base, key: "old", status: "done" }]).length, 1);
+  const failed = overviewGraph([{ ...base, status: "failed", flow: { workflowId: "auto", hasWorkflow: false } }]);
+  assert.equal(failed.nodes.find(node => node.type === "dispatch").status, "failed");
+  assert.equal(failed.nodes.find(node => node.type === "workflow").status, "queued");
+});

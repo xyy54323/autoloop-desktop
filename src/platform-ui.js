@@ -806,5 +806,6 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     } catch { /* The connection banner is maintained by the main workspace poll. */ }
   }
   setInterval(poll, 1800);
-  return { mount, sidebar, flush, preferencesChanged, add: () => act(addWorkflow), known: view => knownViews.includes(view), dispose: disposeEditor, search: () => sidebar(getView()) };
+  async function openRun(id, run) { loading = true; try { await load(); await selectWorkflow(id); if (run) await chooseRun(run); } finally { loading = false; sidebar("workflows"); } }
+  return { mount, sidebar, flush, preferencesChanged, openRun, add: () => act(addWorkflow), known: view => knownViews.includes(view), dispose: disposeEditor, search: () => sidebar(getView()) };
 }

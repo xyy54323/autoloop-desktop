@@ -49,6 +49,7 @@ try {
   await desk.answer({ id: card.id, choice: 0 });
   const complete = await until(() => desk.getPlatform(), value => value.runs.some(run => run.state === "done"), "LangGraph 恢复完成");
   assert.equal(complete.runs[0].summary, "原生调度与审批已完成");
+  assert.equal(complete.runs[0].dispatch.mode, "direct");
   assert.equal((await readFile(path.join(home, "executions.txt"), "utf8")), "x");
   assert(complete.runs[0].autoloopRun > 0);
   await until(() => desk.snapshot(), value => value.state?.runs.some(run => run.summary?.includes("原生调度与审批已完成")), "原生运行结果");
