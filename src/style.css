@@ -1306,6 +1306,7 @@ main {
 .workflow-switch[aria-checked=true] > span { transform: translateX(15px); }
 .workflow-switch:focus-visible { outline: 2px solid #7c9987; outline-offset: 3px; }
 .workflow-switch:disabled { opacity: .55; cursor: wait; }
+.workflow-switch[aria-busy=true]:disabled { opacity: 1; }
 @media(prefers-reduced-motion:reduce) { .workflow-switch > span { transition: none; } }
 .workflow-card-actions .state-text { margin-right: 4px; }
 

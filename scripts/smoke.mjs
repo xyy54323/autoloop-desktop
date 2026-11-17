@@ -232,6 +232,27 @@ await writeFile(
 const errors = [];
 let desktop;
 let page;
+async function holdWorkflowToggle(fail = false) {
+  await desktop.evaluate(({ ipcMain }, fail) => {
+    const original = ipcMain._invokeHandlers.get("desk");
+    globalThis.toggleStarted = false;
+    ipcMain.removeHandler("desk");
+    ipcMain.handle("desk", async (...args) => {
+      if (args[1] === "setWorkflowEnabled") {
+        ipcMain.removeHandler("desk"); ipcMain.handle("desk", original);
+        globalThis.toggleStarted = true;
+        await new Promise(resolve => { globalThis.releaseToggle = resolve; });
+        if (fail) throw new Error("模拟开关保存失败");
+      }
+      return original(...args);
+    });
+  }, fail);
+}
+async function releaseWorkflowToggle() {
+  for (let attempt = 0; attempt < 50 && !await desktop.evaluate(() => globalThis.toggleStarted); attempt++) await page.waitForTimeout(50);
+  assert(await desktop.evaluate(() => globalThis.toggleStarted));
+  await desktop.evaluate(() => globalThis.releaseToggle());
+}
 async function waitForAsync(predicate, argument, options = {}) {
   const started = Date.now();
   while (Date.now() - started < (options.timeout || 30000)) {
@@ -708,8 +729,24 @@ try {
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");
   const draftForEnable = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.draft.name === "可视化验收");
+  await holdWorkflowToggle();
   await page.locator(`[data-toggle-flow="${draftForEnable.id}"]`).click();
-  await page.waitForFunction(id => document.querySelector(`[data-toggle-flow="${id}"]`)?.getAttribute("aria-checked") === "true", draftForEnable.id);
+  assert.equal(await page.locator(`[data-toggle-flow="${draftForEnable.id}"]`).getAttribute("aria-checked"), "true");
+  assert.equal(await page.locator(`[data-toggle-flow="${draftForEnable.id}"]`).getAttribute("aria-busy"), "true");
+  assert(await page.locator(`[data-toggle-flow="${draftForEnable.id}"]`).isDisabled());
+  assert(!JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.id === draftForEnable.id).published);
+  await page.locator('[data-view="agents"]').click();
+  await page.waitForSelector(".external-list");
+  await page.locator('[data-view="workflows"]').click();
+  await page.waitForSelector(`[data-toggle-flow="${draftForEnable.id}"][aria-checked="true"][aria-busy="true"]`);
+  await page.locator('[data-view="agents"]').click();
+  await page.waitForSelector(".external-list");
+  await releaseWorkflowToggle();
+  await page.waitForFunction(() => document.querySelector("#toast")?.textContent.includes("工作流已启用"));
+  assert.equal(await page.locator(".external-list").count(), 1, "finishing a toggle must not replace another page");
+  await page.locator('[data-view="workflows"]').click();
+  await page.waitForSelector(`[data-toggle-flow="${draftForEnable.id}"][aria-checked="true"]:not([aria-busy]):not(:disabled)`);
+  console.log("PASS immediate enable feedback before persistence, pending state survives navigation, completion keeps the current page");
   await page.locator(`[data-workflow="${draftForEnable.id}"]`).click();
   await page.waitForSelector("#workflow-name");
   assert.equal(await page.locator(".flow-heading .state-text").count(), 0);
@@ -748,8 +785,17 @@ try {
   await page.waitForFunction(id => document.querySelector(`[data-workflow="${id}"] strong`)?.textContent === "重命名验收", tested.id);
   let renamed = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.id === tested.id);
   assert.equal(renamed.published.name, "重命名验收");
+  await holdWorkflowToggle(true);
   await page.locator(`[data-toggle-flow="${tested.id}"]`).click();
-  await page.waitForFunction(id => document.querySelector(`[data-toggle-flow="${id}"]`)?.getAttribute("aria-checked") === "false", tested.id);
+  assert.equal(await page.locator(`[data-toggle-flow="${tested.id}"]`).getAttribute("aria-checked"), "false");
+  assert.equal(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.id === tested.id).enabled, true);
+  await releaseWorkflowToggle();
+  await page.waitForSelector(`[data-toggle-flow="${tested.id}"][aria-checked="true"]:not([aria-busy]):not(:disabled)`);
+  await page.waitForFunction(() => document.querySelector("#toast")?.textContent.includes("模拟开关保存失败"));
+  assert.equal(JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.id === tested.id).enabled, true);
+  console.log("PASS immediate disable feedback and rollback with an error when persistence fails");
+  await page.locator(`[data-toggle-flow="${tested.id}"]`).click();
+  await page.waitForSelector(`[data-toggle-flow="${tested.id}"][aria-checked="false"]:not([aria-busy]):not(:disabled)`);
   await page.reload();
   await page.locator('[data-view="workflows"]').click();
   await page.waitForSelector(`[data-toggle-flow="${tested.id}"][aria-checked="false"]`);

@@ -27,6 +27,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let monitorEpoch = 0;
   let monitoring = false, autoFollow = true, awaitedNative = null, watchLoading = false, checkpointData = { checkpoints: [] }, checkpointSelected = null, checkpointError = "";
   let workflowActionBusy = false;
+  let pendingWorkflowToggle = null;
   let sidebarRename = null, renamePending = Promise.resolve(), sidebarSignature = "", sidebarNode = null;
   const localKey = "autoloop.workflow-drafts.v2";
   let workflowDrafts = {};
@@ -364,7 +365,17 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (autoSaveEnabled() && dirty && workflow) saveTimer = setTimeout(() => act(saveWorkflow), 650);
     }
   }
-  function sidebarBusy() { document.querySelectorAll("#item-list [data-flow-menu], #content [data-toggle-flow]").forEach(button => { button.disabled = workflowActionBusy || deleting; }); }
+  function sidebarBusy() {
+    document.querySelectorAll("#item-list [data-flow-menu], #content [data-toggle-flow]").forEach(button => {
+      button.disabled = workflowActionBusy || deleting;
+      if (!button.dataset.toggleFlow) return;
+      const pending = pendingWorkflowToggle?.id === button.dataset.toggleFlow;
+      const enabled = pending ? pendingWorkflowToggle.enabled : isWorkflowEnabled(data?.workflows.find(item => item.id === button.dataset.toggleFlow));
+      button.setAttribute("aria-checked", String(enabled));
+      if (pending) button.setAttribute("aria-busy", "true"); else button.removeAttribute("aria-busy");
+      button.title = pending ? (enabled ? "正在启用" : "正在关闭") : (enabled ? "关闭" : "启用");
+    });
+  }
   function showWorkflowMenu(id, point) {
     if (workflowActionBusy || deleting) return;
     const item = data?.workflows.find(item => item.id === id); if (!item) return;
@@ -434,15 +445,16 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   async function switchWorkflow(id, enabled) {
     if (workflowActionBusy || deleting) return;
-    workflowActionBusy = true; sidebarBusy();
+    workflowActionBusy = true; pendingWorkflowToggle = { id, enabled }; sidebarBusy();
     try {
       await flush({ force: selectedId === null || selectedId === id, allowDraft: true });
       await saveStoredWorkflow(id);
       const fresh = await call("getPlatform");
       data = await call("setWorkflowEnabled", { revision: fresh.revision, id, enabled });
-      if (!selectedId) renderOverview(); sidebar("workflows"); await nativeRefresh();
+      if (getView() === "workflows") { if (!selectedId) renderOverview(); sidebar("workflows"); }
+      await nativeRefresh();
       toast(enabled ? "工作流已启用" : "工作流已关闭");
-    } finally { workflowActionBusy = false; sidebarBusy(); }
+    } finally { workflowActionBusy = false; pendingWorkflowToggle = null; sidebarBusy(); }
   }
   function editWorkflowName(button) {
     const id = button.dataset.renameFlow, item = data.workflows.find(item => item.id === id);
@@ -483,6 +495,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#content").querySelectorAll("[data-toggle-flow]").forEach(button => button.onclick = () => act(() => switchWorkflow(button.dataset.toggleFlow, button.getAttribute("aria-checked") !== "true")));
     $("#create-from-preset").onclick = () => act(addWorkflow);
     $("#content").querySelectorAll("[data-workflow]").forEach(button => button.onclick = () => act(() => selectWorkflow(button.dataset.workflow)));
+    sidebarBusy();
   }
   function renderIssues() {
     const box = $("#flow-issues"); if (!box || !workflow) return;
