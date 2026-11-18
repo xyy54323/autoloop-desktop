@@ -37,6 +37,8 @@ const escape = (value) =>
       ],
   );
 const paths = {
+  eye: '<path d="M1.5 9s2.8-4.5 7.5-4.5 7.5 4.5 7.5 4.5-2.8 4.5-7.5 4.5S1.5 9 1.5 9Z"/><circle cx="9" cy="9" r="2"/>',
+  eyeOff: '<path d="m2.5 2.5 13 13M6.4 4.9A8.7 8.7 0 0 1 9 4.5c4.7 0 7.5 4.5 7.5 4.5a12 12 0 0 1-2.2 2.5M11.6 13.1a8.7 8.7 0 0 1-2.6.4c-4.7 0-7.5-4.5-7.5-4.5a12 12 0 0 1 2.2-2.5"/>',
   messages: '<path d="M3 3h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H8l-4 3v-3H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM5 7h8M5 10h5"/>',
   settings: '<path d="M3 4h12M3 9h12M3 14h12"/><circle cx="6" cy="4" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="7" cy="14" r="2"/>',
   workflow: '<rect x="1" y="6" width="5" height="6" rx="1"/><rect x="12" y="1" width="5" height="6" rx="1"/><rect x="12" y="11" width="5" height="6" rx="1"/><path d="M6 9h3V4h3M9 9v5h3"/>',

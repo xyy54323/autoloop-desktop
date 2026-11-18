@@ -598,6 +598,9 @@ main {
 .message-connections .external-settings { padding-bottom: 16px; }
 .external-mark.feishu { background: #e6f2fb; color: #28618d; }
 .external-mark.feishu svg { width: 17px; height: 17px; }
+.feishu-secret-field { position: relative; }
+.feishu-secret-field > input { width: 100%; padding-right: 40px; }
+.feishu-secret-field > .icon-button { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); }
 .message-connection-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .message-pairing { margin-top: 18px; padding-top: 15px; border-top: 1px solid #e0e5e9; }
 .message-pairing code { display: inline-block; padding: 6px 10px; background: #f0f3f5; border-radius: 4px; user-select: all; }

@@ -22,7 +22,13 @@ export function mountConnections({ call, icon, toast, refresh }) {
           <form id="feishu-form">
             <div class="form-columns">
               <div class="form-field"><label for="feishu-app-id">App ID</label><input id="feishu-app-id" required autocomplete="off" spellcheck="false" maxlength="84" placeholder="cli_…"></div>
-              <div class="form-field"><label for="feishu-app-secret">App Secret</label><input id="feishu-app-secret" type="password" autocomplete="off" maxlength="200"></div>
+              <div class="form-field">
+                <label for="feishu-app-secret">App Secret</label>
+                <div class="feishu-secret-field">
+                  <input id="feishu-app-secret" type="password" autocomplete="off" spellcheck="false" maxlength="200">
+                  <button class="icon-button" type="button" id="feishu-secret-visibility" aria-label="显示 App Secret" title="显示 App Secret">${icon("eye")}</button>
+                </div>
+              </div>
             </div>
             <button class="button primary" type="submit">保存并连接</button>
             <p class="small-note">首次连接会在本机创建飞书专用事件来源。</p>
@@ -42,14 +48,31 @@ export function mountConnections({ call, icon, toast, refresh }) {
   const get = selector => row.querySelector(selector);
   const expand = get(".external-expand"), toggle = get("#feishu-switch"), settings = get("#feishu-settings");
   const appId = get("#feishu-app-id"), secret = get("#feishu-app-secret");
+  const secretVisibility = get("#feishu-secret-visibility"), problem = get("#feishu-problem");
   const pair = get("#feishu-pair");
   const status = get("[data-connection-status]"), binding = get("[data-connection-binding]");
-  let busy = false, current, statusEpoch = 0;
+  let busy = false, current, statusEpoch = 0, actionError = "";
+
+  function showSecret(visible) {
+    secret.type = visible ? "text" : "password";
+    const label = visible ? "隐藏 App Secret" : "显示 App Secret";
+    secretVisibility.setAttribute("aria-label", label);
+    secretVisibility.title = label;
+    secretVisibility.innerHTML = icon(visible ? "eyeOff" : "eye");
+  }
+  secretVisibility.onclick = () => showSecret(secret.type === "password");
+
+  function showProblem() {
+    const message = actionError || current?.problem || "";
+    problem.hidden = !message;
+    problem.textContent = message;
+  }
 
   function setExpanded(expanded) {
     settings.hidden = !expanded;
     row.classList.toggle("expanded", expanded);
     expand.setAttribute("aria-expanded", String(expanded));
+    if (!expanded) showSecret(false);
   }
   expand.onclick = () => setExpanded(settings.hidden);
 
@@ -75,14 +98,14 @@ export function mountConnections({ call, icon, toast, refresh }) {
     const pending = get("#feishu-pending");
     pending.hidden = !state.pending;
     pending.textContent = `${state.pending} 条消息待回复`;
-    const problem = get("#feishu-problem");
-    problem.hidden = !state.problem;
-    problem.textContent = state.problem;
+    showProblem();
   }
   async function action(method, input) {
     if (busy) return;
     busy = true;
     statusEpoch++;
+    actionError = "";
+    showProblem();
     const buttons = [toggle, ...settings.querySelectorAll("button")];
     buttons.forEach(button => { button.disabled = true; });
     toggle.setAttribute("aria-busy", "true");
@@ -90,10 +113,17 @@ export function mountConnections({ call, icon, toast, refresh }) {
       toggle.setAttribute("aria-checked", String(method === "feishuConnect"));
     try {
       show(await call(method, input));
-      if (method === "feishuConnect") { secret.value = ""; await refresh(); }
+      if (method === "feishuConnect") {
+        secret.value = "";
+        showSecret(false);
+        await refresh();
+      }
     } catch (error) {
+      actionError = error.message;
       if (current) show(current);
-      toast(error.message, true);
+      else showProblem();
+      if (method === "feishuConnect") setExpanded(true);
+      toast(actionError, true);
     } finally {
       busy = false;
       buttons.forEach(button => { button.disabled = false; });

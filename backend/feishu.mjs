@@ -131,10 +131,7 @@ export class FeishuConnection {
       onMessage: event => this.queue(() => this.receive(event, generation)),
     });
     try {
-      if (verify) {
-        try { await transport.verify(); }
-        catch { throw new Error("无法验证飞书应用，请检查新 App ID、App Secret 和网络。"); }
-      }
+      if (verify) await transport.verify();
       let { rules, revision } = await this.desk.configuration();
       if (rules.sources[feishuSource]?.adapter) throw new Error("本机飞书事件来源已被其他接入使用。");
       if (!settings.sourceKey) {

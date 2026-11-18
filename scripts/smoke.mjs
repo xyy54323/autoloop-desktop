@@ -1479,10 +1479,19 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await feishuSwitch.click();
   await page.waitForSelector("#feishu-settings");
   assert.equal(await page.locator("#feishu-app-id").evaluate(el => el === document.activeElement), true);
-  assert.equal(await page.locator("#feishu-app-secret").getAttribute("type"), "password");
+  const secretInput = page.locator("#feishu-app-secret");
+  assert.equal(await secretInput.getAttribute("type"), "password");
+  await secretInput.fill("fixture_eye_button");
+  await page.getByRole("button", { name: "显示 App Secret" }).click();
+  assert.equal(await secretInput.getAttribute("type"), "text");
+  assert.equal(await secretInput.inputValue(), "fixture_eye_button");
+  await page.getByRole("button", { name: "隐藏 App Secret" }).click();
+  assert.equal(await secretInput.getAttribute("type"), "password");
+  await page.getByRole("button", { name: "显示 App Secret" }).click();
   assert(await page.locator("#feishu-pairing").isHidden());
   await page.locator(".message-connections .external-expand").click();
   assert(await page.locator("#feishu-settings").isHidden());
+  assert.equal(await secretInput.getAttribute("type"), "password");
   assert(!existsSync(path.join(home, "desk/feishu.json")), "expanding a new connection must not provision a key");
   await desktop.evaluate(({ ipcMain }) => {
     const original = ipcMain._invokeHandlers.get("desk");
@@ -1497,7 +1506,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
         if (rejectConnect) {
           rejectConnect = false;
           await new Promise(resolve => { globalThis.releaseConnectionSmoke = resolve; });
-          return { ok: false, error: "模拟连接失败" };
+          return { ok: false, error: "飞书判定 App Secret 不正确（错误码 10015）。" };
         }
         saved.enabled = true;
         saved.phase = "connected";
@@ -1527,6 +1536,9 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       globalThis.releaseConnectionSmoke();
     });
     await page.waitForSelector('#feishu-switch[aria-checked="false"]:not([aria-busy])');
+    await page.waitForSelector("#feishu-problem");
+    assert.match(await page.locator("#feishu-problem").innerText(), /10015/);
+    await page.locator(".message-connections .external-expand").click();
     await feishuSwitch.click();
     await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "已连接");
     assert(await page.locator("#feishu-settings").isHidden());
@@ -1541,7 +1553,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       globalThis.restoreConnectionSmokeHandler();
     });
   }
-  console.log("PASS compact connection row, collapsed settings, first-time setup, saved credential switch and failure rollback");
+  console.log("PASS Feishu accordion, credentials reveal and remask, switch and inline verification error");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
