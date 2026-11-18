@@ -1517,6 +1517,11 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
         saved.phase = "disconnected";
         return { ok: true, data: { ...saved } };
       }
+      if (method === "feishuPrivateAccess") {
+        if (input.appId !== saved.appId) return { ok: false, error: "使用了其他应用的设置" };
+        saved.privateAccess = input.enabled;
+        return { ok: true, data: { ...saved } };
+      }
       if (method === "feishuSaveWorkspace") {
         saved.workspaces = [{ id: "test-workspace", name: input.name, cwd: input.cwd }];
         return { ok: true, data: { ...saved } };
@@ -1553,6 +1558,16 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     assert.equal(await feishuSwitch.getAttribute("aria-checked"), "true");
     await page.screenshot({ path: "artifacts/connections-list.png" });
     await page.locator(".message-connections .external-expand").click();
+    const privateAccessSwitch = page.getByRole("switch", { name: "飞书仅本人可用" });
+    assert.equal(await privateAccessSwitch.getAttribute("aria-checked"), "false");
+    await privateAccessSwitch.click();
+    await page.getByRole("dialog").getByRole("button", { name: "取消" }).click();
+    assert.equal(await privateAccessSwitch.getAttribute("aria-checked"), "false");
+    await privateAccessSwitch.click();
+    await page.getByRole("dialog").getByRole("button", { name: "已确认，启用" }).click();
+    await page.waitForSelector('#feishu-private[aria-checked="true"]');
+    assert(await page.locator("#feishu-pairing").isHidden());
+    assert.match(await page.locator("#feishu-task-instructions").innerText(), /机器人私聊发送「发任务」/);
     await page.locator("#feishu-workspace-name").fill("手机选的工作区");
     await page.locator("#feishu-workspace-cwd").fill(home);
     await page.getByRole("button", { name: "添加工作区" }).click();
@@ -1573,7 +1588,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       globalThis.restoreConnectionSmokeHandler();
     });
   }
-  console.log("PASS Feishu credentials, connection switch, inline errors and workspace setup");
+  console.log("PASS Feishu credentials, connection switch, private access and workspace setup");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

@@ -52,6 +52,7 @@ else {
         ["feishuConnect", input => feishu.connect(input)],
         ["feishuDisconnect", () => feishu.disconnect()],
         ["feishuPair", () => feishu.pair()],
+        ["feishuPrivateAccess", input => feishu.setPrivateAccess(input)],
         ["feishuSaveWorkspace", input => feishu.updateWorkspace(input)],
         ["feishuDeleteWorkspace", input => feishu.updateWorkspace(input, true)],
       ]);

@@ -21,7 +21,8 @@ export function privateText(event) {
   if (!Number.isFinite(timestamp) || timestamp < Date.now() - lifetime) return null;
   try {
     const text = JSON.parse(message.content)?.text;
-    if (typeof text === "string" && text.trim()) return { owner, chat: message.chat_id, id: message.message_id, text: text.trim() };
+    if (typeof text === "string" && text.trim())
+      return { owner, chat: message.chat_id, id: message.message_id, text: text.trim(), timestamp };
   } catch { /* Malformed message content is not accepted. */ }
   return null;
 }
@@ -74,6 +75,7 @@ export class FeishuConnection {
     const { appId, appSecret, owner, deliveries } = this.settings;
     return {
       appId: appId || "", hasSecret: Boolean(appSecret), bound: Boolean(owner),
+      privateAccess: this.settings.privateAccessSince > 0,
       enabled: this.settings.enabled === true,
       phase: this.phase, problem: this.problem, pending: deliveries.filter(item => !item.doneAt).length,
       code: this.pairing?.until > Date.now() ? this.pairing.code : "",
@@ -103,7 +105,7 @@ export class FeishuConnection {
       const secret = supplied || this.decrypt(this.settings.appSecret);
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, deliveries: [] }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, deliveries: [] }),
       };
       await this.open(settings, secret, true);
       return this.status();
@@ -193,7 +195,21 @@ export class FeishuConnection {
   pair() {
     return this.queue(async () => {
       if (this.phase !== "connected") throw new Error("请先连接飞书。");
+      if (this.settings.privateAccessSince > 0) throw new Error("仅本人模式已开启，可直接通过私聊发任务。");
       this.pairing = { code: `绑定 ${randomBytes(6).toString("hex")}`, until: Date.now() + 5 * 60 * 1000 };
+      return this.status();
+    });
+  }
+
+  setPrivateAccess(input = {}) {
+    return this.queue(async () => {
+      if (this.phase !== "connected") throw new Error("请先连接飞书。");
+      if (input.appId !== this.settings.appId || typeof input.enabled !== "boolean")
+        throw new Error("飞书应用配置已变化，请刷新后再试。");
+      if (input.enabled !== (this.settings.privateAccessSince > 0)) {
+        await this.save({ ...this.settings, privateAccessSince: input.enabled ? Date.now() : undefined });
+        this.pairing = null;
+      }
       return this.status();
     });
   }
@@ -213,15 +229,19 @@ export class FeishuConnection {
     if (!this.transport || this.generation !== generation) return;
     const message = privateText(event);
     if (!message) return;
-    const { owner, chat, id, text } = message;
+    const { owner, chat, id, text, timestamp } = message;
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
       await this.save({ ...this.settings, owner, chat, deliveries: sameChat ? this.settings.deliveries : [] });
       this.pairing = null;
       return;
     }
+    const { privateAccessSince } = this.settings;
+    if (privateAccessSince > 0 && text === "发任务" && !this.settings.owner && timestamp >= privateAccessSince) {
+      await this.save({ ...this.settings, owner, chat });
+    }
     if (owner !== this.settings.owner || chat !== this.settings.chat || text.startsWith("绑定 ")) return;
-    if (text.trim() === "发任务") {
+    if (text === "发任务") {
       const workspaces = await this.desk.feishuWorkspaces();
       const uuid = createHash("sha256").update(`task-card:${id}`).digest("hex").slice(0, 40);
       try {
@@ -232,6 +252,7 @@ export class FeishuConnection {
       }
       return;
     }
+    if (privateAccessSince > 0) return;
     if (this.settings.deliveries.some(item => item.id === id)) return;
     if (this.settings.deliveries.filter(item => !item.doneAt).length >= 50) {
       this.problem = "待回复的飞书消息已满，请在任务完成后重发。";

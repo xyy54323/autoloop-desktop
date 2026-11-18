@@ -143,7 +143,7 @@ try {
   const notification = (id, text, options = {}) => ({
     sender: { sender_type: options.senderType || "user", sender_id: { open_id: options.owner || "ou_example" } },
     message: { chat_type: options.chatType || "p2p", chat_id: options.chat || "oc_example", message_type: "text",
-      message_id: `om_${id}`, content: JSON.stringify({ text }), create_time: String(Date.now()) },
+      message_id: `om_${id}`, content: JSON.stringify({ text }), create_time: String(options.timestamp ?? Date.now()) },
   });
   await client.onMessage(notification("unbound", "连接前的消息"));
   const { code } = await feishu.pair();
@@ -206,8 +206,28 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await feishu.updateWorkspace({ name: "其他工作区", cwd: home });
   const { workspaces } = await feishu.updateWorkspace({ name: "选中的工作区", cwd: workPath });
   const chosen = workspaces.find(workspace => workspace.cwd === workPath);
+  await feishu.setPrivateAccess({ appId, enabled: true });
+  const privateApp = "cli_privatefixture";
+  assert.equal((await feishu.connect({ appId: privateApp, appSecret })).privateAccess, false);
+  await assert.rejects(() => feishu.setPrivateAccess({ appId, enabled: true }), /已变化/);
+  const beforePrivateAccess = Date.now() - 1000;
+  await feishu.setPrivateAccess({ appId: privateApp, enabled: true });
+  await assert.rejects(() => feishu.pair(), /仅本人模式/);
+  await client.onMessage(notification("stale", "发任务", { timestamp: beforePrivateAccess }));
+  await client.onMessage(notification("group", "发任务", { chatType: "group" }));
+  await client.onMessage(notification("botText", "发任务", { senderType: "app" }));
+  await client.onMessage(notification("plainText", "帮我整理文件"));
+  assert.equal((await feishu.status()).bound, false);
+  assert.equal((await feishu.status()).pending, 0);
+  assert(!replies.some(item => item.card));
   await client.onMessage(notification("openTaskCard", "发任务"));
   const taskForm = replies.find(item => item.id === "om_openTaskCard").card;
+  assert.equal((await feishu.status()).bound, true);
+  await client.onMessage(notification("otherOwner", "发任务", { owner: "ou_outsider" }));
+  await client.onMessage(notification("otherDirectChat", "发任务", { chat: "oc_outsider" }));
+  await client.onMessage(notification("plainTextAfterActivation", "帮我整理文件"));
+  assert.equal(replies.filter(item => item.card).length, 1);
+  assert.equal((await feishu.status()).pending, 0);
   assert.equal(taskForm.schema, "2.0");
   assert(!JSON.stringify(taskForm).includes(workPath), "private paths must not be sent to Feishu");
   const [select, , button] = taskForm.body.elements[0].elements;
@@ -228,7 +248,12 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.match(results[0].card.body.elements[0].text.content, /卡片工作区验证/);
   assert.equal(results[0].card.body.elements[2].text.content, "选中的 工作区｜手机任务验收");
   assert.equal((await feishu.status()).pending, 0);
-  console.log("PASS Feishu task form → bound owner and chosen workspace → dispatcher → LangGraph → one result card in original chat");
+  feishu.close();
+  feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
+  await feishu.startSaved();
+  assert.equal((await feishu.status()).privateAccess, true);
+  assert.equal((await feishu.status()).bound, true);
+  console.log("PASS private Feishu command without a pairing code → chosen workspace → dispatcher → LangGraph → one result card in original chat, persisted on restart");
 
   await feishu.disconnect();
   assert.equal((await feishu.status()).enabled, false);
