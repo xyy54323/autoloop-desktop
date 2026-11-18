@@ -7,31 +7,46 @@ import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
 import { resultCard, statusCard, taskCard } from "./feishu-cards.mjs";
 import { chooseFeishuAction, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
+import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
+import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
+import { recognizeFeishuImages } from "./feishu-vision.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
 const finished = new Set(["done", "nothing", "failed", "cancelled"]);
 const cardToast = (type, content) => ({ toast: { type, content } });
 
-export function privateText(event) {
+export function privateMessage(event) {
   const { sender, message } = event || {};
   const owner = sender?.sender_id?.open_id;
-  if (sender?.sender_type !== "user" || message?.chat_type !== "p2p" || message.message_type !== "text") return null;
+  if (sender?.sender_type !== "user" || message?.chat_type !== "p2p" || !["text", "image", "post"].includes(message.message_type)) return null;
   if (!/^ou_[a-zA-Z0-9_-]{1,100}$/.test(owner || "") || !/^oc_[a-zA-Z0-9_-]{1,100}$/.test(message.chat_id || "") ||
       !/^om_[a-zA-Z0-9_-]{1,100}$/.test(message.message_id || "")) return null;
   const timestamp = Number(message.create_time);
   if (!Number.isFinite(timestamp) || timestamp < Date.now() - lifetime) return null;
   try {
-    const text = JSON.parse(message.content)?.text;
-    if (typeof text === "string" && text.trim())
-      return { owner, chat: message.chat_id, id: message.message_id, text: text.trim(), timestamp };
+    const content = JSON.parse(message.content);
+    let text = typeof content?.text === "string" ? content.text.trim() : "";
+    let keys = message.message_type === "image" ? [content?.image_key] : [];
+    if (message.message_type === "post") {
+      const localized = Array.isArray(content?.content) ? content : Object.values(content || {}).find(value => Array.isArray(value?.content));
+      const rows = localized?.content || [];
+      text = [localized?.title, ...rows.filter(Array.isArray).map(row =>
+        row.filter(item => item?.tag === "text" || item?.tag === "a").map(item => item.text).join(""))].filter(Boolean).join("\n").trim();
+      keys = rows.filter(Array.isArray).flat().filter(item => item?.tag === "img").map(item => item.image_key);
+    }
+    const images = [...new Set(keys.filter(validImageKey))].slice(0, 3).map(key => ({ id: message.message_id, key }));
+    if (text || images.length)
+      return { owner, chat: message.chat_id, id: message.message_id, text, images, parent: message.parent_id, timestamp };
   } catch { /* Malformed message content is not accepted. */ }
   return null;
 }
 
 export class FeishuConnection {
-  constructor({ desk, secureStorage, createTransport }) {
+  constructor({ desk, secureStorage, createTransport, capture, recognize = recognizeFeishuImages }) {
     this.desk = desk;
     this.secureStorage = secureStorage;
+    this.capture = capture;
+    this.recognize = recognize;
     this.createTransport = createTransport ?? (async options => (await import("./feishu-transport.mjs")).feishuTransport(options));
     this.file = path.join(desk.home, "desk", "feishu.json");
     this.operations = Promise.resolve();
@@ -106,7 +121,7 @@ export class FeishuConnection {
       const secret = supplied || this.decrypt(this.settings.appSecret);
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [] }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], lastImages: null, windowChoices: null }),
       };
       if (input.personalApp === true && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
@@ -230,12 +245,12 @@ export class FeishuConnection {
 
   async receive(event, generation) {
     if (!this.transport || this.generation !== generation) return;
-    const message = privateText(event);
+    const message = privateMessage(event);
     if (!message) return;
     const { owner, chat, id, text, timestamp } = message;
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
-      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [] }) });
+      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], lastImages: null, windowChoices: null }) });
       this.pairing = null;
       return;
     }
@@ -262,8 +277,22 @@ export class FeishuConnection {
     }
     const now = Date.now();
     const deliveries = this.settings.deliveries.filter(item => !item.doneAt || now - item.doneAt < lifetime);
-    deliveries.push({ id, text: text.slice(0, 4000), uuid: randomUUID(), at: now, ...(privateAccessSince > 0 && { direct: true }) });
-    await this.save({ ...this.settings, deliveries });
+    let lastImages = this.settings.lastImages;
+    let images = message.images;
+    const wantsCapture = !images.length && captureRequested(text);
+    if (images.length) lastImages = { id, images, at: now, used: Boolean(text) };
+    else if (!wantsCapture && lastImages && now - lastImages.at < 20 * 60 * 1000 &&
+      (message.parent === lastImages.id || /(?:这张|这幅|上一张|刚发的|上面的).{0,5}(?:图|照片)|(?:图片|截图|照片)(?:里|中|上)|看图/u.test(text) ||
+        (!lastImages.used && now - lastImages.at < 90000))) {
+      images = lastImages.images;
+      lastImages = { ...lastImages, used: true };
+    }
+    deliveries.push({
+      id, text: text.slice(0, 4000), uuid: randomUUID(), at: now,
+      ...((privateAccessSince > 0 || images.length || wantsCapture) && { direct: true }),
+      ...(images.length && { images }), ...(wantsCapture && { wantsCapture: true }),
+    });
+    await this.save({ ...this.settings, deliveries, lastImages });
     this.pollSoon();
   }
 
@@ -335,7 +364,7 @@ export class FeishuConnection {
     const { generation } = this;
     const conversation = this.settings.conversation || [];
     this.planning = true;
-    void chooseFeishuAction({ desk: this.desk, message: item.text, conversation })
+    void this.prepareMessage(item, conversation, this.transport)
       .catch(() => ({ response: "调度 Agent 暂时无法回复，请稍后重试或查看本机 Agent 设置。" }))
       .then(plan => this.queue(async () => {
         if (generation !== this.generation) return;
@@ -351,10 +380,12 @@ export class FeishuConnection {
         current.planned = true;
         current.plannedAt = Date.now();
         if (plan.response) current.response = plan.response;
-        const response = plan.response || `已派发 ${current.task}，工作区 ${current.workspace.name}，工作流 ${current.workflow.name}。`;
+        if (plan.imageKey) current.imageKey = plan.imageKey;
+        const response = plan.response || (plan.imageKey ? "已发送截图。" :
+          `已派发 ${current.task}，工作区 ${current.workspace.name}，工作流 ${current.workflow.name}。`);
         await this.save({ ...this.settings, deliveries, conversation: [
-          ...conversation, { role: "user", text: item.text }, { role: "assistant", text: response },
-        ].slice(-12) });
+          ...conversation, { role: "user", text: item.text || "发送了一张图片" }, { role: "assistant", text: response },
+        ].slice(-12), ...(Object.hasOwn(plan, "windowChoices") && { windowChoices: plan.windowChoices }) });
       }))
       .catch(() => { this.problem = "飞书对话暂时无法处理，稍后重试。"; })
       .finally(() => {
@@ -363,10 +394,60 @@ export class FeishuConnection {
       });
   }
 
+  async prepareMessage(item, conversation, transport) {
+    if (item.wantsCapture) {
+      let command = screenshotCommand(item.text);
+      if (!command) {
+        const plan = await chooseFeishuAction({ desk: this.desk, message: item.text, conversation, canCapture: true });
+        if (plan.screenshot?.target === "window" && plan.screenshot.window &&
+          item.text.toLowerCase().includes(plan.screenshot.window.toLowerCase())) command = plan.screenshot;
+        else return { response: "请说明窗口名，或发「截主屏」。" };
+      }
+      return this.captureReply(command, transport);
+    }
+    let imageNotes;
+    if (item.images?.length) {
+      try { imageNotes = await this.recognize(this.desk, transport, item.images, item.text); }
+      catch (error) {
+        const described = ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_IMAGE", "DSH_IMAGE_MODEL"].includes(error.code);
+        return { response: described ? error.message : "图片暂时无法读取或识别，请重发图片。" };
+      }
+      if (!item.text) return { response: imageNotes };
+    }
+    return chooseFeishuAction({ desk: this.desk, message: item.text, conversation, imageNotes });
+  }
+
+  async captureReply(command, transport) {
+    if (!this.capture) return { response: "当前 Autoloop 无法使用桌面截图。" };
+    try {
+      let bytes;
+      if (command.target === "screen") bytes = await this.capture.primary();
+      else if (command.index !== undefined) {
+        const choices = this.settings.windowChoices;
+        const selected = choices && Date.now() - choices.at < 5 * 60 * 1000 && choices.items[command.index - 1];
+        if (!selected) return { response: "这个窗口选项已失效，请重新发送截图请求。", windowChoices: null };
+        bytes = await this.capture.window(selected);
+      } else {
+        const items = await this.capture.windows(command.window);
+        if (!items.length) return { response: `找不到窗口「${command.window}」，请确认窗口已打开。`, windowChoices: null };
+        if (items.length > 1) return {
+          response: `找到多个窗口，请回复「截窗口 1」这样的编号。\n${items.map((item, index) => `${index + 1}. ${item.name}`).join("\n")}`,
+          windowChoices: { at: Date.now(), items },
+        };
+        bytes = await this.capture.window(items[0]);
+      }
+      return { imageKey: await transport.uploadImage(bytes), windowChoices: null };
+    } catch (error) {
+      const described = ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_IMAGE"].includes(error.code);
+      return { response: described ? error.message : "截图或发送失败。请确认电脑已解锁、窗口仍打开，然后重试。", windowChoices: null };
+    }
+  }
+
   async showTaskStatus(transport, item, status, summary = "") {
     if (item.cardStatus === status && item.cardSummary === summary) return;
     const card = statusCard({
       task: item.task.slice(0, 180), workspace: item.workspace.name, workflow: item.workflow.name, status, summary,
+      imageKeys: item.imageKeys,
     });
     if (item.cardId) await transport.updateCard(item.cardId, card);
     else {
@@ -393,8 +474,9 @@ export class FeishuConnection {
     for (const item of batch) {
       if (transport !== this.transport) return;
       try {
-        if (item.response) {
-          await transport.reply(item.id, item.response, item.uuid);
+        if (item.response || item.imageKey) {
+          if (item.imageKey) await transport.replyImage(item.id, item.imageKey, item.uuid);
+          else await transport.reply(item.id, item.response, item.uuid);
           item.doneAt = Date.now();
           changed = true;
           this.problem = "";
@@ -456,8 +538,19 @@ export class FeishuConnection {
           continue;
         }
         if (!reply) continue;
-        const summary = Array.from(reply).slice(0, 4000).join("");
-        if (item.direct) await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary);
+        let summary = Array.from(reply).slice(0, 4000).join("");
+        if (item.direct) {
+          if (success && !item.resultMedia && this.transport.uploadImage) {
+            const matching = flows?.filter(flow => result.runs?.some(run => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run)) || [];
+            item.resultMedia = await this.collectResultImages(transport, item, matching, summary);
+            changed = true;
+          }
+          if (item.resultMedia) {
+            item.imageKeys = item.resultMedia.keys;
+            summary = item.resultMedia.text;
+          }
+          await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary);
+        }
         else if (item.workspace) await transport.sendCard(this.settings.chat, resultCard({
           workspace: item.workspace.name, summary, success, workflows, runs: (result.runs || []).map(run => run.run),
         }), item.uuid);
@@ -470,5 +563,30 @@ export class FeishuConnection {
       }
     }
     if (changed) await this.save({ ...this.settings, deliveries });
+  }
+
+  async collectResultImages(transport, item, matching, text) {
+    const files = [];
+    const summary = text.replace(/!\[[^\]\n]*\]\((?:<([^>\n]+)>|([^)\n]+))\)/g, (full, quoted, bare) => {
+      const file = (quoted || bare).trim();
+      if (/^(?:https?:\/\/|img_)/i.test(file)) return full;
+      files.push(file);
+      return "";
+    }).trim();
+    for (const flow of matching) {
+      const { state } = await this.desk.platform.runDetail({ id: flow.id }).catch(() => ({}));
+      if (Array.isArray(state?.images)) files.push(...state.images.slice(0, 3));
+    }
+    const keys = [];
+    const errors = new Set();
+    for (const file of [...new Set(files)].slice(0, 3)) {
+      try {
+        const { bytes } = await readWorkspaceImage(item.workspace.cwd, file);
+        keys.push(await transport.uploadImage(bytes));
+      } catch (error) {
+        errors.add(error.code === "FEISHU_RESOURCE_PERMISSION" ? error.message : "有结果图片无法读取或发送。");
+      }
+    }
+    return { keys, text: [summary, ...errors].filter(Boolean).join("\n\n") || "任务已完成。" };
   }
 }

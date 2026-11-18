@@ -6,6 +6,8 @@ const {
   Menu,
   shell,
   safeStorage,
+  desktopCapturer,
+  screen,
 } = require("electron");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -46,7 +48,8 @@ else {
         await startInstalledRuntime(service);
       }
       const { FeishuConnection } = await import("../backend/feishu.mjs");
-      const feishu = new FeishuConnection({ desk: service, secureStorage: safeStorage });
+      const { createDesktopCapture } = await import("../backend/desktop-capture.mjs");
+      const feishu = new FeishuConnection({ desk: service, secureStorage: safeStorage, capture: createDesktopCapture({ desktopCapturer, screen }) });
       const feishuActions = new Map([
         ["feishuStatus", () => feishu.status()],
         ["feishuConnect", input => feishu.connect(input)],

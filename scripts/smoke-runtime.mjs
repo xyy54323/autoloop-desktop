@@ -121,7 +121,8 @@ try {
     encryptString: value => Buffer.from(value).reverse(),
     decryptString: value => Buffer.from(value).reverse().toString(),
   };
-  let client; const replies = [], updates = [];
+  const fixtureImage = Buffer.from("89504e470d0a1a0a", "hex");
+  let client; const replies = [], updates = [], recognized = [], screenshots = [];
   const createTransport = options => {
     client = options;
     return {
@@ -134,9 +135,34 @@ try {
         return { message_id: messageId };
       },
       updateCard: async (messageId, card) => updates.push({ messageId, card }),
+      uploadImage: async bytes => {
+        assert.deepEqual(bytes, fixtureImage);
+        return "img_uploaded";
+      },
+      replyImage: async (id, key) => replies.push({ id, key }),
     };
   };
-  feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
+  const feishuOptions = {
+    desk, secureStorage: credentials, createTransport,
+    recognize: async (_desk, _transport, images, text) => {
+      recognized.push({ images, text });
+      return "图片中有一个红色正方形";
+    },
+    capture: {
+      windows: async name => [
+        { id: "window:1:0", name: name + " 1" }, { id: "window:2:0", name: name + " 2" },
+      ],
+      window: async window => {
+        screenshots.push(window.id);
+        return fixtureImage;
+      },
+      primary: async () => {
+        screenshots.push("primary");
+        return fixtureImage;
+      },
+    },
+  };
+  feishu = new FeishuConnection(feishuOptions);
   const appId = "cli_integrationfixture", appSecret = "integration_fixture_secret";
   const connected = await feishu.connect({ appId, appSecret });
   assert.equal(connected.phase, "connected");
@@ -146,8 +172,8 @@ try {
   assert((await desk.snapshot()).eventSources.some(source => source.id === feishuSource && source.name === "飞书"));
   const notification = (id, text, options = {}) => ({
     sender: { sender_type: options.senderType || "user", sender_id: { open_id: options.owner || "ou_example" } },
-    message: { chat_type: options.chatType || "p2p", chat_id: options.chat || "oc_example", message_type: "text",
-      message_id: `om_${id}`, content: JSON.stringify({ text }), create_time: String(options.timestamp ?? Date.now()) },
+    message: { chat_type: options.chatType || "p2p", chat_id: options.chat || "oc_example", message_type: options.type || "text",
+      message_id: `om_${id}`, content: JSON.stringify(options.content || { text }), create_time: String(options.timestamp ?? Date.now()) },
   });
   await client.onMessage(notification("unbound", "连接前的消息"));
   const { code } = await feishu.pair();
@@ -180,7 +206,7 @@ try {
   assert.deepEqual(replies, []);
   assert.equal((await feishu.status()).pending, 1);
   feishu.close();
-  feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
+  feishu = new FeishuConnection(feishuOptions);
   await feishu.startSaved();
   assert.equal((await feishu.status()).bound, true);
   await desk.answer({ id: needsApproval.state.cards.find(card => card.title === "是否回复飞书？").id, choice: 0 });
@@ -193,8 +219,8 @@ try {
 
   const cardFlow = createWorkflow("", "code");
   cardFlow.name = "卡片工作区验证";
-  cardFlow.fields.push({ name: "events", type: "list", default: [], reducer: "replace" });
-  cardFlow.nodes[0].code = 'from pathlib import Path\nreturn {"output": Path.cwd().name + "｜" + state["events"][0]["detail"]}';
+  cardFlow.fields.push({ name: "events", type: "list", default: [], reducer: "replace" }, { name: "images", type: "list", default: [], reducer: "replace" });
+  cardFlow.nodes[0].code = 'from pathlib import Path\nreturn {"output": Path.cwd().name + "｜" + state["events"][0]["detail"], "images": ["picture.png"]}';
   await desk.saveWorkflow({ workflow: cardFlow, publish: true });
   const routerFixture = path.join(home, "router.mjs");
   await desk.platform.update(null, settings => {
@@ -205,6 +231,7 @@ try {
   });
   const workPath = path.join(home, "选中的 工作区");
   await mkdir(workPath);
+  await writeFile(path.join(workPath, "picture.png"), fixtureImage);
   await feishu.updateWorkspace({ name: "其他工作区", cwd: home });
   const { workspaces } = await feishu.updateWorkspace({ name: "选中的工作区", cwd: workPath });
   const chosen = workspaces.find(workspace => workspace.cwd === workPath);
@@ -260,16 +287,38 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.match(sent[0].card.elements[0].text.content, /选中的工作区.*卡片工作区验证/s);
   assert(!JSON.stringify(finishedCard.card).includes(workPath), "private paths must not be sent to Feishu");
   assert.deepEqual(finishedCard.card.elements[2], { tag: "markdown", content: "选中的 工作区｜手机任务验收" });
+  assert.equal(finishedCard.card.elements[3].img_key, "img_uploaded");
   const directRun = (await desk.snapshot()).state.runs.find(run => run.rule === chosen.ruleName);
   assert.equal(directRun.events[0].summary, "选中的工作区");
   await until(() => feishu.status(), status => status.pending === 0, "飞书结果已保存");
   assert(!replies.some(item => ["om_otherOwner", "om_otherDirectChat"].includes(item.id)));
+
+  const image = { type: "image", content: { image_key: "img_fixture" } };
+  await client.onMessage(notification("foreignImage", "", { ...image, owner: "ou_outsider" }));
+  await client.onMessage(notification("foreignCapture", "截主屏", { chat: "oc_outsider" }));
+  await client.onMessage(notification("photo", "", image));
+  await until(async () => replies.find(item => item.id === "om_photo"), Boolean, "飞书图片送去识别并回复");
+  assert.deepEqual(recognized, [{ text: "", images: [{ id: "om_photo", key: "img_fixture" }] }]);
+  assert.equal(replies.find(item => item.id === "om_photo").text, "图片中有一个红色正方形");
+  await client.onMessage(notification("captureWindow", "截一下 Autoloop 窗口"));
+  await until(async () => replies.find(item => item.id === "om_captureWindow"), Boolean, "多个窗口要求选择");
+  assert.match(replies.find(item => item.id === "om_captureWindow").text, /1\. Autoloop 1\n2\. Autoloop 2/);
+  assert.deepEqual(screenshots, []);
+  await client.onMessage(notification("chooseWindow", "截窗口 2"));
+  await until(async () => replies.find(item => item.id === "om_chooseWindow"), Boolean, "飞书回复选择的窗口图片");
+  await client.onMessage(notification("captureScreen", "截主屏"));
+  await until(async () => replies.find(item => item.id === "om_captureScreen"), Boolean, "飞书回复主屏图片");
+  assert.deepEqual(screenshots, ["window:2:0", "primary"]);
+  assert.equal(replies.find(item => item.id === "om_chooseWindow").key, "img_uploaded");
+  assert.equal(replies.find(item => item.id === "om_captureScreen").key, "img_uploaded");
+
   feishu.close();
-  feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
+  feishu = new FeishuConnection(feishuOptions);
   await feishu.startSaved();
   assert.equal((await feishu.status()).privateAccess, true);
   assert.equal((await feishu.status()).bound, true);
   console.log("PASS private Feishu chat → workspace clarification and setup → worker and LangGraph → in-place status card update");
+  console.log("PASS Feishu image recognition, selected window and primary screen replies, and result card images");
 
   await feishu.disconnect();
   assert.equal((await feishu.status()).enabled, false);

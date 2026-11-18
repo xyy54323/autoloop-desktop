@@ -85,3 +85,46 @@ test("Feishu access policy rejection includes its safe request ID", async t => {
     return true;
   });
 });
+
+test("Feishu downloads image attachments, uploads results and replies with the returned image key", async t => {
+  const bytes = Buffer.from("89504e470d0a1a0a", "hex");
+  const transport = feishuTransport({
+    appId: "cli_fixture", appSecret: secret, onMessage() {}, onState() {},
+    async fetchImpl(url, options) {
+      if (url.includes("/oauth/")) return Response.json({ access_token: "token", expires_in: 7200 });
+      assert.equal(options.headers.Authorization, "Bearer token");
+      if (url.endsWith("/om_in/resources/img_attachment?type=image")) {
+        assert.equal(options.method, "GET");
+        return new Response(bytes, { headers: { "content-type": "application/octet-stream" } });
+      }
+      if (url.endsWith("/im/v1/images")) {
+        assert.equal(options.body.get("image_type"), "message");
+        assert.equal(options.headers["Content-Type"], undefined);
+        assert.deepEqual(Buffer.from(await options.body.get("image").arrayBuffer()), bytes);
+        return Response.json({ code: 0, data: { image_key: "img_uploaded" } });
+      }
+      assert(url.endsWith("/om_in/reply"));
+      assert.deepEqual(JSON.parse(options.body), {
+        msg_type: "image", content: JSON.stringify({ image_key: "img_uploaded" }), uuid: "uuid-image",
+      });
+      return Response.json({ code: 0, data: { message_id: "om_out" } });
+    },
+  });
+  t.after(() => transport.close());
+  assert.deepEqual(await transport.downloadImage("om_in", "img_attachment"), { bytes, type: "image/png" });
+  const key = await transport.uploadImage(bytes);
+  assert.equal((await transport.replyImage("om_in", key, "uuid-image")).message_id, "om_out");
+  assert.equal(statusCard({ task: "画图", workspace: "测试", workflow: "绘图", status: "已完成", imageKeys: [key] }).elements[1].img_key, key);
+});
+
+test("Feishu reports separate grant requirements for downloading and uploading", async t => {
+  const transport = feishuTransport({
+    appId: "cli_fixture", appSecret: secret, onMessage() {}, onState() {},
+    fetchImpl: async url => url.includes("/oauth/")
+      ? Response.json({ access_token: "token", expires_in: 7200 })
+      : Response.json({ code: 99991672, msg: secret }, { status: 400 }),
+  });
+  t.after(() => transport.close());
+  await assert.rejects(transport.downloadImage("om_in", "img_attachment"), /im:message:readonly/);
+  await assert.rejects(transport.uploadImage(Buffer.from("89504e470d0a1a0a", "hex")), /im:resource/);
+});

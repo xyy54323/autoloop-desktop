@@ -1,7 +1,10 @@
 import { EventDispatcher, Domain, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
+import { boundedImage, imageType, validImageKey } from "./feishu-media.mjs";
 
 const endpoint = "https://open.feishu.cn/open-apis";
 const authEndpoint = "https://accounts.feishu.cn/oauth/v3/token";
+const uploadScope = "im:resource";
+const downloadScope = "im:message:readonly";
 const authErrors = new Map([
   [10003, "飞书拒绝了凭据参数，请核对 App ID 和 App Secret 是否来自同一个自建应用"],
   [10005, "飞书未授权此 App ID，请核对应用和所属组织"],
@@ -25,27 +28,35 @@ function networkError(error) {
 export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onState, fetchImpl = globalThis.fetch }) {
   let token;
   let tokenExpires = 0;
-  async function request(url, data, authorization, method = "POST") {
+  async function exchange(url, data, authorization, method) {
     const oauth = url === authEndpoint;
-    let response;
+    const multipart = data instanceof FormData;
     try {
-      response = await fetchImpl(url, {
+      return await fetchImpl(url, {
         method,
         headers: {
-          "Content-Type": oauth ? "application/x-www-form-urlencoded" : "application/json",
+          ...(data !== undefined && !multipart && { "Content-Type": oauth ? "application/x-www-form-urlencoded" : "application/json" }),
           ...(authorization && { Authorization: `Bearer ${authorization}` }),
         },
-        body: oauth ? new URLSearchParams(data) : JSON.stringify(data),
+        body: oauth ? new URLSearchParams(data) : multipart ? data : JSON.stringify(data),
         redirect: "error",
         signal: AbortSignal.timeout(10000),
       });
     } catch (error) {
       throw networkError(error);
     }
+  }
+  async function readResult(response, oauth = false, scope) {
     const result = await response.json().catch(() => null);
     const success = result && (result.code === 0 || (oauth && result.code === undefined && !result.error));
     if (!response.ok || !success) {
       const code = result?.code;
+      if (scope && (code === 99991672 || code === 99991663)) {
+        const label = scope === uploadScope ? "获取与上传图片或文件资源" : "获取单聊、群组消息";
+        throw Object.assign(new Error(`请在飞书开发者后台为应用开通「${label}」（${scope}），并发布应用。`), {
+          code: "FEISHU_RESOURCE_PERMISSION",
+        });
+      }
       if (Number.isSafeInteger(code) && code !== 0) {
         if (code === 21001) {
           const logId = response.headers.get("x-tt-logid");
@@ -62,6 +73,9 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onS
       throw new Error("飞书接口返回了无法读取的响应。");
     }
     return result;
+  }
+  async function request(url, data, authorization, method = "POST", scope) {
+    return readResult(await exchange(url, data, authorization, method), url === authEndpoint, scope);
   }
   async function tokenForApp() {
     if (token && Date.now() < tokenExpires) return token;
@@ -108,6 +122,30 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onS
     },
     updateCard(messageId, card) {
       return send(`/im/v1/messages/${encodeURIComponent(messageId)}`, { content: JSON.stringify(card) }, "PATCH");
+    },
+    async downloadImage(messageId, key) {
+      if (!validImageKey(key)) throw new Error("飞书图片编号无效。");
+      const url = `${endpoint}/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=image`;
+      const response = await exchange(url, undefined, await tokenForApp(), "GET");
+      if (!response.ok || response.headers.get("content-type")?.includes("application/json")) {
+        await readResult(response, false, downloadScope);
+        throw new Error("飞书未返回图片。");
+      }
+      return boundedImage(response);
+    },
+    async uploadImage(bytes) {
+      const type = imageType(bytes);
+      const form = new FormData();
+      form.set("image_type", "message");
+      form.set("image", new Blob([bytes], { type }), `autoloop.${type.split("/")[1].replace("jpeg", "jpg")}`);
+      const result = await request(endpoint + "/im/v1/images", form, await tokenForApp(), "POST", uploadScope);
+      if (!validImageKey(result.data?.image_key)) throw new Error("飞书未返回上传图片的编号。");
+      return result.data.image_key;
+    },
+    replyImage(messageId, imageKey, uuid) {
+      return send(`/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
+        msg_type: "image", content: JSON.stringify({ image_key: imageKey }), uuid,
+      });
     },
   };
 }
