@@ -292,12 +292,14 @@ export class FeishuConnection {
     const id = context?.open_message_id;
     if (!this.transport || this.generation !== generation || !this.settings.owner ||
         operator?.open_id !== this.settings.owner || context?.open_chat_id !== this.settings.chat ||
-        !/^om_[a-zA-Z0-9_-]{1,100}$/.test(id || "") || kind !== "submit_task")
+        !/^om_[a-zA-Z0-9_-]{1,100}$/.test(id || ""))
       return cardToast("error", "请在已绑定的机器人私聊提交任务。");
     if (!Number.isSafeInteger(issuedAt) || issuedAt > Date.now() || Date.now() - issuedAt >= lifetime)
       return cardToast("error", "任务卡片已过期，请重新发送「发任务」。");
+    if (kind === "select_workspace" && action.tag === "select_static") return {};
+    if (kind !== "submit_task") return cardToast("error", "请点击「提交任务」。");
     if (this.settings.deliveries.some(item => item.id === id)) return cardToast("info", "这张卡片已提交。");
-    const workspaceId = action.form_value?.workspace;
+    const workspaceId = action.value.workspaceId ?? action.form_value?.workspace;
     const text = typeof action.form_value?.task === "string" ? action.form_value.task.trim() : "";
     if (typeof workspaceId !== "string" || !feishuWorkspaceId.test(workspaceId) || !text || Array.from(text).length > 1500)
       return cardToast("error", "请选择工作区并填写任务内容。");

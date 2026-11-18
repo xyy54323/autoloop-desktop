@@ -8,14 +8,23 @@ const card = (title, color, elements) => ({
 });
 
 export function taskCard(workspaces, issuedAt = Date.now()) {
+  const workspace = workspaces.length === 1 ? workspaces[0] : null;
+  const choice = workspace
+    ? paragraph(`工作区 · ${workspace.name}`)
+    : {
+      tag: "select_static", name: "workspace", required: true, width: "fill",
+      placeholder: plain("选择工作区"),
+      options: workspaces.map(item => ({ value: item.id, text: plain(item.name) })),
+      behaviors: [{ type: "callback", value: { action: "select_workspace", issuedAt } }],
+    };
+  const submission = { action: "submit_task", issuedAt, ...(workspace && { workspaceId: workspace.id }) };
   return card("发布任务", "blue", [{
     tag: "form", name: "task_form", elements: [
-      { tag: "select_static", name: "workspace", required: true, width: "fill",
-        placeholder: plain("选择工作区"), options: workspaces.map(item => ({ value: item.id, text: plain(item.name) })) },
+      choice,
       { tag: "input", name: "task", input_type: "multiline_text", required: true,
         max_length: 1500, width: "fill", placeholder: plain("写下任务和希望得到的结果") },
       { tag: "button", name: "submit_task", form_action_type: "submit", type: "primary",
-        text: plain("提交任务"), behaviors: [{ type: "callback", value: { action: "submit_task", issuedAt } }] },
+        text: plain("提交任务"), behaviors: [{ type: "callback", value: submission }] },
     ],
   }]);
 }

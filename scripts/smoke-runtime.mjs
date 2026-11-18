@@ -239,6 +239,10 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   };
   assert.equal((await client.onCardAction(action)).toast.type, "error");
   action.operator.open_id = "ou_example";
+  assert.deepEqual(await client.onCardAction({
+    ...action, action: { tag: "select_static", value: select.behaviors[0].value, option: chosen.id },
+  }), {});
+  assert.equal((await feishu.status()).pending, 0);
   assert.equal((await client.onCardAction(action)).toast.type, "success");
   assert.equal((await client.onCardAction(action)).toast.type, "info");
   const results = await until(async () => cards, value => value.length > 0, "手机任务结果卡片");
@@ -248,12 +252,28 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.match(results[0].card.body.elements[0].text.content, /卡片工作区验证/);
   assert.equal(results[0].card.body.elements[2].text.content, "选中的 工作区｜手机任务验收");
   assert.equal((await feishu.status()).pending, 0);
+
+  const other = workspaces.find(workspace => workspace.id !== chosen.id);
+  await feishu.updateWorkspace({ id: other.id }, true);
+  await client.onMessage(notification("openSingleWorkspace", "发任务"));
+  const singleCard = replies.find(item => item.id === "om_openSingleWorkspace").card;
+  const [fixedWorkspace, , singleSubmit] = singleCard.body.elements[0].elements;
+  assert.equal(fixedWorkspace.tag, "div");
+  assert.equal(fixedWorkspace.text.content, `工作区 · ${chosen.name}`);
+  const singleAction = {
+    ...action, context: { ...action.context, open_message_id: "om_single_workspace" },
+    action: { value: singleSubmit.behaviors[0].value, form_value: { task: "手机任务验收（单工作区）" } },
+  };
+  assert.equal((await client.onCardAction(singleAction)).toast.type, "success");
+  await until(async () => cards, value => value.length === 2, "单工作区任务结果卡片");
+  assert.equal(cards[1].card.body.elements[2].text.content, "选中的 工作区｜手机任务验收（单工作区）");
+  assert.equal((await feishu.status()).pending, 0);
   feishu.close();
   feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
   await feishu.startSaved();
   assert.equal((await feishu.status()).privateAccess, true);
   assert.equal((await feishu.status()).bound, true);
-  console.log("PASS private Feishu command without a pairing code → chosen workspace → dispatcher → LangGraph → one result card in original chat, persisted on restart");
+  console.log("PASS private Feishu task cards for one and multiple workspaces → dispatcher → LangGraph → result cards in original chat, persisted on restart");
 
   await feishu.disconnect();
   assert.equal((await feishu.status()).enabled, false);
