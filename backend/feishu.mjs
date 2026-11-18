@@ -10,6 +10,7 @@ import { chooseFeishuAction, resolveFeishuWorkspace } from "./feishu-dispatch.mj
 import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
 import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
 import { recognizeFeishuImages } from "./feishu-vision.mjs";
+import { isFeishuMessageId, sameApproval, syncFeishuApprovals } from "./feishu-approvals.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
 const finished = new Set(["done", "nothing", "failed", "cancelled"]);
@@ -52,6 +53,7 @@ export class FeishuConnection {
     this.operations = Promise.resolve();
     this.phase = "disconnected";
     this.problem = "";
+    this.approvalProblem = "";
     this.generation = 0;
     this.settings = { enabled: false, deliveries: [] };
     this.loaded = this.load();
@@ -93,7 +95,7 @@ export class FeishuConnection {
       appId: appId || "", hasSecret: Boolean(appSecret), bound: Boolean(owner),
       privateAccess: this.settings.privateAccessSince > 0,
       enabled: this.settings.enabled === true,
-      phase: this.phase, problem: this.problem, pending: deliveries.filter(item => !item.doneAt).length,
+      phase: this.phase, problem: this.problem || this.approvalProblem, pending: deliveries.filter(item => !item.doneAt).length,
       code: this.pairing?.until > Date.now() ? this.pairing.code : "",
       workspaces: this.settings.enabled ? await this.desk.feishuWorkspaces().catch(() => []) : [],
     };
@@ -121,7 +123,7 @@ export class FeishuConnection {
       const secret = supplied || this.decrypt(this.settings.appSecret);
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], lastImages: null, windowChoices: null }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null }),
       };
       if (input.personalApp === true && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
@@ -198,6 +200,7 @@ export class FeishuConnection {
     this.transport = null;
     this.sourceKey = null;
     this.pairing = null;
+    this.approvalProblem = "";
     this.phase = "disconnected";
   }
 
@@ -250,8 +253,9 @@ export class FeishuConnection {
     const { owner, chat, id, text, timestamp } = message;
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
-      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], lastImages: null, windowChoices: null }) });
+      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null }) });
       this.pairing = null;
+      this.pollSoon();
       return;
     }
     const { privateAccessSince } = this.settings;
@@ -297,6 +301,8 @@ export class FeishuConnection {
   }
 
   async cardAction(payload, generation) {
+    const event = payload?.event || payload;
+    const approval = event?.action?.value?.action === "answer_workflow_approval";
     let expired = false;
     let timer;
     const deadline = new Promise(resolve => {
@@ -306,22 +312,48 @@ export class FeishuConnection {
       }, 2200);
     });
     try {
-      return await Promise.race([deadline, this.queue(async () => {
+      const action = approval ? this.acceptApproval(event, generation, () => expired) : this.queue(async () => {
         if (expired) return cardToast("error", "调度繁忙，请重试。");
-        return this.acceptCard(payload?.event || payload, generation, () => expired);
-      }).catch(() => cardToast("error", "任务未提交，请在 Autoloop 检查工作区配置。"))]);
+        return this.acceptCard(event, generation, () => expired);
+      });
+      return await Promise.race([deadline, action.catch(() => cardToast("error", approval ?
+        "无法确认审核是否提交，请重试或查看 Autoloop 的「待确认」。" : "任务未提交，请在 Autoloop 检查工作区配置。"))]);
     } finally {
       clearTimeout(timer);
     }
   }
 
+  privateCardAction(event, generation) {
+    return Boolean(this.transport && this.generation === generation && this.settings.owner &&
+      event?.operator?.open_id === this.settings.owner && event?.context?.open_chat_id === this.settings.chat &&
+      isFeishuMessageId(event.context.open_message_id));
+  }
+
+  async acceptApproval(event, generation, expired) {
+    if (!this.privateCardAction(event, generation))
+      return cardToast("error", "请在已验证的机器人私聊中审核。");
+    const { approvalId, choice } = event.action.value;
+    if (!Number.isSafeInteger(approvalId) || approvalId < 1 || !Number.isInteger(choice) || choice < 0)
+      return cardToast("error", "审核选项无效。");
+    const delivery = this.settings.approvals?.[approvalId];
+    if (delivery?.messageId !== event.context.open_message_id)
+      return cardToast("info", "这张审核卡片已处理或已失效。");
+    const { cards } = await this.desk.request("/v1/state");
+    const card = cards.find(item => item.id === approvalId);
+    if (!sameApproval(card, delivery)) return cardToast("info", "这项审核已处理。");
+    if (choice >= card.options.length) return cardToast("error", "审核选项无效。");
+    if (expired() || !this.privateCardAction(event, generation))
+      return cardToast("info", "审核提交未确认，请重试。");
+    const result = await this.desk.answer({ id: approvalId, choice });
+    if (!result.changed) return cardToast("info", "这项审核已处理。");
+    return cardToast("success", "审核已提交。");
+  }
+
   async acceptCard(event, generation, expired) {
-    const { operator, context, action } = event || {};
+    const { context, action } = event || {};
     const { action: kind, issuedAt } = action?.value || {};
     const id = context?.open_message_id;
-    if (!this.transport || this.generation !== generation || !this.settings.owner ||
-        operator?.open_id !== this.settings.owner || context?.open_chat_id !== this.settings.chat ||
-        !/^om_[a-zA-Z0-9_-]{1,100}$/.test(id || ""))
+    if (!this.privateCardAction(event, generation))
       return cardToast("error", "请在已绑定的机器人私聊提交任务。");
     if (!Number.isSafeInteger(issuedAt) || issuedAt > Date.now() || Date.now() - issuedAt >= lifetime)
       return cardToast("error", "任务卡片已过期，请重新发送「发任务」。");
@@ -351,7 +383,8 @@ export class FeishuConnection {
   pollSoon() {
     if (this.phase !== "connected") return;
     this.planNextMessage();
-    if (this.polling || !this.settings.deliveries.some(item => !item.doneAt && (!item.direct || item.planned))) return;
+    const privateChat = this.settings.owner && this.settings.chat;
+    if (this.polling || (!privateChat && !this.settings.deliveries.some(item => !item.doneAt && (!item.direct || item.planned)))) return;
     this.polling = true;
     void this.queue(() => this.poll()).catch(() => { this.problem = "飞书消息处理暂时失败，稍后重试。"; })
       .finally(() => { this.polling = false; });
@@ -463,6 +496,19 @@ export class FeishuConnection {
     if (this.phase !== "connected") return;
     const transport = this.transport;
     const credential = { sourceKey: this.sourceKey };
+    if (this.settings.owner && this.settings.chat) {
+      try {
+        const { approvals, offset, failed } = await syncFeishuApprovals({
+          desk: this.desk, transport, settings: this.settings, offset: this.approvalOffset || 0,
+        });
+        if (transport !== this.transport) return;
+        this.approvalOffset = offset;
+        if (approvals) await this.save({ ...this.settings, approvals });
+        this.approvalProblem = failed ? "飞书审核卡片暂时无法发送或更新，稍后重试。" : "";
+      } catch {
+        this.approvalProblem = "暂时无法同步飞书审核卡片，稍后重试。";
+      }
+    }
     const deliveries = structuredClone(this.settings.deliveries);
     const pending = deliveries.filter(item => !item.doneAt && (!item.direct || item.planned));
     if (!pending.length) return;
@@ -533,7 +579,7 @@ export class FeishuConnection {
           flows ??= (await this.desk.platform.snapshot({ all: true })).runs;
           const flow = flows.find(entry => result.runs?.some(run => (entry.originAutoloopRun ?? entry.autoloopRun) === run.run));
           const status = flow?.state === "waiting" ? "待确认" : flow?.state === "running" ? "执行中" : "已派发";
-          await this.showTaskStatus(transport, item, status, status === "待确认" ? "请在 Autoloop 的「待确认」查看。" : "");
+          await this.showTaskStatus(transport, item, status, status === "待确认" ? "等待处理工作流审核。" : "");
           changed = true;
           continue;
         }

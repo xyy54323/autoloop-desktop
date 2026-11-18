@@ -4,12 +4,13 @@ import { replaceFile } from "../shared/atomic-file.mjs";
 import { readFile, writeFile, appendFile, mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID, createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { executeAgent } from "./agent-call.mjs";
 import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
 import { externalEvents } from "../shared/task-events.mjs";
 import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
+import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -153,8 +154,10 @@ export async function runFlow(options, hooks = {}) {
     if (finalEvent.type === "graph_waiting") {
       run.status = "waiting"; run.interrupt = finalEvent.interrupt; run.summary = "等待人工确认"; await save();
       const question = run.interrupt;
-      const key = `flow-${createHash("sha256").update(`${session}:${question.id}`).digest("hex").slice(0, 48)}`;
-      return finish(receipt(run.summary, { title: question.title, text: question.text || "请选择此步骤的处理方式。", options: question.options, key }));
+      return finish(receipt(run.summary, {
+        title: question.title, text: question.text || "请选择此步骤的处理方式。", options: question.options,
+        ...workflowApprovalIdentity(session, question.id),
+      }));
     }
     run.status = "done"; run.node = ""; run.interrupt = null;
     run.summary = typeof run.state.output === "string" && run.state.output.trim() ? run.state.output : JSON.stringify(run.state, null, 2);

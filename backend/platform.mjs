@@ -251,10 +251,13 @@ export class Platform {
     return this.desk.taskAction({ name, action: "run" });
   }
   async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(entry.draft); }
+  async runRecord(id) {
+    if (!validId(id)) throw new Error("运行编号无效");
+    return JSON.parse(await readFile(path.join(this.directory, "runs", id, "run.json"), "utf8"));
+  }
   async runDetail(input) {
-    if (!validId(input.id)) throw new Error("运行编号无效");
+    const run = await this.runRecord(input.id);
     const dir = path.join(this.directory, "runs", input.id);
-    const run = JSON.parse(await readFile(path.join(dir, "run.json"), "utf8"));
     let source = "";
     const handle = await open(path.join(dir, "events.jsonl"), "r").catch(() => null);
     if (handle) { try { const { size } = await handle.stat(); const buffer = Buffer.alloc(Math.min(size, 1000000)); const { bytesRead } = await handle.read(buffer, 0, buffer.length, Math.max(0, size - buffer.length)); source = buffer.subarray(0, bytesRead).toString("utf8"); } finally { await handle.close(); } }

@@ -122,13 +122,20 @@ try {
     decryptString: value => Buffer.from(value).reverse().toString(),
   };
   const fixtureImage = Buffer.from("89504e470d0a1a0a", "hex");
-  let client; const replies = [], updates = [], recognized = [], screenshots = [];
+  let client; const replies = [], updates = [], recognized = [], screenshots = [], approvals = [];
   const createTransport = options => {
     client = options;
     return {
       verify: async () => {},
       start: async () => options.onState("connected"),
       close() {},
+      sendCard: async (chat, card, uuid) => {
+        assert.equal(chat, "oc_example");
+        assert.equal(card.header.title.content, "工作流待审核");
+        const messageId = `om_approval_${approvals.length + 1}`;
+        approvals.push({ card, messageId, uuid });
+        return { message_id: messageId };
+      },
       reply: async (id, text, _uuid, card) => {
         const messageId = `om_bot_${id}`;
         replies.push({ id, text, messageId, ...(card && { card }) });
@@ -189,7 +196,7 @@ try {
   const approvalFlow = createWorkflow("", "code");
   approvalFlow.name = "飞书接入验收";
   approvalFlow.fields.push({ name: "events", type: "list", default: [], reducer: "replace" }, { name: "approved", type: "boolean", default: false, reducer: "replace" });
-  approvalFlow.nodes[0].code = 'return {"output": state["events"][0]["detail"]}';
+  approvalFlow.nodes[0].code = 'return {"output": state["events"][0]["detail"] if state["events"] else state["input"]}';
   approvalFlow.nodes.push({ id: "review", name: "确认回复", type: "approval", question: "是否回复飞书？", options: ["回复", "停止"], outputField: "approved" });
   approvalFlow.edges = [{ id: "1", source: "__start__", target: "process" }, { id: "2", source: "process", target: "review" }, { id: "3", source: "review", target: "__end__" }];
   await desk.saveWorkflow({ workflow: approvalFlow, publish: true });
@@ -202,20 +209,52 @@ try {
   await client.onMessage(message);
   await client.onMessage(message);
   const needsApproval = await until(() => desk.snapshot(), value => value.state?.cards.some(card => card.title === "是否回复飞书？"), "飞书任务等待确认");
+  const nativeApproval = needsApproval.state.cards.find(card => card.title === "是否回复飞书？");
+  const sentApproval = await until(async () => approvals[0], Boolean, "飞书收到审核卡片");
   await feishu.operations;
   assert.deepEqual(replies, []);
   assert.equal((await feishu.status()).pending, 1);
+  assert.deepEqual(sentApproval.card.body.elements.filter(item => item.tag === "button").map(item => item.text.content), ["回复", "停止"]);
+  assert.equal(sentApproval.card.body.elements[1].text.content, "消息接入验收通过");
+  const tap = (sent, choice, overrides = {}) => ({
+    event: {
+      operator: { open_id: overrides.owner || "ou_example" },
+      context: { open_chat_id: overrides.chat || "oc_example", open_message_id: overrides.messageId || sent.messageId },
+      action: { tag: "button", value: { ...sent.card.body.elements[2].behaviors[0].value, choice } },
+    },
+  });
+  assert.equal((await client.onCardAction(tap(sentApproval, 0, { owner: "ou_outsider" }))).toast.type, "error");
+  assert.equal((await client.onCardAction(tap(sentApproval, 0, { chat: "oc_outsider" }))).toast.type, "error");
+  assert.equal((await client.onCardAction(tap(sentApproval, 0, { messageId: "om_original_message" }))).toast.type, "info");
+  assert.equal((await client.onCardAction(tap(sentApproval, 9))).toast.type, "error");
+  assert((await desk.request("/v1/state")).cards.some(card => card.id === nativeApproval.id));
   feishu.close();
   feishu = new FeishuConnection(feishuOptions);
   await feishu.startSaved();
   assert.equal((await feishu.status()).bound, true);
-  await desk.answer({ id: needsApproval.state.cards.find(card => card.title === "是否回复飞书？").id, choice: 0 });
+  const taps = await Promise.all([client.onCardAction(tap(sentApproval, 0)), client.onCardAction(tap(sentApproval, 0))]);
+  assert.deepEqual(taps.map(item => item.toast.type).sort(), ["info", "success"]);
+  assert.equal(approvals.length, 1, "the approval should not be sent again after a restart");
   await until(async () => replies, value => value.length > 0, "从工作流结果回复飞书");
+  const settled = await until(async () => updates.find(item => item.messageId === sentApproval.messageId), Boolean, "飞书同步审核状态");
+  assert.equal(settled.card.header.title.content, "审核已处理");
+  assert.equal(settled.card.body.elements[1].text.content, "已选择「回复」。");
+  assert(!settled.card.body.elements.some(item => item.tag === "button"));
   await feishu.operations;
   await client.onMessage(message);
   assert.deepEqual(replies, [{ id: "om_text", text: "消息接入验收通过", messageId: "om_bot_om_text" }]);
   assert.equal((await feishu.status()).pending, 0);
   console.log("PASS mocked Feishu transport → encrypted binding and scoped source → real Autoloop and LangGraph → approval and restart → one reply to the original message");
+
+  await desk.runWorkflow({ id: approvalFlow.id, cwd: home, input: "桌面手动启动的审核" });
+  const localApproval = await until(async () => approvals[1], Boolean, "桌面启动的工作流向飞书发出审核");
+  assert.equal(localApproval.card.body.elements[1].text.content, "桌面手动启动的审核");
+  const localId = localApproval.card.body.elements[2].behaviors[0].value.approvalId;
+  assert.equal((await desk.answer({ id: localId, choice: 1 })).changed, true);
+  assert.equal((await client.onCardAction(tap(localApproval, 0))).toast.type, "info");
+  const localSettled = await until(async () => updates.find(item => item.messageId === localApproval.messageId), Boolean, "桌面审核同步到飞书");
+  assert.equal(localSettled.card.body.elements[1].text.content, "已选择「停止」。");
+  console.log("PASS native approval card → Feishu tap → checkpoint resume; desktop decisions close the same Feishu card");
 
   const cardFlow = createWorkflow("", "code");
   cardFlow.name = "卡片工作区验证";

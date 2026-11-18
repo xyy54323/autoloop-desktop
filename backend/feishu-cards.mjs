@@ -41,6 +41,19 @@ export function resultCard({ workspace, summary, success, workflows = [], runs =
   ]);
 }
 
+export function approvalCard({ id, workflow, title, text, options, resolution }) {
+  return card(resolution ? "审核已处理" : "工作流待审核", resolution ? "grey" : "orange", [
+    paragraph(`工作流 · ${workflow}\n${title}`),
+    ...(resolution ? [paragraph(resolution)] : [
+      paragraph(text),
+      ...options.map((option, choice) => ({
+        tag: "button", type: "default", width: "fill", text: plain(option),
+        behaviors: [{ type: "callback", value: { action: "answer_workflow_approval", approvalId: id, choice } }],
+      })),
+    ]),
+  ]);
+}
+
 export function statusCard({ task, workspace, workflow, status, summary, imageKeys = [] }) {
   const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };
   const details = [task, `工作区 · ${workspace}`, `工作流 · ${workflow}`].join("\n");
