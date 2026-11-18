@@ -21,6 +21,7 @@ import { eventTrigger, sameEventTrigger, taskEventWhen } from "../shared/task-ev
 import { feishuEvent, feishuSource } from "../shared/feishu.mjs";
 import { createPlatformUI } from "./platform-ui.js";
 import { confirmAction } from "./dialog.js";
+import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { renderRunRow } from "./run-row.js";
 import { historyKey, nativeFinished } from "../shared/history.mjs";
 import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
@@ -566,35 +567,42 @@ function renderSidebar() {
     $("#search").placeholder = "搜索任务";
     $("#add-item").hidden = false;
     $("#add-item").setAttribute("aria-label", "新建任务");
-    items = (db?.tasks ?? [])
-      .filter((task) => task.name.toLowerCase().includes(query))
-      .map((task) => {
-        const running = db?.state?.runs.some(
-          (run) => run.rule === task.name && active(run),
-        );
-        return `<button class="list-item ${view === "tasks" && selectedTask === task.name ? "selected" : ""}" data-task="${escape(task.name)}">${icon("file")}<span class="item-title">${escape(task.name)}</span>${Object.values(drafts).some((draft) => draft.kind === "task" && draft.input.originalName === task.name) ? '<span class="draft-label">草稿</span>' : running ? '<span class="tiny-dot"></span>' : ""}</button>`;
-      });
-    items.push(
-      ...Object.entries(drafts)
-        .filter(
-          ([, draft]) =>
-            draft.kind === "task" &&
-            !db.tasks.some((task) => task.name === draft.input.originalName) &&
-            (draft.input.name || "未命名任务").toLowerCase().includes(query),
-        )
-        .map(
-          ([key, draft]) =>
-            `<button class="list-item ${view === "tasks" && taskDraftKey === key ? "selected" : ""}" data-draft="${escape(key)}">${icon("file")}<span class="item-title">${escape(draft.input.name || "未命名任务")}</span><span class="draft-label">草稿</span></button>`,
-        ),
-    );
+    items = taskListEntries(query).map(item => {
+      const selected = view === "tasks" && taskPanelOpen && (item.key ? taskDraftKey === item.key : selectedTask === item.name);
+      const target = item.key ? `data-draft="${escape(item.key)}"` : `data-task="${escape(item.name)}"`;
+      const badge = item.draft ? '<span class="draft-label">草稿</span>' : item.active ? '<span class="tiny-dot"></span>' : "";
+      return `<div class="sidebar-task-row ${selected ? "selected" : ""} ${item.completed ? "task-completed" : ""}">
+        <button class="list-item ${selected ? "selected" : ""}" ${target}>${icon("file")}<span class="item-title">${escape(item.name)}</span>${badge}</button>
+        <button type="button" class="sidebar-more" data-task-menu="${escape(item.key || item.name)}" ${item.key ? "data-task-is-draft" : ""} aria-label="${escape(item.name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
+      </div>`;
+    });
   }
-  $("#item-list").innerHTML = items.length
+  const list = $("#item-list");
+  const markup = items.length
     ? items.join("")
     : `<div class="list-placeholder">${query ? "没有匹配项" : view === "agents" ? "暂无智能体" : "尚未添加任务"}</div>`;
+  if (list._nativeMarkup !== markup || list._nativeFirst !== list.firstChild) {
+    list.innerHTML = markup;
+    list._nativeMarkup = markup;
+    list._nativeFirst = list.firstChild;
+  }
+  list.querySelectorAll("[data-task-menu]").forEach(button => {
+    button.onclick = () => showTaskMenu(button);
+    button.parentElement.oncontextmenu = event => {
+      event.preventDefault();
+      showTaskMenu(button, { x: event.clientX, y: event.clientY });
+    };
+    button.parentElement.onkeydown = event => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        showTaskMenu(button);
+      }
+    };
+  });
   $("#item-list")
     .querySelectorAll("[data-task]")
     .forEach(
-      (button) => (button.onclick = () => openTask(button.dataset.task)),
+      (button) => (button.onclick = () => { closeContextMenu(); openTask(button.dataset.task); }),
     );
   $("#item-list")
     .querySelectorAll("[data-agent]")
@@ -604,7 +612,7 @@ function renderSidebar() {
   $("#item-list")
     .querySelectorAll("[data-draft]")
     .forEach(
-      (button) => (button.onclick = () => openDraft(button.dataset.draft)),
+      (button) => (button.onclick = () => { closeContextMenu(); openDraft(button.dataset.draft); }),
     );
   document
     .querySelectorAll(".nav-item")
@@ -647,25 +655,101 @@ function taskPageContent(form = "") {
   renderTaskList();
 }
 
+function taskListEntries(query) {
+  const runs = allRuns();
+  const entries = (db?.tasks || []).map(task => {
+    const line = db.state?.lines.find(line => line.name === task.name);
+    const latest = runs.find(run => run.rule === task.name);
+    const running = runs.some(run => run.rule === task.name && active(run));
+    const waiting = db.state?.cards.some(card => card.rule === task.name);
+    const draft = Boolean(findDraft("task", task.name)[1]);
+    const label = line?.paused ? "已暂停" : waiting ? "待确认" : latest?.error ? "失败" : latest ? stateLabel(latest) : "尚未运行";
+    const status = line?.paused ? "stopped" : waiting ? "waiting" : latest ? stateClass(latest) : "idle";
+    const completed = status === "completed" && !running && !draft && scheduleOf(task).mode === "manual";
+    return { task, label, status, name: task.name, draft, completed, active: running || waiting };
+  });
+  for (const [key, record] of Object.entries(drafts)) {
+    if (record.kind === "task" && !db?.tasks.some(task => task.name === record.input.originalName)) entries.push({ key, task: record.input, name: record.input.name || "未命名任务", label: "草稿", status: "idle", draft: true });
+  }
+  return entries.filter(item => item.name.toLowerCase().includes(query));
+}
+
 function renderTaskList() {
   const list = $("#task-list"); if (!list) return;
   const query = $("#search").value.trim().toLowerCase();
-  const entries = db.tasks.map(task => {
-    const line = db.state?.lines.find(line => line.name === task.name);
-    const latest = allRuns().find(run => run.rule === task.name);
-    const waiting = db.state?.cards.some(card => card.rule === task.name);
-    const label = line?.paused ? "已暂停" : waiting ? "待确认" : latest?.error ? "失败" : latest ? stateLabel(latest) : "尚未运行";
-    const status = line?.paused ? "stopped" : waiting ? "waiting" : latest ? stateClass(latest) : "idle";
-    return { task, label, status, name: task.name, latest };
-  });
-  for (const [key, record] of Object.entries(drafts)) {
-    if (record.kind === "task" && !db.tasks.some(task => task.name === record.input.originalName)) entries.push({ key, task: record.input, name: record.input.name || "未命名任务", label: "草稿", status: "idle" });
-  }
-  const html = entries.filter(item => item.name.toLowerCase().includes(query)).map(item => `<button class="task-row ${taskPanelOpen && (item.key ? taskDraftKey === item.key : selectedTask === item.name) ? "selected" : ""}" ${item.key ? `data-edit-draft="${escape(item.key)}"` : `data-edit-task="${escape(item.name)}"`}><span class="task-row-copy"><strong>${escape(item.name)}</strong><span>${escape(taskTarget(item.task, db.platform, db.agents))}</span></span><span class="task-row-trailing"><span class="task-row-status ${escape(item.status)}">${item.status === "completed" ? icon("check") : escape(item.label)}</span><span>${escape(taskSchedule(item.task))}</span></span>${icon("chevron")}</button>`).join("") || `<div class="task-list-empty"><h2>${query ? "没有匹配的任务" : "还没有任务"}</h2><p>${query ? "试试其他名称。" : "新建任务，选择执行流程和时间。"}</p></div>`;
+  const html = taskListEntries(query).map(item => {
+    const selected = taskPanelOpen && (item.key ? taskDraftKey === item.key : selectedTask === item.name);
+    const target = item.key ? `data-edit-draft="${escape(item.key)}"` : `data-edit-task="${escape(item.name)}"`;
+    const status = item.status === "completed" ? icon("check") : escape(item.label);
+    return `<div class="task-row ${selected ? "selected" : ""} ${item.completed ? "task-completed" : ""}">
+      <button type="button" class="task-open" ${target}>
+        <span class="task-row-copy"><strong>${escape(item.name)}</strong><span>${escape(taskTarget(item.task, db.platform, db.agents))}</span></span>
+        <span class="task-row-trailing"><span class="task-row-status ${escape(item.status)}" aria-label="${escape(item.label)}">${status}</span><span>${escape(taskSchedule(item.task))}</span></span>
+      </button>
+      <button type="button" class="icon-button task-delete" data-task-delete="${escape(item.key || item.name)}" ${item.key ? "data-task-is-draft" : ""} aria-label="删除任务 ${escape(item.name)}" title="删除任务">${icon("trash")}</button>
+    </div>`;
+  }).join("") || `<div class="task-list-empty"><h2>${query ? "没有匹配的任务" : "还没有任务"}</h2><p>${query ? "试试其他名称。" : "新建任务，选择执行流程和时间。"}</p></div>`;
   if (list._markup === html) return;
   list.innerHTML = html; list._markup = html;
   list.querySelectorAll("[data-edit-task]").forEach(button => button.onclick = () => openTask(button.dataset.editTask));
   list.querySelectorAll("[data-edit-draft]").forEach(button => button.onclick = () => openDraft(button.dataset.editDraft));
+  list.querySelectorAll("[data-task-delete]").forEach(button => {
+    button.onclick = () => action(() => removeTask(button.dataset.taskDelete, button.hasAttribute("data-task-is-draft")));
+  });
+}
+
+function showTaskMenu(button, point) {
+  if (busy) return;
+  if (!point && button.getAttribute("aria-expanded") === "true") {
+    closeContextMenu(true);
+    return;
+  }
+  const target = button.dataset.taskMenu;
+  const isDraft = button.hasAttribute("data-task-is-draft");
+  const anchor = () => [...$("#item-list").querySelectorAll("[data-task-menu]")].find(item =>
+    item.dataset.taskMenu === target && item.hasAttribute("data-task-is-draft") === isDraft);
+  openContextMenu({
+    anchor, point, label: "任务操作",
+    items: [{ id: "delete", label: "删除", danger: true, action: () => action(() => removeTask(target, isDraft)) }],
+    onError: error => toast(error.message, true),
+  });
+}
+
+async function removeTask(target, isDraft) {
+  const draft = isDraft ? drafts[target] : null;
+  const name = isDraft ? draft?.input.name || "未命名任务" : target;
+  if (!await confirmAction({
+    title: "删除任务", confirmLabel: "删除", danger: true,
+    message: isDraft ? `删除草稿「${name}」？` : `删除任务「${name}」？已有运行记录会保留。`,
+  })) return;
+  const matchesOpen = view === "tasks" && taskPanelOpen && (isDraft ? taskDraftKey === target : selectedTask === target);
+  clearTimeout(autoSaveTimer);
+  try {
+    if (autoSaving) await autoSaving.catch(() => {});
+    clearTimeout(autoSaveTimer);
+    const savedName = isDraft ? drafts[target]?.input.originalName || (matchesOpen && selectedTask) : target;
+    if (savedName) db = await window.desk.call("deleteTask", { revision: db.revision, name: savedName });
+    if (isDraft) delete drafts[target];
+    if (savedName) {
+      for (const [key, record] of Object.entries(drafts)) {
+        if (record.kind === "task" && record.input.originalName === savedName) delete drafts[key];
+      }
+    }
+    storeDrafts();
+    if (matchesOpen) {
+      dirty = false;
+      taskDraftKey = selectedTask = null;
+      taskPanelOpen = false;
+      render();
+    } else {
+      renderConnection();
+      renderSidebar();
+      renderTaskList();
+    }
+    toast(isDraft && !savedName ? "草稿已删除" : "任务已删除");
+  } finally {
+    if (dirty && autoSaveEnabled()) autoSaveTimer = setTimeout(() => autosaveForm(), 800);
+  }
 }
 
 function renderTask() {
@@ -825,7 +909,7 @@ function renderTaskToolbar() {
   const task = currentTask();
   const line = currentLine();
   $("#toolbar-actions").innerHTML =
-    `${task ? `<button class="icon-button" id="delete-task" title="删除任务" aria-label="删除任务">${icon("trash")}</button><button class="button" id="pause-task" ${db.state ? "" : "disabled"}>${icon(line?.paused ? "play" : "pause")}${line?.paused ? "恢复" : "暂停"}</button>` : ""}<span id="save-state" class="save-status" hidden>${escape(saveMessage)}</span><button class="button" id="save-task">保存</button><button class="button primary" id="run-task" ${db.state ? "" : "disabled"}>${icon("play")}运行</button>`;
+    `${task ? `<button class="icon-button task-delete" id="delete-task" title="删除任务" aria-label="删除任务">${icon("trash")}</button><button class="button" id="pause-task" ${db.state ? "" : "disabled"}>${icon(line?.paused ? "play" : "pause")}${line?.paused ? "恢复" : "暂停"}</button>` : ""}<span id="save-state" class="save-status" hidden>${escape(saveMessage)}</span><button class="button" id="save-task">保存</button><button class="button primary" id="run-task" ${db.state ? "" : "disabled"}>${icon("play")}运行</button>`;
   if ($(".task-panel-actions")) $(".task-panel-actions").append($("#toolbar-actions"));
   $("#save-task").onclick = () => action(saveTask);
   $("#run-task").onclick = () =>
@@ -857,30 +941,7 @@ function renderTaskToolbar() {
         await refresh();
         if (!dirty) render();
       });
-  if ($("#delete-task"))
-    $("#delete-task").onclick = () =>
-      action(async () => {
-        clearTimeout(autoSaveTimer);
-        if (autoSaving) await autoSaving.catch(() => {});
-        if (
-          !(await confirmAction({
-            title: "删除任务", confirmLabel: "删除", danger: true,
-            message: `删除任务“${selectedTask}”？已有运行记录会保留。`,
-          }))
-        )
-          return;
-        db = await window.desk.call("deleteTask", {
-          revision: db.revision,
-          name: selectedTask,
-        });
-        dirty = false;
-        delete drafts[taskDraftKey];
-        storeDrafts();
-        taskDraftKey = null;
-        selectedTask = null; taskPanelOpen = false;
-        render();
-        toast("任务已删除");
-      });
+  if ($("#delete-task")) $("#delete-task").onclick = () => action(() => removeTask(task.name, false));
 }
 
 async function saveTask(notify = true) {

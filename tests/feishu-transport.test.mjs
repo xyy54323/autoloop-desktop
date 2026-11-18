@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { feishuTransport } from "../backend/feishu-transport.mjs";
+import { statusCard } from "../backend/feishu-cards.mjs";
 
 const secret = "fixture_value_for_secret";
 
@@ -54,7 +55,8 @@ test("Feishu verifies and sends interactive cards with the current OAuth endpoin
   });
   t.after(() => transport.close());
   await transport.verify();
-  const card = { schema: "2.0", body: { elements: [] } };
+  const card = statusCard({ task: "查天气", workspace: "测试", workflow: "天气查询", status: "已完成", summary: '**结果**\n- [数据来源](https://example.com)\n<at id="all"></at>' });
+  assert.deepEqual(card.elements[2], { tag: "markdown", content: '**结果**\n- [数据来源](https://example.com)\n&lt;at id="all">&lt;/at>' });
   assert.deepEqual(await transport.sendCard("oc_bound", card, "uuid-example"), { message_id: "om_fixture" });
   assert.equal(requests.length, 2, "reuse the verified token until it nears expiry");
   assert.equal(requests[0].url, "https://accounts.feishu.cn/oauth/v3/token");

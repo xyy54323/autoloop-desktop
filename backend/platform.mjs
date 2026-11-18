@@ -1,5 +1,6 @@
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { dispatchOf } from "../shared/overview.mjs";
+import { feishuSource, feishuDispatchPrefix } from "../shared/feishu.mjs";
 import { readFile, writeFile, mkdir, unlink, readdir, stat, open } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -61,7 +62,15 @@ export class Platform {
     for (const id of (await readdir(directory).catch(() => [])).filter(validId)) {
       try {
         const run = JSON.parse(await readFile(path.join(directory, id, "run.json"), "utf8"));
-        const events = run.events?.map(({ source, sourceName, type }) => ({ source, sourceName, type }));
+        const events = run.events?.map(({ source, sourceName, type, subject, detail }) => {
+          if (source !== feishuSource) return { source, sourceName, type };
+          let message = typeof detail === "string" ? detail : "";
+          if (message.startsWith(feishuDispatchPrefix)) {
+            try { message = JSON.parse(message.slice(feishuDispatchPrefix.length))?.text || ""; }
+            catch { message = ""; }
+          }
+          return { source, sourceName, type, subject, message: typeof message === "string" ? Array.from(message.trim()).slice(0, 200).join("") : "" };
+        });
         runs.push({ id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun, originAutoloopRun: run.originAutoloopRun, dispatch: dispatchOf(run), hasWorkflow: Boolean(run.workflow), events });
       } catch { /* A run directory may be created before its first atomic record. */ }
     }

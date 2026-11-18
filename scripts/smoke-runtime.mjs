@@ -259,7 +259,9 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal(finishedCard.messageId, sent[0].messageId);
   assert.match(sent[0].card.elements[0].text.content, /选中的工作区.*卡片工作区验证/s);
   assert(!JSON.stringify(finishedCard.card).includes(workPath), "private paths must not be sent to Feishu");
-  assert.equal(finishedCard.card.elements[2].text.content, "选中的 工作区｜手机任务验收");
+  assert.deepEqual(finishedCard.card.elements[2], { tag: "markdown", content: "选中的 工作区｜手机任务验收" });
+  const directRun = (await desk.snapshot()).state.runs.find(run => run.rule === chosen.ruleName);
+  assert.equal(directRun.events[0].summary, "选中的工作区");
   await until(() => feishu.status(), status => status.pending === 0, "飞书结果已保存");
   assert(!replies.some(item => ["om_otherOwner", "om_otherDirectChat"].includes(item.id)));
   feishu.close();

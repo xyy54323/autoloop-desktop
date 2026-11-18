@@ -1,5 +1,6 @@
 const plain = content => ({ tag: "plain_text", content });
 const paragraph = content => ({ tag: "div", text: plain(content) });
+const formatted = content => ({ tag: "markdown", content: content.replace(/</g, "&lt;") });
 const card = (title, color, elements) => ({
   schema: "2.0",
   config: { enable_forward: false },
@@ -36,7 +37,7 @@ export function resultCard({ workspace, summary, success, workflows = [], runs =
   return card(success ? "任务完成" : "任务结果", success ? "green" : "orange", [
     paragraph(fields.join("\n")),
     { tag: "hr" },
-    paragraph(summary),
+    formatted(summary),
   ]);
 }
 
@@ -46,6 +47,6 @@ export function statusCard({ task, workspace, workflow, status, summary }) {
   return {
     config: { update_multi: true, enable_forward: false },
     header: { title: plain(status), template: colors[status] || "blue" },
-    elements: [paragraph(details), ...(summary ? [{ tag: "hr" }, paragraph(summary)] : [])],
+    elements: [paragraph(details), ...(summary ? [{ tag: "hr" }, formatted(summary)] : [])],
   };
 }

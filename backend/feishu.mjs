@@ -408,7 +408,7 @@ export class FeishuConnection {
           const identity = createHash("sha256").update(`${this.settings.appId}:${item.id}`).digest("hex");
           const event = await this.desk.request("/v1/events", {
             id: identity, type: item.workspace ? feishuWorkspaceEvent(item.workspace.id) : feishuEvent,
-            subject: identity, summary: item.workspace ? `飞书任务 · ${item.workspace.name}` : "飞书私聊消息",
+            subject: identity, summary: Array.from(item.text.trim()).slice(0, 200).join("") || "飞书消息",
             detail: item.direct ? feishuDispatchDetail(item.workflow.id, item.task) : item.text,
           }, credential);
           if (!Number.isSafeInteger(event.event) || event.event < 1) throw new Error("invalid event id");

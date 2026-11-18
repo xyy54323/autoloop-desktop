@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { dispatchOf, overviewRows, overviewGraph, currentOverviewRows } from "../shared/overview.mjs";
 import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
+import { feishuSource } from "../shared/feishu.mjs";
 
 test("overview joins native runs with workflow snapshots and preserves the actual routing Agent and workflow name", () => {
   const native = { id: 10, rule: "日报", agent: "bridge", state: "done", createdAt: "2026-11-17T01:00:00Z" };
@@ -67,4 +68,20 @@ test("the overview links received events to the task and hides synthetic schedul
   assert.equal(overviewGraph(overviewRows(db, [{ ...native, events: events.slice(1) }])).columns[0].label, "任务");
   assert.equal(taskSchedule({ when: { source: "local", types: ["note.created"] } }), "事件 · note.created");
   assert.equal(taskSchedule({ when: { source: "local", types: ["desk.1234abcd"] } }), "手动运行");
+});
+
+test("Feishu event nodes show received text, recover legacy text and distinguish messages in the same workspace", () => {
+  const type = "workspace.122f11db-cc82-4721-8d08-d01cf7d95015";
+  const native = (id, summary) => ({
+    id, rule: "飞书 · 测试", state: "queued", events: [{ source: feishuSource, type, subject: `subject-${id}`, summary }],
+  });
+  const runs = [native(1, "飞书任务 · 测试"), native(2, "现在\n天气怎么样"), native(3)];
+  const flow = {
+    id: "old", autoloopRun: 1, state: "done", workflowId: "w", name: "天气查询",
+    events: [{ ...runs[0].events[0], summary: undefined, message: "查询当前天气情况" }],
+  };
+  const db = { agents: [], platform: { workflows: [], runs: [flow] } };
+  const nodes = overviewGraph(overviewRows(db, runs)).nodes.filter(node => node.type === "event");
+  assert.deepEqual(new Set(nodes.map(node => node.label)), new Set(["飞书消息", "现在 天气怎么样", "查询当前天气情况"]));
+  assert(nodes.every(node => node.source === "飞书"));
 });

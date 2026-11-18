@@ -1566,6 +1566,41 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   }
   console.log("PASS Feishu connection credentials, reconnect and no workspace configuration panel");
 
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator("#new-task").click();
+  await page.locator("#task-name").fill("待删除的草稿");
+  const draftDelete = page.getByRole("button", { name: "删除任务 待删除的草稿", exact: true });
+  await draftDelete.click();
+  await page.getByRole("dialog").getByRole("button", { name: "取消" }).click();
+  assert(await draftDelete.isVisible());
+  await draftDelete.click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除", exact: true }).click();
+  await draftDelete.waitFor({ state: "detached" });
+  assert.equal(await page.locator("#item-list").getByText("待删除的草稿").count(), 0);
+
+  await page.locator("#new-task").click();
+  await page.locator("#task-name").fill("待删除的一次性任务");
+  await page.locator("#task-workflow").selectOption(initialFlow.id);
+  await page.locator("#task-cwd").fill(home);
+  await page.locator(".cm-content").fill("只执行一次。");
+  await page.locator("#save-task").click();
+  await waitForRule(items => items.some(item => item.name === "待删除的一次性任务"));
+  await page.locator("#run-task").click();
+  const mainTitle = page.locator('.task-row.task-completed [data-edit-task="待删除的一次性任务"] strong');
+  const sideTitle = page.locator('.sidebar-task-row.task-completed [data-task="待删除的一次性任务"] .item-title');
+  for (const title of [mainTitle, sideTitle]) {
+    await title.waitFor();
+    assert.equal(await title.evaluate(el => getComputedStyle(el).textDecorationLine), "line-through");
+  }
+  await page.getByRole("button", { name: "待删除的一次性任务的更多操作" }).click();
+  await page.getByRole("menu", { name: "任务操作" }).getByRole("menuitem", { name: "删除" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除", exact: true }).click();
+  await page.locator('[data-edit-task="待删除的一次性任务"]').waitFor({ state: "detached" });
+  await waitForRule(items => !items.some(item => item.name === "待删除的一次性任务"));
+  assert(runs.some(item => item.rule === "待删除的一次性任务" && item.state === "done"));
+  console.log("PASS task draft deletion, sidebar task deletion and completed task line-through");
+  await page.locator("#new-task").click();
+
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await page.waitForFunction(

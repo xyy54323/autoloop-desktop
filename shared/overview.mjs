@@ -1,4 +1,18 @@
 import { externalEvents } from "./task-events.mjs";
+import { feishuSource } from "./feishu.mjs";
+
+function displayEvents(native, flow) {
+  const events = externalEvents(native?.events?.length ? native.events : flow?.events);
+  return events.map(event => {
+    if (event.source !== feishuSource) return event;
+    const summary = event.summary?.trim();
+    const legacySummary = summary === "飞书私聊消息" || summary === "飞书消息" ||
+      summary === `飞书任务 · ${native?.rule?.replace(/^飞书 · /, "")}`;
+    const saved = flow?.events?.find(entry => entry.source === event.source && entry.type === event.type && entry.subject === event.subject);
+    const message = (!legacySummary && summary) || event.message || saved?.message;
+    return { ...event, message: message?.replace(/\s+/g, " ").trim() };
+  });
+}
 
 export function dispatchOf(run) {
   if (["agent", "manual", "direct"].includes(run.dispatch?.mode)) return { mode: run.dispatch.mode, agentId: run.dispatch.agentId, agentName: run.dispatch.agentName };
@@ -16,7 +30,7 @@ export function overviewRows(db, nativeRuns) {
     const status = flow.error ? "failed" : flow.state;
     return { key: `flow:${flow.id}`, task: native?.rule || (flow.autoloopRun ? `运行 #${flow.autoloopRun}` : "工作流运行"), native, flow, status,
       createdAt: flow.createdAt, dispatch: flow.dispatch || { mode: "unknown" },
-      events: externalEvents(native?.events?.length ? native.events : flow.events),
+      events: displayEvents(native, flow),
       workflowName: flow.workflowId === "auto" ? "待分配" : flow.hasWorkflow === false ? "尚未启动" : flow.name,
       summary: flow.error || flow.summary || "等待输出",
       canOpenWorkflow: db.platform.workflows.some(item => item.id === flow.workflowId),
@@ -27,7 +41,7 @@ export function overviewRows(db, nativeRuns) {
     const agent = db.agents.find(agent => agent.id === native.agent);
     const bridge = agent?.use === "desk-flow";
     const status = native.error ? "failed" : ({ claimed: "running", queued: "queued", unknown: "unknown", nothing: "done" }[native.state] || native.state);
-    rows.push({ key: `native:${native.id}`, task: native.rule, native, createdAt: native.createdAt, status, events: externalEvents(native.events),
+    rows.push({ key: `native:${native.id}`, task: native.rule, native, createdAt: native.createdAt, status, events: displayEvents(native),
       dispatch: bridge ? { mode: "pending" } : { mode: "direct-agent", agentId: native.agent, agentName: agent?.name || native.agent },
       workflowName: bridge ? "尚未启动" : "未使用工作流", summary: native.error || native.summary || "等待输出",
     });
@@ -72,8 +86,10 @@ export function overviewGraph(rows) {
       : mode === "direct-agent" ? row.dispatch.agentName || "直接执行" : mode === "pending" ? "等待调度" : "分配方式未记录";
     const task = addNode(`task:${row.task}`, offset, row.task, "task", row, "done");
     for (const event of row.events || []) {
-      const source = event.sourceName || (event.source === "local" ? "本机" : event.source);
-      const node = addNode(`event:${event.source}:${event.type}`, 0, event.type, "event", row, "done");
+      const feishu = event.source === feishuSource;
+      const source = event.sourceName || (feishu ? "飞书" : event.source === "local" ? "本机" : event.source);
+      const key = `event:${event.source}:${event.type}${feishu ? `:${event.subject || row.key}` : ""}`;
+      const node = addNode(key, 0, feishu ? event.message || "飞书消息" : event.type, "event", row, "done");
       node.source = source;
       connect(node, task, row);
     }

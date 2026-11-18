@@ -4,12 +4,12 @@ export function closeContextMenu(restoreFocus = false) {
   activeMenu?.close(restoreFocus);
 }
 
-export function openContextMenu({ items, anchor, point, onError }) {
+export function openContextMenu({ items, anchor, point, onError, label = "工作流操作" }) {
   closeContextMenu();
   const menu = document.createElement("div");
   menu.className = "context-menu";
   menu.setAttribute("role", "menu");
-  menu.setAttribute("aria-label", "工作流操作");
+  menu.setAttribute("aria-label", label);
   const controller = new AbortController(), { signal } = controller;
   const trigger = anchor();
   trigger?.setAttribute("aria-expanded", "true");
