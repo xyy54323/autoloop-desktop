@@ -107,6 +107,8 @@ export class FeishuConnection {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
         ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, deliveries: [] }),
       };
+      if (input.personalApp === true && !settings.owner && !settings.privateAccessSince)
+        settings.privateAccessSince = Date.now();
       await this.open(settings, secret, true);
       return this.status();
     });

@@ -211,7 +211,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal((await feishu.connect({ appId: privateApp, appSecret })).privateAccess, false);
   await assert.rejects(() => feishu.setPrivateAccess({ appId, enabled: true }), /已变化/);
   const beforePrivateAccess = Date.now() - 1000;
-  await feishu.setPrivateAccess({ appId: privateApp, enabled: true });
+  assert.equal((await feishu.connect({ appId: privateApp, personalApp: true })).privateAccess, true);
   await assert.rejects(() => feishu.pair(), /仅本人模式/);
   await client.onMessage(notification("stale", "发任务", { timestamp: beforePrivateAccess }));
   await client.onMessage(notification("group", "发任务", { chatType: "group" }));

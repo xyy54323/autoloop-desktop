@@ -13,7 +13,7 @@ export function mountConnections({ call, icon, toast, refresh }) {
             <span class="external-mark feishu">${icon("messages")}</span>
             <span class="external-copy">
               <span class="external-name">飞书</span>
-              <span class="external-status"><span class="connection-dot"></span><span data-connection-status role="status">正在读取…</span><span data-connection-binding hidden></span></span>
+              <span class="external-status"><span class="connection-dot"></span><span data-connection-status role="status">正在读取…</span></span>
             </span>
             ${icon("chevron")}
           </button>
@@ -32,21 +32,10 @@ export function mountConnections({ call, icon, toast, refresh }) {
               </div>
             </div>
             <button class="button primary" type="submit">保存并连接</button>
-            <p class="small-note">首次连接会在本机创建飞书专用事件来源。</p>
           </form>
-          <div class="message-pairing" id="feishu-access" hidden>
-            <div class="message-connection-actions">
-              <span id="feishu-private-label">飞书仅本人可用</span>
-              <button class="connection-switch" type="button" id="feishu-private" role="switch" aria-labelledby="feishu-private-label" aria-checked="false"><span aria-hidden="true"></span></button>
-            </div>
-          </div>
-          <div class="message-pairing" id="feishu-pairing" hidden>
-            <div class="message-connection-actions"><span id="feishu-binding"></span><button class="button" id="feishu-pair">生成配对码</button></div>
-            <div id="feishu-pair-instructions" hidden><p>把这行文字发给飞书机器人，配对码 5 分钟内有效。</p><code id="feishu-code"></code></div>
-          </div>
-          <section class="message-pairing feishu-workspaces" id="feishu-workspaces" hidden>
+          <section class="feishu-workspaces" id="feishu-workspaces" hidden>
             <h2>任务卡片工作区</h2>
-            <p class="small-note" id="feishu-task-instructions">在已绑定的私聊发送「发任务」，再选择工作区。</p>
+            <p class="small-note">在机器人私聊发送「发任务」，再选择工作区。</p>
             <ul id="feishu-workspace-list"></ul>
             <form id="feishu-workspace-form">
               <div class="form-columns">
@@ -68,8 +57,7 @@ export function mountConnections({ call, icon, toast, refresh }) {
   const expand = get(".external-expand"), toggle = get("#feishu-switch"), settings = get("#feishu-settings");
   const appId = get("#feishu-app-id"), secret = get("#feishu-app-secret");
   const secretVisibility = get("#feishu-secret-visibility"), problem = get("#feishu-problem");
-  const pair = get("#feishu-pair"), privateAccess = get("#feishu-private");
-  const status = get("[data-connection-status]"), binding = get("[data-connection-binding]");
+  const status = get("[data-connection-status]");
   const workspaceList = get("#feishu-workspace-list"), workspaceForm = get("#feishu-workspace-form");
   const workspaceName = get("#feishu-workspace-name"), workspaceCwd = get("#feishu-workspace-cwd");
   const workspaceSave = get("#feishu-workspace-save"), workspaceCancel = get("#feishu-workspace-cancel");
@@ -148,22 +136,12 @@ export function mountConnections({ call, icon, toast, refresh }) {
     secret.placeholder = state.hasSecret ? "已保存，留空沿用" : "输入飞书应用密钥";
     secret.required = !state.hasSecret;
     const connected = state.phase === "connected";
-    status.textContent = phases[state.phase] || "未连接";
+    const needsSetup = connected && !state.bound && !state.privateAccess;
+    status.textContent = needsSetup ? "待完成接入" : phases[state.phase] || "未连接";
+    form.querySelector('[type="submit"]').textContent = needsSetup ? "完成接入" : "保存并连接";
     get(".connection-dot").classList.toggle("online", connected);
-    binding.hidden = !connected;
-    binding.textContent = state.privateAccess ? " · 仅本人" : state.bound ? " · 已绑定私聊" : " · 待绑定私聊";
-    get("#feishu-access").hidden = !connected;
-    get("#feishu-pairing").hidden = !connected || state.privateAccess;
-    privateAccess.setAttribute("aria-checked", String(Boolean(state.privateAccess)));
-    get("#feishu-task-instructions").textContent = state.privateAccess
-      ? "在机器人私聊发送「发任务」，再选择工作区。"
-      : "在已绑定的私聊发送「发任务」，再选择工作区。";
     get("#feishu-workspaces").hidden = !state.enabled;
     showWorkspaces(state.workspaces || []);
-    get("#feishu-binding").textContent = state.bound ? "已绑定私聊" : "等待绑定私聊";
-    pair.textContent = state.bound ? "重新绑定" : "生成配对码";
-    get("#feishu-code").textContent = state.code;
-    get("#feishu-pair-instructions").hidden = !state.code;
     const pending = get("#feishu-pending");
     pending.hidden = !state.pending;
     pending.textContent = `${state.pending} 条消息待回复`;
@@ -200,27 +178,28 @@ export function mountConnections({ call, icon, toast, refresh }) {
       toggle.removeAttribute("aria-busy");
     }
   }
+  async function connect(input) {
+    if (!current || busy) return;
+    if (input.appId.trim() !== current.appId || !(current.bound || current.privateAccess)) {
+      if (!await confirmAction({
+        title: "连接个人飞书应用",
+        message: "请确认应用的可用成员只有你，且已关闭外部用户单聊。连接后，在手机私聊机器人发送「发任务」即可打开卡片。",
+        confirmLabel: "连接",
+      }) || !form.isConnected) return;
+      input.personalApp = true;
+    }
+    return action("feishuConnect", input);
+  }
   form.onsubmit = event => {
     event.preventDefault();
-    action("feishuConnect", { appId: appId.value, appSecret: secret.value });
+    connect({ appId: appId.value, appSecret: secret.value });
   };
   toggle.onclick = () => {
     if (!current || busy) return;
     if (current.enabled) return action("feishuDisconnect");
-    if (current.hasSecret) return action("feishuConnect", { appId: current.appId });
+    if (current.hasSecret) return connect({ appId: current.appId });
     setExpanded(true);
     (appId.value ? secret : appId).focus();
-  };
-  pair.onclick = () => action("feishuPair");
-  privateAccess.onclick = async () => {
-    if (!current || busy) return;
-    const { appId, privateAccess: enabled } = current;
-    if (!enabled && !await confirmAction({
-      title: "启用仅本人模式",
-      message: "请先在飞书把应用的可用范围设为仅你本人，并关闭外部用户单聊。开启后，在机器人私聊发送「发任务」即可使用。",
-      confirmLabel: "已确认，启用",
-    })) return;
-    await action("feishuPrivateAccess", { appId, enabled: !enabled });
   };
   workspaceCancel.onclick = () => editWorkspace();
   get("#feishu-workspace-pick").onclick = async () => {

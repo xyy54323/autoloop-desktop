@@ -602,7 +602,7 @@ main {
 .feishu-secret-field > input { width: 100%; padding-right: 40px; }
 .feishu-secret-field > .icon-button { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); }
 .message-connection-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-.message-pairing { margin-top: 18px; padding-top: 15px; border-top: 1px solid #e0e5e9; }
+.feishu-workspaces { margin-top: 18px; padding-top: 15px; border-top: 1px solid #e0e5e9; }
 .feishu-workspaces h2 { margin: 0; font-size: 17px; }
 .feishu-workspaces ul { display: grid; gap: 6px; list-style: none; padding: 0; }
 .feishu-workspaces li { display: flex; gap: 8px; align-items: center; border-bottom: 1px solid #e0e5e9; padding: 5px 0; }
@@ -610,7 +610,6 @@ main {
 .feishu-workspaces li span { display: block; overflow-wrap: anywhere; }
 .feishu-workspace-path { display: flex; gap: 8px; }
 .feishu-workspace-path input { flex: 1; min-width: 0; }
-.message-pairing code { display: inline-block; padding: 6px 10px; background: #f0f3f5; border-radius: 4px; user-select: all; }
 .schedule-controls > select:not(#task-schedule),
 .schedule-controls > input[type="time"] {
   min-height: 34px;
