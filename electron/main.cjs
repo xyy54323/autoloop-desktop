@@ -103,6 +103,7 @@ else {
           const methods = [
             "snapshot", "editStatus",
             "saveTask",
+            "sendTestEvent",
             "deleteTask",
             "saveAgent",
             "deleteAgent",

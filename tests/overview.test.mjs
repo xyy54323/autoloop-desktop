@@ -55,3 +55,16 @@ test("overview is a branching node graph with shared dispatcher, distinct workfl
   assert.equal(failed.nodes.find(node => node.type === "dispatch").status, "failed");
   assert.equal(failed.nodes.find(node => node.type === "workflow").status, "queued");
 });
+
+test("the overview links received events to the task and hides synthetic scheduler events", () => {
+  const events = [{ source: "local", type: "note.created" }, { source: "local", type: "run.manual" }];
+  const native = { id: 42, rule: "笔记任务", agent: "bridge", state: "queued", events };
+  const db = { agents: [{ id: "bridge", use: "desk-flow" }], platform: { workflows: [], runs: [] } };
+  const graph = overviewGraph(overviewRows(db, [native]));
+  assert.deepEqual(graph.columns.map(column => column.label), ["事件", "任务", "调度", "工作流", "输出"]);
+  assert.equal(graph.nodes.filter(node => node.type === "event").length, 1);
+  assert(graph.edges.some(edge => edge.source === "event:local:note.created" && edge.target === "task:笔记任务"));
+  assert.equal(overviewGraph(overviewRows(db, [{ ...native, events: events.slice(1) }])).columns[0].label, "任务");
+  assert.equal(taskSchedule({ when: { source: "local", types: ["note.created"] } }), "事件 · note.created");
+  assert.equal(taskSchedule({ when: { source: "local", types: ["desk.1234abcd"] } }), "手动运行");
+});

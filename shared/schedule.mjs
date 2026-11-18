@@ -1,3 +1,5 @@
+import { eventTrigger } from "./task-events.mjs";
+
 const defaults = {
   mode: "manual",
   time: "09:00",
@@ -17,6 +19,8 @@ function numberIn(value, min, max, label) {
 
 export function scheduleOf(task) {
   const cron = task?.when?.cron;
+  const trigger = eventTrigger(task?.when);
+  if (trigger) return { ...defaults, mode: "event", eventSource: trigger.source, eventTypes: trigger.types.join(", ") };
   if (!cron) return { ...defaults };
   const fields = cron.trim().split(/\s+/);
   const advanced = { ...defaults, mode: "cron", cron };

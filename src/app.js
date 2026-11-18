@@ -17,6 +17,7 @@ import {
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { scheduleOf, scheduleCron } from "../shared/schedule.mjs";
+import { eventTrigger, sameEventTrigger, taskEventWhen } from "../shared/task-events.mjs";
 import { createPlatformUI } from "./platform-ui.js";
 import { confirmAction } from "./dialog.js";
 import { renderRunRow } from "./run-row.js";
@@ -240,6 +241,8 @@ function captureTaskInput() {
     schedule: $("#task-custom-cron").checked
       ? "cron"
       : $("#task-schedule").value,
+    eventSource: $("#task-event-source").value,
+    eventTypes: $("#task-event-types").value,
     time: $("#task-time").value,
     weekday: $("#task-weekday").value,
     monthday: $("#task-monthday").value,
@@ -301,11 +304,23 @@ function completeDraft(record) {
     );
   if (!input.cwd?.trim() || !input.prompt?.trim() || !input.agent) return false;
   try {
-    scheduleCron(input);
+    if (input.schedule === "event") {
+      const savedTrigger = eventTrigger(record.base?.when);
+      if (savedTrigger?.source !== input.eventSource || savedTrigger?.types.join(", ") !== input.eventTypes) taskEventWhen(input);
+    } else scheduleCron(input);
     return true;
   } catch {
     return false;
   }
+}
+
+function savedTriggerMatches(target, input) {
+  if (input.schedule === "event") {
+    const types = [...new Set(input.eventTypes.split(/[,，]/).map(value => value.trim()))];
+    return sameEventTrigger(target.when, { source: input.eventSource, types });
+  }
+  const cron = scheduleCron(input);
+  return cron === null ? Boolean(target.when.source) && !eventTrigger(target.when) : target.when.cron === cron;
 }
 
 function recoverCommittedDrafts() {
@@ -329,9 +344,7 @@ function recoverCommittedDrafts() {
           target.cwd === input.cwd.trim() &&
           target.prompt === input.prompt.trim() &&
           Boolean(target.resume) === Boolean(input.resume) &&
-          (scheduleCron(input) === null
-            ? Boolean(target.when.source)
-            : target.when.cron === scheduleCron(input))
+          savedTriggerMatches(target, input)
         : target.name === input.name.trim() &&
           target.access === input.access &&
           target.timeout === Number(input.timeout) &&
@@ -468,7 +481,7 @@ async function action(work) {
   busy = true;
   const enabled = [
     ...document.querySelectorAll(
-      "#toolbar-actions button:not(:disabled), .choice-buttons button:not(:disabled), .card-response button:not(:disabled)",
+      "#toolbar-actions button:not(:disabled), #task-send-event:not(:disabled), .choice-buttons button:not(:disabled), .card-response button:not(:disabled)",
     ),
   ];
   enabled.forEach((button) => (button.disabled = true));
@@ -489,6 +502,7 @@ function renderConnection() {
   const online = Boolean(db?.state);
   $("#connection-dot").className =
     `connection-dot ${online ? "online" : "offline"}`;
+  if ($("#task-send-event") && !busy) $("#task-send-event").disabled = !online;
   $("#connection-text").textContent = online
     ? "调度服务已连接"
     : "调度服务离线";
@@ -660,6 +674,7 @@ function renderTask() {
   const schedule = fields
     ? { ...fields, mode: fields.schedule }
     : scheduleOf(task);
+  const eventSources = db.eventSources || [{ id: "local", name: "本机测试" }];
   formRevision = fields?.revision ?? db.revision;
   formBase = draft?.base ?? task ?? null;
   dirty = Boolean(draft);
@@ -670,7 +685,12 @@ function renderTask() {
     <div class="metadata">
       <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}<option value="auto">按调度设置选择</option>${(db.platform?.workflows || []).filter(isWorkflowEnabled).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
       <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
-      <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}执行时间</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="执行周期"><option value="manual">手动运行</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
+      <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}触发方式</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="触发方式"><option value="manual">手动运行</option><option value="event">收到事件时</option><optgroup label="定时运行"><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></optgroup></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
+      <div id="task-event-fields" hidden>
+        <div class="meta-row"><label class="meta-label" for="task-event-source">事件来源</label><div class="meta-control"><select id="task-event-source">${eventSources.map(source => `<option value="${escape(source.id)}">${escape(source.name)}</option>`).join("")}</select></div></div>
+        <div class="meta-row"><label class="meta-label" for="task-event-types">事件类型</label><div class="meta-control"><input id="task-event-types" value="${escape(schedule.eventTypes || "")}" placeholder="例如 note.created" maxlength="2000"></div></div>
+        <details id="task-event-test" class="schedule-advanced" hidden><summary>测试事件</summary><div class="task-event-test-body"><label for="task-event-detail">测试内容</label><textarea id="task-event-detail" rows="3" maxlength="4000" placeholder="输入一条示例笔记或消息"></textarea><div class="input-action"><button class="button" id="task-send-event" type="button">发送测试事件</button><span class="small-note">会保存任务并实际运行工作流。</span></div></div></details>
+      </div>
       <div class="schedule-help small-note" id="monthday-note" hidden>没有所选日期的月份会跳过。</div>
       <details class="schedule-advanced" id="schedule-advanced"><summary>高级设置</summary><label class="checkbox-label"><input type="checkbox" id="task-custom-cron" ${schedule.mode === "cron" ? "checked" : ""}>使用 Cron 表达式</label><div class="advanced-cron" id="task-cron-fields" hidden><input class="cron-input" id="task-cron" aria-label="Cron 表达式" placeholder="0 9 * * *" value="${escape(schedule.cron)}"><span class="small-note">用于复杂的执行周期</span></div></details>
     </div>
@@ -682,6 +702,7 @@ function renderTask() {
   </article>`);
   $("#task-schedule").value =
     schedule.mode === "cron" ? "manual" : schedule.mode;
+  $("#task-event-source").value = schedule.eventSource || "local";
   $("#task-weekday").value = schedule.weekday;
   $("#task-monthday").value = schedule.monthday;
   $("#task-minute").value = schedule.minute;
@@ -689,13 +710,19 @@ function renderTask() {
   const updateSchedule = () => {
     const advanced = $("#task-custom-cron").checked;
     const mode = advanced ? "cron" : $("#task-schedule").value;
+    const event = mode === "event";
+    const testAvailable = event && $("#task-event-source").value === "local" && db.testEventSource === "local";
+    $("#task-event-fields").hidden = !event;
+    $("#task-event-test").hidden = !testAvailable;
+    $("#task-send-event").disabled = !db.state;
+    $("#schedule-advanced").hidden = event;
     $("#task-schedule").hidden = advanced;
     $("#custom-schedule-label").hidden = !advanced;
     $("#task-time").hidden = !["daily", "weekly", "monthly"].includes(mode);
     $("#task-weekday").hidden = mode !== "weekly";
     $("#task-monthday").hidden = mode !== "monthly";
     $("#task-minute").hidden = $("#minute-unit").hidden = mode !== "hourly";
-    $("#timezone").hidden = mode === "manual";
+    $("#timezone").hidden = mode === "manual" || event;
     $("#monthday-note").hidden =
       mode !== "monthly" || Number($("#task-monthday").value) <= 28;
     $("#task-cron-fields").hidden = !advanced;
@@ -768,6 +795,18 @@ function renderTask() {
       }
     });
   renderTaskActivity();
+  $("#task-send-event").onclick = () => action(async () => {
+    const detail = $("#task-event-detail").value.trim();
+    if (!detail || [...detail].length > 4000) throw new Error("请输入 1–4000 字的测试内容。");
+    if (dirty || autoSaving || !currentTask()) {
+      if (!await autosaveForm(true) || dirty) throw new Error("请先保存当前任务。");
+    }
+    const name = selectedTask;
+    const result = await window.desk.call("sendTestEvent", { name, revision: formRevision, detail });
+    if (!result.routed.includes(name)) throw new Error(result.paused.includes(name) ? "任务已暂停，测试事件未启动工作流。" : "事件已收到，但没有匹配到当前任务。");
+    toast(`测试事件 #${result.event} 已提交，查看总览了解进度`);
+    await refresh();
+  });
   if (dirty) setDirty();
   else showSaveState("自动保存");
 }

@@ -140,6 +140,9 @@ async function state() {
     },
     lines: current.rules.map((rule) => ({
       name: rule.name,
+      agent: rule.to,
+      source: rule.when.source,
+      types: rule.when.types || [],
       paused: paused ? { reason: "test" } : null,
       next: rule.when.cron ? now : null,
     })),
@@ -152,7 +155,8 @@ async function state() {
 }
 const server = createServer(async (request, response) => {
   response.setHeader("Content-Type", "application/json");
-  if (request.headers.authorization !== "Bearer ui-fixture-secret") {
+  const token = request.url === "/v1/events" ? "ui-fixture-source" : "ui-fixture-secret";
+  if (request.headers.authorization !== `Bearer ${token}`) {
     response.writeHead(401);
     return response.end("{}");
   }
@@ -169,6 +173,14 @@ const server = createServer(async (request, response) => {
     if (url.pathname === "/v1/state") {
       if (holdState) await new Promise((resolve) => stateWaiters.push(resolve));
       return response.end(JSON.stringify(await state()));
+    }
+    if (url.pathname === "/v1/events") {
+      const current = JSON.parse(await readFile(ruleFile));
+      const matching = current.rules.filter(rule => rule.when.source === "local" && rule.when.types?.includes(body.type));
+      for (const rule of matching) runs.unshift({ id: nextRunId++, rule: rule.name, agent: rule.to, state: "queued", createdAt: new Date().toISOString(),
+        events: [{ source: "local", type: body.type, summary: body.summary }], attempts: 0 });
+      seq++;
+      return response.end(JSON.stringify({ event: 321, routed: matching.map(rule => rule.name), paused: [] }));
     }
     if (/\/why$/.test(url.pathname))
       return response.end(
@@ -233,6 +245,7 @@ await writeFile(
   JSON.stringify({
     url: `http://127.0.0.1:${port}`,
     owner: "ui-fixture-secret",
+    source: { name: "local", key: "ui-fixture-source" },
   }),
 );
 const errors = [];
@@ -1436,6 +1449,25 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.equal(await page.locator('[data-node="later"]').count(), 0, "returning to edit must restore the draft graph");
   assert.equal(await page.locator("#workflow-name").inputValue(), "手动流程 B");
   console.log("PASS automatic live run binding, execution snapshot, real node/edge animations, live node I/O, completion, checkpoint State/next/diff and preserved draft");
+
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator("#add-item").click();
+  await page.locator("#task-name").fill("新笔记事件验收");
+  await page.locator("#task-workflow").selectOption(initialFlow.id);
+  await page.locator("#task-cwd").fill(home);
+  await page.locator("#task-schedule").selectOption("event");
+  await page.locator("#task-event-types").fill("note.created");
+  await page.locator("#task-editor .cm-content").fill("整理示例笔记");
+  await page.locator("#task-event-test summary").click();
+  await page.locator("#task-event-detail").fill("测试输入：今天记录了一条新笔记。");
+  await page.locator("#task-send-event").click();
+  await page.waitForFunction(() => document.querySelector("#toast")?.textContent.includes("测试事件 #321 已提交"));
+  assert.equal(calls.find(call => call.path === "/v1/events").body.detail, "测试输入：今天记录了一条新笔记。");
+  assert.deepEqual(JSON.parse(await readFile(ruleFile)).rules.find(rule => rule.name === "新笔记事件验收").when, { source: "local", types: ["note.created"] });
+  await page.locator('[data-view="overview"]').click();
+  await page.waitForSelector('.overview-node[data-trace-action="event"]');
+  assert((await page.locator("#overview-graph").textContent()).includes("note.created"));
+  console.log("PASS event task editor, test event submission and overview event node");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

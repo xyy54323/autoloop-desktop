@@ -3,6 +3,7 @@ const allowed = new Set([
   "undoText",
   "snapshot", "editStatus",
   "saveTask",
+  "sendTestEvent",
   "deleteTask",
   "saveAgent",
   "deleteAgent",

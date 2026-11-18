@@ -590,6 +590,9 @@ main {
   flex-wrap: wrap;
   row-gap: 10px;
 }
+.task-event-test-body { display: grid; gap: 8px; margin: 10px 0; }
+.task-event-test-body textarea { width: 100%; resize: vertical; }
+.task-event-test-body .input-action { align-items: center; }
 .schedule-controls > select:not(#task-schedule),
 .schedule-controls > input[type="time"] {
   min-height: 34px;

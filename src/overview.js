@@ -32,7 +32,7 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
   }
   function scale() {
     const svg = $("#overview-graph"); if (!svg) return;
-    svg.style.width = `${1210 * zoom}px`; svg.style.height = `${Number(svg.dataset.height || 420) * zoom}px`;
+    svg.style.width = `${Number(svg.dataset.width || 1210) * zoom}px`; svg.style.height = `${Number(svg.dataset.height || 420) * zoom}px`;
     $("#overview-zoom").textContent = `${Math.round(zoom * 100)}%`;
   }
   function draw() {
@@ -49,10 +49,10 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
       return lines;
     };
     const path = edge => { const source = byId.get(edge.source), target = byId.get(edge.target), x = source.x + source.width, y = source.y + 43, to = target.x, end = target.y + 43, delta = (to - x) / 2; return `M${x},${y} C${x + delta},${y} ${to - delta},${end} ${to},${end}`; };
-    const html = `<defs><marker id="overview-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="context-stroke" stroke-width="1.4"/></marker></defs>${["任务", "调度", "工作流", "输出"].map((name,index) => `<text class="overview-column-label" x="${[40,330,630,950][index]}" y="30">${name}</text>`).join("")}${graph.edges.map(edge => `<path class="overview-edge ${edge.live ? "live" : ""}" d="${path(edge)}" marker-end="url(#overview-arrow)"/>`).join("")}${graph.nodes.map(node => {
+    const html = `<defs><marker id="overview-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="context-stroke" stroke-width="1.4"/></marker></defs>${graph.columns.map(({ label, x }) => `<text class="overview-column-label" x="${x}" y="30">${label}</text>`).join("")}${graph.edges.map(edge => `<path class="overview-edge ${edge.live ? "live" : ""}" d="${path(edge)}" marker-end="url(#overview-arrow)"/>`).join("")}${graph.nodes.map(node => {
       const row = node.rows.find(row => ["running","routing","waiting"].includes(row.status)) || node.rows[0];
       const enabled = node.type === "output" || node.type === "task" && db.tasks.some(task => task.name === row.task) || node.type === "workflow" && row.canOpenWorkflow || node.type === "dispatch" && ["agent","manual"].includes(row.dispatch.mode);
-      const subtitle = node.type === "output" && row.status === "done" ? String(row.summary).replace(/\s+/g," ").slice(0,13) + (row.summary.length > 13 ? "…" : "") : node.type === "task" ? time(row.createdAt) : node.type === "dispatch" && ["agent", "direct-agent"].includes(row.dispatch.mode) ? `${row.dispatch.mode === "agent" ? "调度" : "执行"} Agent · ${statuses[node.status] || ""}` : node.type === "workflow" && row.dispatch.mode === "direct-agent" ? "直接执行" : statuses[node.status] || "";
+      const subtitle = node.type === "event" ? node.source : node.type === "output" && row.status === "done" ? String(row.summary).replace(/\s+/g," ").slice(0,13) + (row.summary.length > 13 ? "…" : "") : node.type === "task" ? time(row.createdAt) : node.type === "dispatch" && ["agent", "direct-agent"].includes(row.dispatch.mode) ? `${row.dispatch.mode === "agent" ? "调度" : "执行"} Agent · ${statuses[node.status] || ""}` : node.type === "workflow" && row.dispatch.mode === "direct-agent" ? "直接执行" : statuses[node.status] || "";
       const lines = labelLines(node.label), live = ["running","routing"].includes(node.status);
       return `<g data-overview-node="${e(node.id)}" data-trace-action="${node.type}" data-trace="${e(row.key)}" class="overview-node ${e(node.status)} ${live ? "live" : ""} ${enabled ? "interactive" : ""}" transform="translate(${node.x},${node.y})" ${enabled ? 'role="button" tabindex="0"' : 'role="group"'} aria-label="${e(node.label + '，' + subtitle)}"><title>${e(node.label + (node.type === "output" ? "：" + row.summary : ""))}</title><rect width="${node.width}" height="86" rx="9"/>${lines.map((line,index) => `<text class="overview-node-title" x="16" y="${lines.length > 1 ? 25 + index * 19 : 34}">${e(line)}</text>`).join("")}<text class="overview-node-note" x="16" y="${lines.length > 1 ? 67 : 62}">${e(subtitle)}</text></g>`;
     }).join("")}`;
@@ -69,7 +69,7 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
         node.onkeydown = event => { if (["Enter"," "].includes(event.key)) { event.preventDefault(); activate(); } };
       });
     }
-    svg.setAttribute("viewBox", `0 0 ${graph.width} ${graph.height}`); svg.dataset.height = graph.height;
+    svg.setAttribute("viewBox", `0 0 ${graph.width} ${graph.height}`); svg.dataset.width = graph.width; svg.dataset.height = graph.height;
     $("#overview-empty").hidden = Boolean(shown.length); $("#overview-traces").hidden = !shown.length;
     if (fitPending && shown.length) { zoom = Math.min(1, Math.max(.4, ($("#overview-traces").clientWidth - 30) / graph.width)); $("#overview-traces").scrollTop = $("#overview-traces").scrollLeft = 0; fitPending = false; }
     scale();

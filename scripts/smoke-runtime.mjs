@@ -81,6 +81,38 @@ try {
   await desk.stop({ id: run.autoloopRun });
   assert.equal((await desk.getPlatform()).runs.find(item => item.id === run.id).state, "cancelled");
   console.log("PASS stopping the actual native process tree also marks the workflow stopped");
+
+  const eventWorkflow = createWorkflow("", "code");
+  eventWorkflow.name = "整理新笔记";
+  eventWorkflow.fields.push({ name: "events", type: "list", default: [], reducer: "replace" });
+  eventWorkflow.nodes[0].code = 'return {"output": state["events"][0]["detail"] if state["events"] else state["input"]}';
+  await desk.saveWorkflow({ workflow: eventWorkflow, publish: true });
+  async function saveEventTask(name, schedule = "event", originalName) {
+    const { rules, revision } = await desk.configuration();
+    return desk.saveTask({ name, originalName, revision, agent: Object.keys(rules.agents)[0], workflowId: eventWorkflow.id,
+      cwd: home, prompt: "整理测试资料", schedule, eventSource: "local", eventTypes: "note.created" });
+  }
+  const eventTask = "收到新笔记";
+  const eventInput = { name: eventTask, detail: "今天完成了事件触发验收。" };
+  const savedEvent = await saveEventTask(eventTask);
+  assert.deepEqual(savedEvent.tasks.find(task => task.name === eventTask).when, { source: "local", types: ["note.created"] });
+  const emitted = await desk.sendTestEvent({ ...eventInput, revision: savedEvent.revision });
+  assert.deepEqual(emitted.routed, [eventTask]);
+  const eventRun = await until(() => desk.snapshot(), value => value.state?.runs.some(run => run.rule === eventTask && run.state === "done"), "从本机事件执行工作流");
+  const nativeEventRun = eventRun.state.runs.find(run => run.rule === eventTask);
+  const flow = eventRun.platform.runs.find(run => run.autoloopRun === nativeEventRun.id);
+  assert.equal(nativeEventRun.events[0].type, "note.created");
+  assert.equal(flow.events[0].type, "note.created");
+  assert.equal(flow.summary, eventInput.detail);
+  await desk.taskAction({ name: eventTask, action: "pause" });
+  await assert.rejects(() => desk.sendTestEvent(eventInput), /任务已暂停/);
+  await desk.taskAction({ name: eventTask, action: "resume" });
+  await saveEventTask("同一事件的其他任务");
+  await assert.rejects(() => desk.sendTestEvent(eventInput), /其他任务/);
+  const manual = await saveEventTask(eventTask, "manual", eventTask);
+  assert.match(manual.tasks.find(task => task.name === eventTask).when.types[0], /^desk\.[a-f0-9]{8}$/);
+  await assert.rejects(() => desk.sendTestEvent(eventInput), /具体事件类型/);
+  console.log("PASS real source credential → matching event rule → queue → LangGraph event data and overview metadata; pause, conflicts and manual conversion protected");
 } finally {
   if (child && child.exitCode === null) {
     const exited = new Promise(resolve => child.once("exit", resolve));

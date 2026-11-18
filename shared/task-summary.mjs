@@ -7,6 +7,7 @@ export function taskSchedule(task) {
   if (schedule.mode === "monthly") return `每月 ${schedule.monthday} 号 ${schedule.time}`;
   if (schedule.mode === "hourly") return `每小时 ${schedule.minute} 分`;
   if (schedule.mode === "cron") return `自定义 · ${schedule.cron}`;
+  if (schedule.mode === "event") return `事件 · ${schedule.eventTypes || "未填写"}`;
   return "手动运行";
 }
 

@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scheduleCron } from "../shared/schedule.mjs";
+import { eventTrigger, eventType, matchesEventType, sameEventTrigger, taskEventWhen } from "../shared/task-events.mjs";
 import { Platform } from "./platform.mjs";
 import { readAgentModels } from "./agent-models.mjs";
 import { History } from "./history.mjs";
@@ -89,7 +90,7 @@ export class DeskService {
     return { rules: JSON.parse(raw), revision: hash(raw), raw };
   }
 
-  async request(route, body) {
+  async request(route, body, { source } = {}) {
     // The credential stays in the main process; the renderer receives only application data.
     const config = JSON.parse(
       await readFile(path.join(this.home, "config.json"), "utf8"),
@@ -100,10 +101,12 @@ export class DeskService {
       address.protocol !== "http:"
     )
       throw new Error("只连接本机 Autoloop 服务。");
+    const token = source === undefined ? config.owner : config.source?.name === source && config.source.key;
+    if (!token) throw new Error("本机没有这个事件来源的密钥。");
     const response = await this.fetch(new URL(route, address), {
       method: body === undefined ? "GET" : "POST",
       headers: {
-        Authorization: `Bearer ${config.owner}`,
+        Authorization: `Bearer ${token}`,
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -173,6 +176,10 @@ export class DeskService {
         maxActive: agent.maxActive ?? capacity,
       })),
       timezone: rules.timezone ?? "Asia/Shanghai",
+      eventSources: Object.entries({ local: { name: "本机测试" }, ...rules.sources })
+        .filter(([id]) => id !== "schedule")
+        .map(([id, source]) => ({ id, name: id === "local" ? "本机测试" : source.name || id })),
+      testEventSource: localConfig.source?.key ? localConfig.source.name : null,
       state: visible.state,
       history,
       connectionError,
@@ -254,13 +261,22 @@ export class DeskService {
         if (!input.initialState) delete initialState.input;
         rules.agents[to] = this.platform.bridgeAgent(input.workflowId, worker, prompt, initialState, input.testId);
       }
-      const cron = scheduleCron(input);
-      const when =
-        cron === null
-          ? existing?.when?.source
+      let when;
+      const previousTrigger = eventTrigger(existing?.when);
+      if (input.schedule === "event") {
+        if (!input.workflowId && !previousTrigger) throw new Error("请选择事件要启动的工作流。");
+        const unchanged = previousTrigger?.source === input.eventSource
+          && previousTrigger?.types.join(", ") === input.eventTypes;
+        when = unchanged ? existing.when : taskEventWhen(input);
+        if (when.source !== "local" && !Object.hasOwn(rules.sources, when.source)) throw new Error("这个事件来源尚未接入。");
+      } else {
+        const cron = scheduleCron(input);
+        when = cron === null
+          ? existing?.when?.source && !previousTrigger
             ? existing.when
             : { source: "local", types: [`desk.${randomUUID().slice(0, 8)}`] }
           : { cron };
+      }
       const value = {
         ...existing,
         name,
@@ -275,6 +291,39 @@ export class DeskService {
       if (existing) rules.rules[rules.rules.indexOf(existing)] = value;
       else rules.rules.push(value);
     });
+  }
+
+  async sendTestEvent(input) {
+    const detail = typeof input?.detail === "string" ? input.detail.trim() : "";
+    if (!detail || [...detail].length > 4000) throw new Error("请输入 1–4000 字的测试内容。");
+    const { rules, revision } = await this.configuration();
+    if (input.revision && input.revision !== revision) throw new Error("任务配置已更新，请重新打开任务后再测试。");
+    const rule = rules.rules.find(item => item.name === input.name);
+    const trigger = eventTrigger(rule?.when);
+    if (!trigger || trigger.source !== "local" || trigger.types.length !== 1 || !eventType.test(trigger.types[0]))
+      throw new Error("测试事件需要选择「本机测试」和一个具体事件类型。");
+    const target = this.platform.workflowOf(rule, rules.agents);
+    if (!target) throw new Error("请选择事件要启动的工作流。");
+    const platform = await this.platform.read();
+    if (!platform.workflows.some(entry => isWorkflowEnabled(entry) && (target === "auto" || entry.id === target)))
+      throw new Error("请先启用事件要启动的工作流。");
+    const [type] = trigger.types;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const { lines } = await this.request("/v1/state");
+      const line = lines.find(item => item.name === rule.name);
+      if (sameEventTrigger(line, trigger) && line.agent === rule.to) {
+        if (line.paused) throw new Error("任务已暂停，请先恢复。");
+        const other = lines.find(item => item.name !== rule.name && item.source === trigger.source && !item.paused && matchesEventType(item.types, type));
+        if (other || rules.rules.some(item => item !== rule && item.when?.source === trigger.source && matchesEventType(item.when.types, type)))
+          throw new Error("这个测试事件也会匹配其他任务，请使用单独的事件类型。");
+        if ((await this.configuration()).revision !== revision) throw new Error("任务配置已更新，请重试。");
+        const id = randomUUID();
+        const result = await this.request("/v1/events", { id, type, subject: `test:${id}`, summary: "本机测试事件", detail }, { source: trigger.source });
+        return { event: result.event, routed: result.routed || [], paused: result.paused || [] };
+      }
+      if (attempt < 11) await new Promise(resolve => setTimeout(resolve, 350));
+    }
+    throw new Error("调度服务尚未载入事件规则，请稍后重试。");
   }
 
   deleteTask(input) {
