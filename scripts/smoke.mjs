@@ -1469,6 +1469,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert((await page.locator("#overview-graph").textContent()).includes("note.created"));
   console.log("PASS event task editor, test event submission and overview event node");
 
+  await page.locator('[data-view="connections"]').click();
+  await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "未连接");
+  assert.equal(await page.locator('[data-view="connections"]').innerText(), "消息接入");
+  assert.equal(await page.locator("#feishu-app-secret").getAttribute("type"), "password");
+  assert(await page.locator("#feishu-pairing").isHidden());
+  assert(!existsSync(path.join(home, "desk/feishu.json")), "viewing the connection page must not provision a key");
+  console.log("PASS message connections navigation and unconfigured Feishu form");
+
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await page.waitForFunction(

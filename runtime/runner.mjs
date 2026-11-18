@@ -44,6 +44,7 @@ export async function runFlow(options, hooks = {}) {
       }
       run = { id: session, createdAt: new Date().toISOString(), status: "routing", workflowId: options.workflow || "auto", catalog: test ? [test.workflow] : settings.workflows.filter(isWorkflowEnabled).map(entry => entry.published), agents: test?.agents || settings.agents, router: test?.router || settings.router, testId: testId || null, input: options.input ?? options.prompt ?? "", initialState: options.initialState || {}, cwd: options.cwd, autoloopRun: Number(process.env.AGENT_AUTOLOOP_RUN) || null };
       const events = externalEvents(context.events);
+      run.originAutoloopRun = run.autoloopRun;
       if (events.length) run.events = events;
       const mode = run.workflowId !== "auto" ? "direct" : run.router.mode === "agent" ? "agent" : "manual";
       const dispatcher = mode === "agent" ? run.agents.find(agent => agent.id === run.router.agentId) : null;

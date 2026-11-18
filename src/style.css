@@ -593,6 +593,14 @@ main {
 .task-event-test-body { display: grid; gap: 8px; margin: 10px 0; }
 .task-event-test-body textarea { width: 100%; resize: vertical; }
 .task-event-test-body .input-action { align-items: center; }
+.message-connection { max-width: 740px; margin-top: 24px; padding: 20px; border: 1px solid #d7dee5; border-radius: 10px; }
+.message-connection header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+.message-connection h2 { margin: 0; font-size: 18px; }
+.message-connection [data-connection-status] { color: #53636f; }
+.message-connection [data-connection-status].connected { color: #286849; }
+.message-connection-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.message-pairing { margin-top: 18px; padding-top: 15px; border-top: 1px solid #e0e5e9; }
+.message-pairing code { display: inline-block; padding: 6px 10px; background: #f0f3f5; border-radius: 4px; user-select: all; }
 .schedule-controls > select:not(#task-schedule),
 .schedule-controls > input[type="time"] {
   min-height: 34px;

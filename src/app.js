@@ -18,12 +18,14 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { scheduleOf, scheduleCron } from "../shared/schedule.mjs";
 import { eventTrigger, sameEventTrigger, taskEventWhen } from "../shared/task-events.mjs";
+import { feishuEvent, feishuSource } from "../shared/feishu.mjs";
 import { createPlatformUI } from "./platform-ui.js";
 import { confirmAction } from "./dialog.js";
 import { renderRunRow } from "./run-row.js";
 import { historyKey, nativeFinished } from "../shared/history.mjs";
 import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
 import { createOverview } from "./overview.js";
+import { mountConnections } from "./connections.js";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -35,6 +37,7 @@ const escape = (value) =>
       ],
   );
 const paths = {
+  messages: '<path d="M3 3h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H8l-4 3v-3H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM5 7h8M5 10h5"/>',
   settings: '<path d="M3 4h12M3 9h12M3 14h12"/><circle cx="6" cy="4" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="7" cy="14" r="2"/>',
   workflow: '<rect x="1" y="6" width="5" height="6" rx="1"/><rect x="12" y="1" width="5" height="6" rx="1"/><rect x="12" y="11" width="5" height="6" rx="1"/><path d="M6 9h3V4h3M9 9v5h3"/>',
   router: '<path d="M3 4h12M3 9h12M3 14h12"/><circle cx="6" cy="4" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="7" cy="14" r="2"/>',
@@ -97,7 +100,9 @@ const viewNames = {
   workflows: "工作流",
   scheduler: "调度设置",
   settings: "设置",
+  connections: "消息接入",
 };
+let refreshConnections;
 viewNames.agents = "Agent";
 viewNames.scheduler = "Agent";
 const platformUI = createPlatformUI({ call: (...args) => window.desk.call(...args), escape, icon, toast, getView: () => view, navigate: async next => { if (!await leave()) return; view = next; dirty = false; selectedRun = null; $("#search").value = ""; render(); }, nativeRefresh: () => refresh() });
@@ -306,7 +311,7 @@ function completeDraft(record) {
   try {
     if (input.schedule === "event") {
       const savedTrigger = eventTrigger(record.base?.when);
-      if (savedTrigger?.source !== input.eventSource || savedTrigger?.types.join(", ") !== input.eventTypes) taskEventWhen(input);
+      if (input.eventSource !== feishuSource && (savedTrigger?.source !== input.eventSource || savedTrigger?.types.join(", ") !== input.eventTypes)) taskEventWhen(input);
     } else scheduleCron(input);
     return true;
   } catch {
@@ -316,7 +321,7 @@ function completeDraft(record) {
 
 function savedTriggerMatches(target, input) {
   if (input.schedule === "event") {
-    const types = [...new Set(input.eventTypes.split(/[,，]/).map(value => value.trim()))];
+    const types = input.eventSource === feishuSource ? [feishuEvent] : [...new Set(input.eventTypes.split(/[,，]/).map(value => value.trim()))];
     return sameEventTrigger(target.when, { source: input.eventSource, types });
   }
   const cron = scheduleCron(input);
@@ -518,12 +523,12 @@ function renderConnection() {
 }
 
 function renderSidebar() {
-  $(".list-heading").hidden = $("#item-list").hidden = ["overview", "settings"].includes(view);
+  $(".list-heading").hidden = $("#item-list").hidden = ["overview", "settings", "connections"].includes(view);
   document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === (view === "scheduler" ? "agents" : view)));
   $("#section-title").textContent = viewNames[view];
   $("#window-caption").textContent = viewNames[view];
   if (platformUI.sidebar(view)) return;
-  if (["settings", "overview"].includes(view)) {
+  if (["settings", "overview", "connections"].includes(view)) {
     $("#list-label").textContent = ""; $("#item-list").innerHTML = "";
     $("#add-item").hidden = true; $(".search-wrap").hidden = true; return;
   }
@@ -711,8 +716,10 @@ function renderTask() {
     const advanced = $("#task-custom-cron").checked;
     const mode = advanced ? "cron" : $("#task-schedule").value;
     const event = mode === "event";
+    const feishu = $("#task-event-source").value === feishuSource;
     const testAvailable = event && $("#task-event-source").value === "local" && db.testEventSource === "local";
     $("#task-event-fields").hidden = !event;
+    $("#task-event-types").closest(".meta-row").hidden = feishu;
     $("#task-event-test").hidden = !testAvailable;
     $("#task-send-event").disabled = !db.state;
     $("#schedule-advanced").hidden = event;
@@ -782,6 +789,7 @@ function renderTask() {
   });
   for (const input of $(".task-form").querySelectorAll("input, select"))
     input.addEventListener("input", () => {
+      if (input.id === "task-event-source") $("#task-event-types").value = input.value === feishuSource ? feishuEvent : "";
       setDirty();
       updateSchedule();
       updateAccess();
@@ -1182,6 +1190,12 @@ function render() {
   renderConnection();
   $("#dirty-indicator").hidden = !dirty;
   if (view === "settings") renderSettings();
+  if (view === "connections") {
+    $("#toolbar-actions").innerHTML = "";
+    $("#status-left").textContent = "";
+    refreshConnections = mountConnections({ call: (...args) => window.desk.call(...args), toast, refresh });
+    void refreshConnections();
+  } else refreshConnections = null;
   if (view === "overview") overviewUI.mount(db, allRuns());
   if (view === "tasks") renderTask();
   if (view === "inbox") renderInbox();
@@ -1236,7 +1250,8 @@ async function refresh(initial = false) {
     } else {
       renderConnection();
       renderSidebar();
-      if (revisionChanged && !dirty && !busy && !platformUI.known(view)) render();
+      if (view === "connections") void refreshConnections?.();
+      else if (revisionChanged && !dirty && !busy && !platformUI.known(view)) render();
       else if (view === "tasks") { renderTaskActivity(); renderTaskList(); }
       else if (view === "overview") overviewUI.update(db, allRuns());
       else if (

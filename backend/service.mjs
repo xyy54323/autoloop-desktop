@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scheduleCron } from "../shared/schedule.mjs";
 import { eventTrigger, eventType, matchesEventType, sameEventTrigger, taskEventWhen } from "../shared/task-events.mjs";
+import { feishuEvent, feishuSource } from "../shared/feishu.mjs";
 import { Platform } from "./platform.mjs";
 import { readAgentModels } from "./agent-models.mjs";
 import { History } from "./history.mjs";
@@ -90,7 +91,7 @@ export class DeskService {
     return { rules: JSON.parse(raw), revision: hash(raw), raw };
   }
 
-  async request(route, body, { source } = {}) {
+  async request(route, body, { source, sourceKey } = {}) {
     // The credential stays in the main process; the renderer receives only application data.
     const config = JSON.parse(
       await readFile(path.join(this.home, "config.json"), "utf8"),
@@ -101,7 +102,7 @@ export class DeskService {
       address.protocol !== "http:"
     )
       throw new Error("只连接本机 Autoloop 服务。");
-    const token = source === undefined ? config.owner : config.source?.name === source && config.source.key;
+    const token = sourceKey ?? (source === undefined ? config.owner : config.source?.name === source && config.source.key);
     if (!token) throw new Error("本机没有这个事件来源的密钥。");
     const response = await this.fetch(new URL(route, address), {
       method: body === undefined ? "GET" : "POST",
@@ -267,7 +268,9 @@ export class DeskService {
         if (!input.workflowId && !previousTrigger) throw new Error("请选择事件要启动的工作流。");
         const unchanged = previousTrigger?.source === input.eventSource
           && previousTrigger?.types.join(", ") === input.eventTypes;
-        when = unchanged ? existing.when : taskEventWhen(input);
+        when = input.eventSource === feishuSource
+          ? { source: feishuSource, types: [feishuEvent] }
+          : unchanged ? existing.when : taskEventWhen(input);
         if (when.source !== "local" && !Object.hasOwn(rules.sources, when.source)) throw new Error("这个事件来源尚未接入。");
       } else {
         const cron = scheduleCron(input);
@@ -286,11 +289,27 @@ export class DeskService {
         prompt,
         resume: input.workflowId ? false : Boolean(input.resume),
       };
+      // Feishu messages each carry their own subject and must have separate replies.
+      if (when.source === feishuSource && !value.parallel) value.parallel = 1;
       if (when.source === "local" && !rules.sources.local)
         rules.sources.local = { name: "本机" };
       if (existing) rules.rules[rules.rules.indexOf(existing)] = value;
       else rules.rules.push(value);
     });
+  }
+
+  async createFeishuSourceKey() {
+    try {
+      const { stdout } = await exec(this.node, [path.join(this.root, "bin/agent-autoloop.ts"), "key", "new", "source", feishuSource], {
+        env: { ...process.env, AGENT_AUTOLOOP_HOME: this.home, ELECTRON_RUN_AS_NODE: "1" },
+        windowsHide: true, timeout: 10000, maxBuffer: 8192,
+      });
+      const key = stdout.trim();
+      if (!/^[A-Za-z0-9_-]{43}$/.test(key)) throw new Error("invalid source key");
+      return key;
+    } catch {
+      throw new Error("无法创建飞书的本机事件密钥，请检查调度服务。");
+    }
   }
 
   async sendTestEvent(input) {

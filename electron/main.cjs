@@ -5,6 +5,7 @@ const {
   dialog,
   Menu,
   shell,
+  safeStorage,
 } = require("electron");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -36,6 +37,16 @@ else {
           ? { root: process.env.AUTOLOOP_DESK_CORE }
           : {}),
       });
+      const { FeishuConnection } = await import("../backend/feishu.mjs");
+      const feishu = new FeishuConnection({ desk: service, secureStorage: safeStorage });
+      const feishuActions = new Map([
+        ["feishuStatus", () => feishu.status()],
+        ["feishuConnect", input => feishu.connect(input)],
+        ["feishuDisconnect", () => feishu.disconnect()],
+        ["feishuPair", () => feishu.pair()],
+      ]);
+      void feishu.startSaved();
+      app.once("before-quit", () => feishu.close());
       let lastScan = 0, scanning;
       const scanAutomatically = () => {
         if (process.env.AUTOLOOP_DESK_NO_SCAN === "1") return Promise.resolve();
@@ -100,6 +111,7 @@ else {
           return { ok: false, error: "不允许的来源。" };
         try {
           if (method === "undoText") { window.webContents.undo(); return { ok: true, data: null }; }
+          if (feishuActions.has(method)) return { ok: true, data: await feishuActions.get(method)(input) };
           const methods = [
             "snapshot", "editStatus",
             "saveTask",

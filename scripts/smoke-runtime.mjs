@@ -7,13 +7,15 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { DeskService } from "../backend/service.mjs";
 import { createWorkflow } from "../shared/workflows.mjs";
+import { FeishuConnection } from "../backend/feishu.mjs";
+import { feishuEvent, feishuSource } from "../shared/feishu.mjs";
 const exec = promisify(execFile);
 const home = await mkdtemp(path.join(tmpdir(), "autoloop-native-flow-"));
 const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
 const cli = path.join(core, "bin/agent-autoloop.ts");
 const env = { ...process.env, AGENT_AUTOLOOP_HOME: home, NO_COLOR: "1" };
 delete env.ELECTRON_RUN_AS_NODE;
-let child, logs = "";
+let child, feishu, logs = "";
 const closedPort = createServer();
 await new Promise(resolve => closedPort.listen(0, "127.0.0.1", resolve));
 const port = closedPort.address().port; await new Promise(resolve => closedPort.close(resolve));
@@ -113,7 +115,81 @@ try {
   assert.match(manual.tasks.find(task => task.name === eventTask).when.types[0], /^desk\.[a-f0-9]{8}$/);
   await assert.rejects(() => desk.sendTestEvent(eventInput), /具体事件类型/);
   console.log("PASS real source credential → matching event rule → queue → LangGraph event data and overview metadata; pause, conflicts and manual conversion protected");
+
+  const credentials = {
+    isEncryptionAvailable: () => true,
+    encryptString: value => Buffer.from(value).reverse(),
+    decryptString: value => Buffer.from(value).reverse().toString(),
+  };
+  let client; const replies = [];
+  const createTransport = options => {
+    client = options;
+    return {
+      verify: async () => {},
+      start: async () => options.onState("connected"),
+      close() {},
+      reply: async (id, text) => replies.push({ id, text }),
+    };
+  };
+  feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
+  const appId = "cli_integrationfixture", appSecret = "integration_fixture_secret";
+  const connected = await feishu.connect({ appId, appSecret });
+  assert.equal(connected.phase, "connected");
+  assert(!JSON.stringify(connected).includes(appSecret));
+  assert(!(await readFile(feishu.file, "utf8")).includes(appSecret));
+  assert((await desk.snapshot()).eventSources.some(source => source.id === feishuSource && source.name === "飞书"));
+  const notification = (id, text, options = {}) => ({
+    sender: { sender_type: options.senderType || "user", sender_id: { open_id: options.owner || "ou_example" } },
+    message: { chat_type: options.chatType || "p2p", chat_id: options.chat || "oc_example", message_type: "text",
+      message_id: `om_${id}`, content: JSON.stringify({ text }), create_time: String(Date.now()) },
+  });
+  await client.onMessage(notification("unbound", "连接前的消息"));
+  const { code } = await feishu.pair();
+  await client.onMessage(notification("groupPair", code, { chatType: "group" }));
+  assert.equal((await feishu.status()).bound, false);
+  await client.onMessage(notification("pair", code));
+  assert.equal((await feishu.status()).bound, true);
+  await client.onMessage(notification("outsider", "其他人的消息", { owner: "ou_outsider" }));
+  await client.onMessage(notification("bot", "机器人消息", { senderType: "app" }));
+  await client.onMessage(notification("otherChat", "未知私聊", { chat: "oc_outsider" }));
+  assert.equal((await feishu.status()).pending, 0);
+
+  const approvalFlow = createWorkflow("", "code");
+  approvalFlow.name = "飞书接入验收";
+  approvalFlow.fields.push({ name: "events", type: "list", default: [], reducer: "replace" }, { name: "approved", type: "boolean", default: false, reducer: "replace" });
+  approvalFlow.nodes[0].code = 'return {"output": state["events"][0]["detail"]}';
+  approvalFlow.nodes.push({ id: "review", name: "确认回复", type: "approval", question: "是否回复飞书？", options: ["回复", "停止"], outputField: "approved" });
+  approvalFlow.edges = [{ id: "1", source: "__start__", target: "process" }, { id: "2", source: "process", target: "review" }, { id: "3", source: "review", target: "__end__" }];
+  await desk.saveWorkflow({ workflow: approvalFlow, publish: true });
+  const cfg = await desk.configuration();
+  const feishuTask = "飞书消息验收";
+  await desk.saveTask({ revision: cfg.revision, name: feishuTask, agent: Object.keys(cfg.rules.agents)[0], workflowId: approvalFlow.id,
+    cwd: home, prompt: "回显收到的消息", schedule: "event", eventSource: feishuSource, eventTypes: feishuEvent });
+  await until(() => desk.snapshot(), value => value.state?.lines.some(line => line.name === feishuTask), "飞书规则加载");
+  const message = notification("text", "消息接入验收通过");
+  await client.onMessage(message);
+  await client.onMessage(message);
+  const needsApproval = await until(() => desk.snapshot(), value => value.state?.cards.some(card => card.title === "是否回复飞书？"), "飞书任务等待确认");
+  await feishu.operations;
+  assert.deepEqual(replies, []);
+  assert.equal((await feishu.status()).pending, 1);
+  feishu.close();
+  feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
+  await feishu.startSaved();
+  assert.equal((await feishu.status()).bound, true);
+  await desk.answer({ id: needsApproval.state.cards.find(card => card.title === "是否回复飞书？").id, choice: 0 });
+  await until(async () => replies, value => value.length > 0, "从工作流结果回复飞书");
+  await feishu.operations;
+  await client.onMessage(message);
+  assert.deepEqual(replies, [{ id: "om_text", text: "消息接入验收通过" }]);
+  assert.equal((await feishu.status()).pending, 0);
+  await feishu.disconnect();
+  assert.equal((await feishu.status()).phase, "disconnected");
+  await client.onMessage(notification("afterDisconnect", "不应接收"));
+  assert.equal((await feishu.status()).pending, 0);
+  console.log("PASS mocked Feishu transport → encrypted binding and scoped source → real Autoloop and LangGraph → approval and restart → one reply to the original message");
 } finally {
+  feishu?.close();
   if (child && child.exitCode === null) {
     const exited = new Promise(resolve => child.once("exit", resolve));
     if (process.platform === "win32") await exec(path.join(process.env.SystemRoot || "C:/Windows", "System32/taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }).catch(() => {});
