@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { executeAgent } from "./agent-call.mjs";
 import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
 import { externalEvents } from "../shared/task-events.mjs";
+import { feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -46,6 +47,9 @@ export async function runFlow(options, hooks = {}) {
       const events = externalEvents(context.events);
       run.originAutoloopRun = run.autoloopRun;
       if (events.length) run.events = events;
+      const cardRequest = events.find(event => event.source === feishuSource && event.type.startsWith("workspace.") &&
+        feishuWorkspaceId.test(event.type.slice("workspace.".length)) && typeof event.detail === "string");
+      if (cardRequest) run.input = cardRequest.detail;
       const mode = run.workflowId !== "auto" ? "direct" : run.router.mode === "agent" ? "agent" : "manual";
       const dispatcher = mode === "agent" ? run.agents.find(agent => agent.id === run.router.agentId) : null;
       run.dispatch = { mode, ...(dispatcher ? { agentId: dispatcher.id, agentName: dispatcher.name } : {}) };
@@ -102,7 +106,7 @@ export async function runFlow(options, hooks = {}) {
     let finalEvent;
     await new Promise((resolve, reject) => {
       const environment = { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", LANGSMITH_TRACING: "false", LANGCHAIN_TRACING_V2: "false" }; delete environment.ELECTRON_RUN_AS_NODE;
-      const child = spawn(options.python || "python", [path.join(here, "graph_runner.py"), requestFile], { cwd: run.cwd, env: environment, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(options.python || "python", ["-B", path.join(here, "graph_runner.py"), requestFile], { cwd: run.cwd, env: environment, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
       child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
       let pending = Promise.resolve(), buffer = "", stderr = "";
       child.stdout.on("data", chunk => {

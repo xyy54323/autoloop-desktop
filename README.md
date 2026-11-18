@@ -35,7 +35,25 @@ Agent 状态分三层：「已发现」代表存在配置、安装目录、桌�
 
 ## 启动与依赖
 
-本机可双击桌面 Autoloop 快捷方式或目录内 `启动 Autoloop.cmd`。关闭桌面窗口后，独立的 Autoloop 服务继续处理已有定时任务。
+Windows 用户可双击 `Autoloop-Setup-版本-x64.exe`，在安装向导中选择目录。开始菜单提供 Autoloop 快捷方式，桌面图标可选。安装包自带调度核心、Node.js 和 LangGraph 环境，启动时沿用已有的本机数据，卸载后任务和配置仍在 `%USERPROFILE%\.agent-autoloop`。连接外部 Agent 时需要先安装并登录该 Agent。
+
+构建 Windows 安装包用 `npm run package:win`，产物在 `artifacts/installer/`。构建需要 Node.js 24 x64、嵌入式 Python 3.13 x64、uv、Inno Setup 和原调度项目的 Git 检出。构建脚本中的路径可通过 `AUTOLOOP_PACKAGE_CORE`、`AUTOLOOP_PACKAGE_PYTHON`、`AUTOLOOP_PACKAGE_UV`、`AUTOLOOP_PACKAGE_ISCC`、`AUTOLOOP_PACKAGE_GIT` 指定。
+
+每次发布先同步更新 `package.json` 和 `package-lock.json` 的版本，构建并验证安装包，然后在私有分发仓库上传同版本的安装包。Git 标签、Release 和安装包使用同一个版本。以下以 0.2.18 为例，`$releaseCommit` 是已推送的提交 SHA，`$releaseNotes` 是发布说明文件的路径。
+
+```powershell
+gh release create v0.2.18 artifacts/installer/Autoloop-Setup-0.2.18-x64.exe --repo xyy54323/autoloop-desktop --target $releaseCommit --title "Autoloop 0.2.18" --notes-file $releaseNotes
+```
+
+## 从飞书手机端发布任务
+
+1. 在飞书开放平台给机器人开通读取私聊和以应用身份发送消息的权限，订阅 `im.message.receive_v1`，并在回调配置添加「卡片回传交互」`card.action.trigger`。事件与回调都选择长连接，保存并发布版本。
+2. 在 Autoloop 的「消息接入 → 飞书」连接并绑定私聊，添加工作区名称和本机目录。在「Agent → 调度设置」选择调度 Agent，并启用要用的工作流。
+3. 保持电脑联网并打开 Autoloop，在手机飞书里给机器人发送「发任务」。在收到的卡片中选择工作区、填写任务并提交。处理完成后，机器人会在原私聊返回工作流、运行编号和结果。
+
+## 开发环境
+
+本机可双击目录内的 `启动 Autoloop.cmd`。关闭桌面窗口后，独立的 Autoloop 服务继续处理已有定时任务。
 
 开发启动：
 

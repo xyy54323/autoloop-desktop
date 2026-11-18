@@ -5,6 +5,7 @@ const allowed = new Set([
   "saveTask",
   "sendTestEvent",
   "feishuStatus", "feishuConnect", "feishuDisconnect", "feishuPair",
+  "feishuSaveWorkspace", "feishuDeleteWorkspace",
   "deleteTask",
   "saveAgent",
   "deleteAgent",

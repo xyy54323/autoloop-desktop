@@ -309,7 +309,7 @@ function completeDraft(record) {
       Number(input.maxActive) >= 1 &&
       Number(input.maxActive) <= 8
     );
-  if (!input.cwd?.trim() || !input.prompt?.trim() || !input.agent) return false;
+  if (!input.cwd?.trim() || !input.prompt?.trim() || (!input.agent && !input.workflowId)) return false;
   try {
     if (input.schedule === "event") {
       const savedTrigger = eventTrigger(record.base?.when);

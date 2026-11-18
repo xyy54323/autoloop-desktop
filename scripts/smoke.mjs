@@ -1495,7 +1495,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert(!existsSync(path.join(home, "desk/feishu.json")), "expanding a new connection must not provision a key");
   await desktop.evaluate(({ ipcMain }) => {
     const original = ipcMain._invokeHandlers.get("desk");
-    const saved = { appId: "cli_testfixture", hasSecret: true, bound: true, enabled: false, phase: "disconnected", problem: "", pending: 0, code: "" };
+    const saved = { appId: "cli_testfixture", hasSecret: true, bound: true, enabled: false, phase: "disconnected", problem: "", pending: 0, code: "", workspaces: [] };
     let rejectConnect = true;
     ipcMain.removeHandler("desk");
     ipcMain.handle("desk", async (...args) => {
@@ -1515,6 +1515,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       if (method === "feishuDisconnect") {
         saved.enabled = false;
         saved.phase = "disconnected";
+        return { ok: true, data: { ...saved } };
+      }
+      if (method === "feishuSaveWorkspace") {
+        saved.workspaces = [{ id: "test-workspace", name: input.name, cwd: input.cwd }];
+        return { ok: true, data: { ...saved } };
+      }
+      if (method === "feishuDeleteWorkspace") {
+        saved.workspaces = saved.workspaces.filter(workspace => workspace.id !== input.id);
         return { ok: true, data: { ...saved } };
       }
       return original(...args);
@@ -1544,6 +1552,18 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     assert(await page.locator("#feishu-settings").isHidden());
     assert.equal(await feishuSwitch.getAttribute("aria-checked"), "true");
     await page.screenshot({ path: "artifacts/connections-list.png" });
+    await page.locator(".message-connections .external-expand").click();
+    await page.locator("#feishu-workspace-name").fill("手机选的工作区");
+    await page.locator("#feishu-workspace-cwd").fill(home);
+    await page.getByRole("button", { name: "添加工作区" }).click();
+    await page.locator("#feishu-workspace-list").getByText("手机选的工作区").waitFor();
+    await page.locator("#feishu-workspace-list").getByRole("button", { name: "编辑" }).click();
+    await page.locator("#feishu-workspace-name").fill("手机工作区");
+    await page.getByRole("button", { name: "保存工作区" }).click();
+    await page.locator("#feishu-workspace-list").getByText("手机工作区", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "删除工作区 手机工作区" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "删除", exact: true }).click();
+    await page.locator("#feishu-workspace-list li").waitFor({ state: "detached" });
     await feishuSwitch.click();
     await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "未连接");
     assert.equal(await feishuSwitch.getAttribute("aria-checked"), "false");
@@ -1553,7 +1573,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       globalThis.restoreConnectionSmokeHandler();
     });
   }
-  console.log("PASS Feishu accordion, credentials reveal and remask, switch and inline verification error");
+  console.log("PASS Feishu credentials, connection switch, inline errors and workspace setup");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

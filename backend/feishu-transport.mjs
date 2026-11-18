@@ -1,13 +1,14 @@
 import { EventDispatcher, Domain, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
 
 const endpoint = "https://open.feishu.cn/open-apis";
-const authRoute = "/auth/v3/tenant_access_token/internal";
+const authEndpoint = "https://accounts.feishu.cn/oauth/v3/token";
 const authErrors = new Map([
   [10003, "飞书拒绝了凭据参数，请核对 App ID 和 App Secret 是否来自同一个自建应用"],
   [10005, "飞书未授权此 App ID，请核对应用和所属组织"],
   [10013, "飞书无法签发应用令牌，请检查应用状态后重试"],
   [10014, "飞书应用不可用，请在开发者后台检查应用是否已启用"],
   [10015, "飞书判定 App Secret 不正确，请使用该应用当前的密钥"],
+  [20048, "飞书找不到此应用，请核对 App ID"],
 ]);
 
 function networkError(error) {
@@ -21,19 +22,20 @@ function networkError(error) {
   return new Error("无法访问飞书接口，请检查网络或代理。");
 }
 
-export function feishuTransport({ appId, appSecret, onMessage, onState, fetchImpl = globalThis.fetch }) {
+export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onState, fetchImpl = globalThis.fetch }) {
   let token;
   let tokenExpires = 0;
-  async function post(route, data, authorization) {
+  async function post(url, data, authorization) {
+    const oauth = url === authEndpoint;
     let response;
     try {
-      response = await fetchImpl(endpoint + route, {
+      response = await fetchImpl(url, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
+          "Content-Type": oauth ? "application/x-www-form-urlencoded" : "application/json",
           ...(authorization && { Authorization: `Bearer ${authorization}` }),
         },
-        body: JSON.stringify(data),
+        body: oauth ? new URLSearchParams(data) : JSON.stringify(data),
         redirect: "error",
         signal: AbortSignal.timeout(10000),
       });
@@ -41,10 +43,19 @@ export function feishuTransport({ appId, appSecret, onMessage, onState, fetchImp
       throw networkError(error);
     }
     const result = await response.json().catch(() => null);
-    if (!response.ok || result?.code !== 0) {
+    const success = result && (result.code === 0 || (oauth && result.code === undefined && !result.error));
+    if (!response.ok || !success) {
       const code = result?.code;
       if (Number.isSafeInteger(code) && code !== 0) {
-        const reason = route === authRoute ? authErrors.get(code) : null;
+        if (code === 21001) {
+          const logId = response.headers.get("x-tt-logid");
+          const trace = /^[a-fA-F0-9]{16,64}$/.test(logId || "") ? ` 请求 ID ${logId}。` : "";
+          throw Object.assign(
+            new Error(`飞书访问控制策略拒绝请求（错误码 21001）。请在飞书开发者后台检查应用安全设置，并联系组织管理员核对访问策略。${trace}`),
+            { code: "FEISHU_ACCESS_POLICY" },
+          );
+        }
+        const reason = oauth && (authErrors.get(code) || (result.error === "invalid_client" && "飞书拒绝了应用凭据，请核对 App ID 和当前 App Secret"));
         throw new Error(`${reason || "飞书拒绝了请求"}（错误码 ${code}）。`);
       }
       if (!response.ok) throw new Error(`飞书接口返回 HTTP ${response.status}。`);
@@ -54,11 +65,11 @@ export function feishuTransport({ appId, appSecret, onMessage, onState, fetchImp
   }
   async function tokenForApp() {
     if (token && Date.now() < tokenExpires) return token;
-    const result = await post(authRoute, { app_id: appId, app_secret: appSecret });
-    if (typeof result.tenant_access_token !== "string" || !result.tenant_access_token)
+    const result = await post(authEndpoint, { grant_type: "client_credentials", client_id: appId, client_secret: appSecret });
+    if (typeof result.access_token !== "string" || !result.access_token)
       throw new Error("飞书未返回应用令牌");
-    token = result.tenant_access_token;
-    tokenExpires = Date.now() + Math.max(0, Number(result.expire) - 60) * 1000;
+    token = result.access_token;
+    tokenExpires = Date.now() + Math.max(0, Number(result.expires_in) - 60) * 1000;
     return token;
   }
   const quiet = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
@@ -71,20 +82,28 @@ export function feishuTransport({ appId, appSecret, onMessage, onState, fetchImp
     onError: () => onState("failed"),
   });
   const dispatcher = new EventDispatcher({ logger: quiet, loggerLevel: LoggerLevel.error })
-    .register({ "im.message.receive_v1": onMessage });
+    .register({ "im.message.receive_v1": onMessage, ...(onCardAction && { "card.action.trigger": onCardAction }) });
+  async function send(route, data) {
+    try {
+      await post(endpoint + route, data, await tokenForApp());
+    } catch (error) {
+      token = undefined;
+      throw error;
+    }
+  }
   return {
     verify: tokenForApp,
     start: () => socket.start({ eventDispatcher: dispatcher }),
     close: () => socket.close({ force: true }),
-    async reply(messageId, text, uuid) {
-      try {
-        await post(`/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
-          msg_type: "text", content: JSON.stringify({ text }), uuid,
-        }, await tokenForApp());
-      } catch (error) {
-        token = undefined;
-        throw error;
-      }
+    sendCard(chatId, card, uuid) {
+      return send("/im/v1/messages?receive_id_type=chat_id", {
+        receive_id: chatId, msg_type: "interactive", content: JSON.stringify(card), uuid,
+      });
+    },
+    reply(messageId, text, uuid, card) {
+      return send(`/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
+        msg_type: card ? "interactive" : "text", content: JSON.stringify(card || { text }), uuid,
+      });
     },
   };
 }

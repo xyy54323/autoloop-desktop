@@ -2,10 +2,14 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
-import { feishuEvent, feishuSource } from "../shared/feishu.mjs";
+import { feishuEvent, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
+import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
+import { isConnectedAgent } from "../shared/agents.mjs";
+import { resultCard, taskCard } from "./feishu-cards.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
-const finished = new Set(["done", "nothing", "cancelled"]);
+const finished = new Set(["done", "nothing", "failed", "cancelled"]);
+const cardToast = (type, content) => ({ toast: { type, content } });
 
 export function privateText(event) {
   const { sender, message } = event || {};
@@ -73,6 +77,7 @@ export class FeishuConnection {
       enabled: this.settings.enabled === true,
       phase: this.phase, problem: this.problem, pending: deliveries.filter(item => !item.doneAt).length,
       code: this.pairing?.until > Date.now() ? this.pairing.code : "",
+      workspaces: this.settings.enabled ? await this.desk.feishuWorkspaces().catch(() => []) : [],
     };
   }
 
@@ -125,10 +130,11 @@ export class FeishuConnection {
       onState: phase => {
         if (this.generation !== generation) return;
         this.phase = phase;
-        this.problem = phase === "failed" ? "飞书长连接失败，请检查应用凭据后重连。" : "";
+        this.problem = phase === "failed" ? "飞书长连接失败。请检查网络和应用状态，并在「事件与回调」中选择使用长连接。" : "";
         if (phase === "connected") this.pollSoon();
       },
       onMessage: event => this.queue(() => this.receive(event, generation)),
+      onCardAction: event => this.cardAction(event, generation),
     });
     try {
       if (verify) await transport.verify();
@@ -192,6 +198,17 @@ export class FeishuConnection {
     });
   }
 
+  updateWorkspace(input, remove = false) {
+    return this.queue(async () => {
+      if (!this.settings.enabled) throw new Error("请先连接飞书。");
+      if (input.id && this.settings.deliveries.some(item => item.workspace?.id === input.id && !item.doneAt))
+        throw new Error("这个工作区还有飞书任务在处理。");
+      if (remove) await this.desk.deleteFeishuWorkspace(input);
+      else await this.desk.saveFeishuWorkspace(input);
+      return this.status();
+    });
+  }
+
   async receive(event, generation) {
     if (!this.transport || this.generation !== generation) return;
     const message = privateText(event);
@@ -204,6 +221,17 @@ export class FeishuConnection {
       return;
     }
     if (owner !== this.settings.owner || chat !== this.settings.chat || text.startsWith("绑定 ")) return;
+    if (text.trim() === "发任务") {
+      const workspaces = await this.desk.feishuWorkspaces();
+      const uuid = createHash("sha256").update(`task-card:${id}`).digest("hex").slice(0, 40);
+      try {
+        const card = workspaces.length ? taskCard(workspaces) : null;
+        await this.transport.reply(id, "请在 Autoloop 的「消息接入 → 飞书」添加工作区。", uuid, card);
+      } catch (error) {
+        this.problem = error.code === "FEISHU_ACCESS_POLICY" ? error.message : "飞书任务卡片发送失败，请检查机器人发送消息权限后重试。";
+      }
+      return;
+    }
     if (this.settings.deliveries.some(item => item.id === id)) return;
     if (this.settings.deliveries.filter(item => !item.doneAt).length >= 50) {
       this.problem = "待回复的飞书消息已满，请在任务完成后重发。";
@@ -214,6 +242,56 @@ export class FeishuConnection {
     deliveries.push({ id, text: Array.from(text).slice(0, 4000).join(""), uuid: randomUUID(), at: now });
     await this.save({ ...this.settings, deliveries });
     this.pollSoon();
+  }
+
+  async cardAction(payload, generation) {
+    let expired = false;
+    let timer;
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => {
+        expired = true;
+        resolve(cardToast("info", "提交未确认，请稍后重试。"));
+      }, 2200);
+    });
+    try {
+      return await Promise.race([deadline, this.queue(async () => {
+        if (expired) return cardToast("error", "调度繁忙，请重试。");
+        return this.acceptCard(payload?.event || payload, generation, () => expired);
+      }).catch(() => cardToast("error", "任务未提交，请在 Autoloop 检查工作区配置。"))]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async acceptCard(event, generation, expired) {
+    const { operator, context, action } = event || {};
+    const { action: kind, issuedAt } = action?.value || {};
+    const id = context?.open_message_id;
+    if (!this.transport || this.generation !== generation || !this.settings.owner ||
+        operator?.open_id !== this.settings.owner || context?.open_chat_id !== this.settings.chat ||
+        !/^om_[a-zA-Z0-9_-]{1,100}$/.test(id || "") || kind !== "submit_task")
+      return cardToast("error", "请在已绑定的机器人私聊提交任务。");
+    if (!Number.isSafeInteger(issuedAt) || issuedAt > Date.now() || Date.now() - issuedAt >= lifetime)
+      return cardToast("error", "任务卡片已过期，请重新发送「发任务」。");
+    if (this.settings.deliveries.some(item => item.id === id)) return cardToast("info", "这张卡片已提交。");
+    const workspaceId = action.form_value?.workspace;
+    const text = typeof action.form_value?.task === "string" ? action.form_value.task.trim() : "";
+    if (typeof workspaceId !== "string" || !feishuWorkspaceId.test(workspaceId) || !text || Array.from(text).length > 1500)
+      return cardToast("error", "请选择工作区并填写任务内容。");
+    const workspace = (await this.desk.feishuWorkspaces()).find(item => item.id === workspaceId);
+    if (!workspace) return cardToast("error", "工作区已移除，请重新发送「发任务」。");
+    const platform = await this.desk.platform.read();
+    if (!platform.workflows.some(isWorkflowEnabled)) return cardToast("error", "请先在 Autoloop 启用工作流。");
+    if (platform.router.mode !== "agent" || !platform.agents.some(agent => agent.id === platform.router.agentId && isConnectedAgent(agent)))
+      return cardToast("error", "请先在 Autoloop 的「Agent → 调度设置」选定调度 Agent。");
+    const now = Date.now();
+    const deliveries = this.settings.deliveries.filter(item => !item.doneAt || now - item.doneAt < lifetime);
+    if (deliveries.filter(item => !item.doneAt).length >= 50) return cardToast("error", "待处理任务已满，请稍后再试。");
+    if (expired()) return cardToast("error", "调度繁忙，请重试。");
+    deliveries.push({ id, text, uuid: randomUUID(), at: now, workspace });
+    await this.save({ ...this.settings, deliveries });
+    this.pollSoon();
+    return cardToast("success", "任务已提交，完成后会在这里收到结果。");
   }
 
   pollSoon() {
@@ -239,9 +317,14 @@ export class FeishuConnection {
       if (transport !== this.transport) return;
       try {
         if (!item.eventId) {
+          if (item.workspace) {
+            const ruleLoaded = (await this.desk.request("/v1/state")).lines.some(line => line.name === item.workspace.ruleName);
+            if (!ruleLoaded && Date.now() - item.at < 15000) continue;
+          }
           const identity = createHash("sha256").update(`${this.settings.appId}:${item.id}`).digest("hex");
           const event = await this.desk.request("/v1/events", {
-            id: identity, type: feishuEvent, subject: identity, summary: "飞书私聊消息", detail: item.text,
+            id: identity, type: item.workspace ? feishuWorkspaceEvent(item.workspace.id) : feishuEvent,
+            subject: identity, summary: item.workspace ? `飞书任务 · ${item.workspace.name}` : "飞书私聊消息", detail: item.text,
           }, credential);
           if (!Number.isSafeInteger(event.event) || event.event < 1) throw new Error("invalid event id");
           item.eventId = event.event;
@@ -249,9 +332,9 @@ export class FeishuConnection {
           changed = true;
         }
         const result = await this.desk.request(`/v1/events/${item.eventId}`, undefined, credential);
-        let reply;
+        let reply, success = false, workflows = [];
         if (!result.routed?.length) {
-          reply = result.paused?.length ? "匹配的任务已暂停。" : "没有任务匹配这条消息。请在 Autoloop 配置「飞书」事件来源。";
+          reply = result.paused?.length ? "匹配的任务已暂停。" : item.workspace ? "工作区未载入，请在 Autoloop 检查工作区设置后重试。" : "没有任务匹配这条消息。请在 Autoloop 配置「飞书」事件来源。";
         } else if (Date.now() - item.at > lifetime) {
           reply = "任务尚未返回结果，请在 Autoloop 查阅运行记录。";
         } else if (result.runs?.length && result.runs.every(run => finished.has(run.state))) {
@@ -260,19 +343,29 @@ export class FeishuConnection {
             const flow = flows.find(flow => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run);
             if (run.state === "cancelled" || flow?.state === "cancelled") return "任务已停止。";
             if (flow && !["done", "failed"].includes(flow.state)) return null;
-            if (flow?.state === "failed") return "工作流执行失败，请在 Autoloop 查看详情。";
+            if (run.state === "failed" || flow?.state === "failed") return "工作流执行失败，请在 Autoloop 查看详情。";
             if (run.summary === null) return "任务已结束，可以在 Autoloop 查看详情。";
             return flow?.summary || run.summary || "任务已结束，可以在 Autoloop 查看详情。";
           });
-          if (outputs.every(Boolean)) reply = outputs.join("\n\n");
+          if (outputs.every(Boolean)) {
+            reply = outputs.join("\n\n");
+            const matched = result.runs.map(run => flows.find(flow => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run));
+            workflows = [...new Set(matched.filter(flow => flow?.hasWorkflow).map(flow => flow.name))];
+            success = result.runs.every((run, index) => ["done", "nothing"].includes(run.state) &&
+              (!matched[index] || matched[index].state === "done"));
+          }
         }
         if (!reply || transport !== this.transport) continue;
-        await transport.reply(item.id, Array.from(reply).slice(0, 4000).join(""), item.uuid);
+        const summary = Array.from(reply).slice(0, 4000).join("");
+        if (item.workspace) await transport.sendCard(this.settings.chat, resultCard({
+          workspace: item.workspace.name, summary, success, workflows, runs: (result.runs || []).map(run => run.run),
+        }), item.uuid);
+        else await transport.reply(item.id, summary, item.uuid);
         item.doneAt = Date.now();
         changed = true;
         this.problem = "";
-      } catch {
-        this.problem = "飞书任务或回复暂时无法确认，稍后重试。";
+      } catch (error) {
+        this.problem = error.code === "FEISHU_ACCESS_POLICY" ? error.message : "飞书任务或回复暂时无法确认，稍后重试。";
         break;
       }
     }

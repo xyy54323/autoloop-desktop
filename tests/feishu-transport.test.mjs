@@ -42,3 +42,40 @@ test("HTTP, DNS, certificate and timeout failures remain distinct from credentia
     });
   }
 });
+
+test("Feishu verifies and sends interactive cards with the current OAuth endpoint", async t => {
+  const requests = [];
+  const transport = feishuTransport({
+    appId: "cli_fixture", appSecret: secret, onMessage() {}, onState() {},
+    async fetchImpl(url, options) {
+      requests.push({ url, options });
+      return Response.json(requests.length === 1 ? { access_token: "fixture_token", expires_in: 7200 } : { code: 0 });
+    },
+  });
+  t.after(() => transport.close());
+  await transport.verify();
+  const card = { schema: "2.0", body: { elements: [] } };
+  await transport.sendCard("oc_bound", card, "uuid-example");
+  assert.equal(requests.length, 2, "reuse the verified token until it nears expiry");
+  assert.equal(requests[0].url, "https://accounts.feishu.cn/oauth/v3/token");
+  assert.deepEqual(Object.fromEntries(requests[0].options.body), {
+    grant_type: "client_credentials", client_id: "cli_fixture", client_secret: secret,
+  });
+  assert.equal(requests[1].options.headers.Authorization, "Bearer fixture_token");
+  assert.equal(requests[1].url, "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id");
+  assert.deepEqual(JSON.parse(requests[1].options.body), {
+    receive_id: "oc_bound", msg_type: "interactive", content: JSON.stringify(card), uuid: "uuid-example",
+  });
+});
+
+test("Feishu access policy rejection includes its safe request ID", async t => {
+  const logId = "20261118111213AABBCCDDEE";
+  await assert.rejects(verify(t, async () => Response.json({ code: 21001, msg: secret }, {
+    status: 403, headers: { "x-tt-logid": logId },
+  })), error => {
+    assert.match(error.message, /访问控制策略.*21001/);
+    assert(error.message.includes(logId));
+    assert(!error.message.includes(secret));
+    return true;
+  });
+});

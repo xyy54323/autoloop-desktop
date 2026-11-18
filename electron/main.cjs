@@ -11,6 +11,7 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 app.setName("Autoloop");
+if (process.platform === "win32") app.setAppUserModelId("AutoloopDesk");
 let window;
 let service;
 const html = path.join(__dirname, "../dist/index.html");
@@ -33,10 +34,17 @@ else {
       const { DeskService } = await import("../backend/service.mjs");
       service = new DeskService({
         ...(home ? { home } : {}),
-        ...(process.env.AUTOLOOP_DESK_CORE
-          ? { root: process.env.AUTOLOOP_DESK_CORE }
-          : {}),
+        ...(app.isPackaged ? {
+          root: path.join(process.resourcesPath, "core"),
+          node: path.join(process.resourcesPath, "node", "node.exe"),
+          python: path.join(process.resourcesPath, "python", "python.exe"),
+        } : {}),
+        ...(process.env.AUTOLOOP_DESK_CORE ? { root: process.env.AUTOLOOP_DESK_CORE } : {}),
       });
+      if (app.isPackaged) {
+        const { startInstalledRuntime } = await import("../backend/installed-runtime.mjs");
+        await startInstalledRuntime(service);
+      }
       const { FeishuConnection } = await import("../backend/feishu.mjs");
       const feishu = new FeishuConnection({ desk: service, secureStorage: safeStorage });
       const feishuActions = new Map([
@@ -44,6 +52,8 @@ else {
         ["feishuConnect", input => feishu.connect(input)],
         ["feishuDisconnect", () => feishu.disconnect()],
         ["feishuPair", () => feishu.pair()],
+        ["feishuSaveWorkspace", input => feishu.updateWorkspace(input)],
+        ["feishuDeleteWorkspace", input => feishu.updateWorkspace(input, true)],
       ]);
       void feishu.startSaved();
       app.once("before-quit", () => feishu.close());

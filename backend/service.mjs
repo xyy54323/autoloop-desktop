@@ -17,7 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scheduleCron } from "../shared/schedule.mjs";
 import { eventTrigger, eventType, matchesEventType, sameEventTrigger, taskEventWhen } from "../shared/task-events.mjs";
-import { feishuEvent, feishuSource } from "../shared/feishu.mjs";
+import { feishuEvent, feishuSource, feishuWorkspace, feishuWorkspaceEvent, feishuWorkspaceId, feishuWorkspaceTitle } from "../shared/feishu.mjs";
 import { Platform } from "./platform.mjs";
 import { readAgentModels } from "./agent-models.mjs";
 import { History } from "./history.mjs";
@@ -82,7 +82,7 @@ export class DeskService {
           throw new Error(error.stderr?.trim() || "配置校验失败。");
         }));
     this.pending = Promise.resolve();
-    this.platform = new Platform(this);
+    this.platform = new Platform(this, options.python);
     this.history = new History(this);
   }
 
@@ -167,7 +167,7 @@ export class DeskService {
     }
     return {
       revision,
-      tasks: rules.rules.filter(rule => !this.platform.isTestRule(rule, rules.agents)).map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
+      tasks: rules.rules.filter(rule => !this.platform.isTestRule(rule, rules.agents) && !feishuWorkspace(rule)).map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
       agents: Object.entries(rules.agents).map(([id, agent]) => ({
         id,
         name: agent.name,
@@ -222,7 +222,7 @@ export class DeskService {
     return operation;
   }
 
-  saveTask(input) {
+  saveTask(input, { workspace } = {}) {
     return this.mutate(input.revision, async (rules) => {
       const name = text(input.name, "任务名称", 100);
       const existing = rules.rules.find(
@@ -230,11 +230,11 @@ export class DeskService {
       );
       if (input.originalName && !existing)
         throw new Error("任务已被删除，请刷新。");
-      if (existing && name !== existing.name)
+      if (!workspace && existing && name !== existing.name)
         throw new Error("已保存的任务名称保持不变，请新建任务。");
-      if (!existing && rules.rules.some((rule) => rule.name === name))
+      if (rules.rules.some((rule) => rule !== existing && rule.name === name))
         throw new Error("任务名称已存在。");
-      if (!Object.hasOwn(rules.agents, input.agent))
+      if (!input.workflowId && !Object.hasOwn(rules.agents, input.agent))
         throw new Error("请选择有效的智能体。");
       const folder = text(input.cwd, "工作目录", 2000);
       const cwd =
@@ -254,10 +254,10 @@ export class DeskService {
           if (input.workflowId === "auto" || input.schedule !== "manual" || input.resume) throw new Error("测试只能手动执行指定流程");
           await this.platform.readTest(input.testId, input.workflowId);
         } else if (input.workflowId !== "auto" && !platform.workflows.some(entry => entry.id === input.workflowId && isWorkflowEnabled(entry))) throw new Error("请选择已启用的工作流");
-        if (input.workflowId === "auto" && !platform.workflows.some(isWorkflowEnabled)) throw new Error("请先创建并启用至少一个工作流");
+        if (!workspace && input.workflowId === "auto" && !platform.workflows.some(isWorkflowEnabled)) throw new Error("请先创建并启用至少一个工作流");
         await this.platform.ensureBridge();
-        const worker = rules.agents[input.agent]?.worker || Object.values(rules.agents)[0]?.worker;
-        to = `desk-task-${hash(name).slice(0, 16)}`;
+        const worker = rules.agents[input.agent]?.worker || await this.localWorker();
+        to = `desk-task-${hash(workspace || name).slice(0, 16)}`;
         const initialState = input.initialState || (existing && this.platform.workflowOf(existing, rules.agents) === input.workflowId ? this.platform.stateOf(existing, rules.agents) : {});
         if (!input.initialState) delete initialState.input;
         rules.agents[to] = this.platform.bridgeAgent(input.workflowId, worker, prompt, initialState, input.testId);
@@ -269,7 +269,7 @@ export class DeskService {
         const unchanged = previousTrigger?.source === input.eventSource
           && previousTrigger?.types.join(", ") === input.eventTypes;
         when = input.eventSource === feishuSource
-          ? { source: feishuSource, types: [feishuEvent] }
+          ? { source: feishuSource, types: [workspace ? feishuWorkspaceEvent(workspace) : feishuEvent] }
           : unchanged ? existing.when : taskEventWhen(input);
         if (when.source !== "local" && !Object.hasOwn(rules.sources, when.source)) throw new Error("这个事件来源尚未接入。");
       } else {
@@ -296,6 +296,47 @@ export class DeskService {
       if (existing) rules.rules[rules.rules.indexOf(existing)] = value;
       else rules.rules.push(value);
     });
+  }
+
+  async localWorker() {
+    const config = JSON.parse(await readFile(path.join(this.home, "config.json"), "utf8"));
+    if (!config.worker?.name) throw new Error("没有本机接单程序");
+    return config.worker.name;
+  }
+
+  async feishuWorkspaces() {
+    const { rules } = await this.configuration();
+    return rules.rules.map(feishuWorkspace).filter(Boolean);
+  }
+
+  async saveFeishuWorkspace(input) {
+    const { rules, revision } = await this.configuration();
+    const entries = rules.rules.map(feishuWorkspace).filter(Boolean);
+    const existing = entries.find(item => item.id === input.id);
+    if (input.id && !existing) throw new Error("工作区已删除，请刷新。");
+    if (!existing && entries.length >= 20) throw new Error("飞书最多配置 20 个工作区。");
+    const name = text(input.name, "工作区名称", 40);
+    if (/[\r\n]/.test(name)) throw new Error("工作区名称须为一行。");
+    if (existing && (existing.name !== name || existing.cwd !== input.cwd)) await this.checkTaskIdle(existing.ruleName);
+    await this.saveTask({
+      revision, originalName: existing?.ruleName, name: feishuWorkspaceTitle + name, cwd: input.cwd,
+      prompt: "处理用户在飞书任务卡片中提交的任务。", workflowId: "auto", schedule: "event",
+      eventSource: feishuSource,
+    }, { workspace: existing?.id || randomUUID() });
+    return this.feishuWorkspaces();
+  }
+
+  async deleteFeishuWorkspace(input) {
+    if (!feishuWorkspaceId.test(input.id || "")) throw new Error("工作区编号无效。");
+    const { rules, revision } = await this.configuration();
+    const target = rules.rules.find(rule => feishuWorkspace(rule)?.id === input.id);
+    if (!target) throw new Error("工作区已删除，请刷新。");
+    await this.mutate(revision, async draft => {
+      await this.checkTaskIdle(target.name);
+      draft.rules = draft.rules.filter(rule => rule.name !== target.name);
+      if (!draft.rules.some(rule => rule.to === target.to)) delete draft.agents[target.to];
+    });
+    return this.feishuWorkspaces();
   }
 
   async createFeishuSourceKey() {
@@ -345,14 +386,15 @@ export class DeskService {
     throw new Error("调度服务尚未载入事件规则，请稍后重试。");
   }
 
+  async checkTaskIdle(name) {
+    const state = await this.request("/v1/state");
+    if (state.runs.some(run => run.rule === name && active(run)) || state.cards.some(card => card.rule === name))
+      throw new Error("请先停止任务，并处理待确认事项。");
+  }
+
   deleteTask(input) {
     return this.mutate(input.revision, async (rules) => {
-      const state = await this.request("/v1/state");
-      if (
-        state.runs.some((run) => run.rule === input.name && active(run)) ||
-        state.cards.some((card) => card.rule === input.name)
-      )
-        throw new Error("请先停止任务，并处理待确认事项。");
+      await this.checkTaskIdle(input.name);
       if (!rules.rules.some((rule) => rule.name === input.name))
         throw new Error("任务不存在。");
       rules.rules = rules.rules.filter((rule) => rule.name !== input.name);

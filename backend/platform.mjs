@@ -17,7 +17,7 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 const validId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(id);
 
 export class Platform {
-  constructor(desk) { this.desk = desk; this.directory = path.join(desk.home, "desk"); this.file = path.join(this.directory, "platform.json"); this.pending = Promise.resolve(); this.python = process.env.AUTOLOOP_DESK_PYTHON || (existsSync("F:/env/agent-autoloop/Scripts/python.exe") ? "F:/env/agent-autoloop/Scripts/python.exe" : "python"); }
+  constructor(desk, python) { this.desk = desk; this.directory = path.join(desk.home, "desk"); this.file = path.join(this.directory, "platform.json"); this.pending = Promise.resolve(); this.python = process.env.AUTOLOOP_DESK_PYTHON || python || (existsSync("F:/env/agent-autoloop/Scripts/python.exe") ? "F:/env/agent-autoloop/Scripts/python.exe" : "python"); }
   async read() {
     let raw;
     try { raw = await readFile(this.file, "utf8"); }
@@ -156,7 +156,7 @@ export class Platform {
     if (errors.length) throw new Error(errors.join("\n"));
     await mkdir(this.directory, { recursive: true });
     const checkFile = path.join(this.directory, `.check-${randomUUID()}.py`);
-    try { await writeFile(checkFile, generateWorkflowCode(workflow), { mode: 0o600 }); await exec(this.python, ["-c", "import sys; from pathlib import Path; from langgraph.graph import StateGraph; compile(Path(sys.argv[1]).read_text(encoding='utf-8'), 'workflow.py', 'exec')", checkFile], { timeout: 15000, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } }); }
+    try { await writeFile(checkFile, generateWorkflowCode(workflow), { mode: 0o600 }); await exec(this.python, ["-B", "-c", "import sys; from pathlib import Path; from langgraph.graph import StateGraph; compile(Path(sys.argv[1]).read_text(encoding='utf-8'), 'workflow.py', 'exec')", checkFile], { timeout: 15000, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } }); }
     catch (error) { throw new Error(`Python 代码检查失败：${error.stderr || error.message}`); }
     finally { await unlink(checkFile).catch(() => {}); }
   }
@@ -203,6 +203,22 @@ export class Platform {
     await writeFile(path.join(dir, "agent.ts"), source, "utf8");
   }
   bridgeAgent(workflowId, worker, instruction, initialState = {}, testId = null) { return { name: workflowId === "auto" ? "工作流调度器" : "LangGraph 工作流", use: "desk-flow", worker, access: "read", timeout: 180, command: [this.desk.node, path.join(project, "runtime/runner.mjs"), "--home", this.desk.home, "--core", this.desk.root, "--python", this.python, "--workflow", workflowId, "--input", instruction, "--state", JSON.stringify(initialState), ...(testId ? ["--test-id", testId] : [])] }; }
+  async relocateBridge() {
+    const { rules, revision } = await this.desk.configuration();
+    const prefix = this.bridgeAgent("auto", "", "").command.slice(0, 8);
+    const managed = Object.entries(rules.agents).filter(([id, agent]) => {
+      const command = agent.command;
+      return id.startsWith("desk-task-") && agent.use === "desk-flow" &&
+        command?.[2] === "--home" && command[3] === this.desk.home &&
+        command[4] === "--core" && command[6] === "--python" && command[8] === "--workflow" &&
+        prefix.some((value, index) => value !== command[index]);
+    });
+    if (!managed.length) return;
+    await this.ensureBridge();
+    await this.desk.mutate(revision, draft => {
+      for (const [id, agent] of managed) draft.agents[id].command = [...prefix, ...agent.command.slice(8)];
+    });
+  }
   async runWorkflow(input) {
     const data = await this.read();
     const entry = data.workflows.find(workflow => workflow.id === input.id);
@@ -220,7 +236,6 @@ export class Platform {
     }
     const { rules, revision } = await this.desk.configuration();
     const agent = Object.entries(rules.agents).find(([, agent]) => agent.worker)?.[0];
-    if (!agent) throw new Error("没有本机接单程序");
     const name = `${testing ? "测试" : "工作流"} · ${workflow.name} · ${input.id.slice(0, 6)}`;
     const existing = testing ? rules.rules.find(rule => this.workflowOf(rule, rules.agents) === input.id && rules.agents[rule.to]?.command?.includes("--test-id")) : rules.rules.find(rule => rule.name === name);
     await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
@@ -240,11 +255,11 @@ export class Platform {
   async checkpoints(input) {
     if (!validId(input.id) || (input.before !== undefined && !validId(input.before))) throw new Error("检查点编号无效");
     const directory = path.join(this.directory, "runs", input.id);
-    const { stdout } = await exec(this.python, [path.join(project, "runtime/read_checkpoints.py"), directory, input.before || ""], { windowsHide: true, timeout: 15000, maxBuffer: 16000000, env: { ...process.env, PYTHONIOENCODING: "utf-8" } });
+    const { stdout } = await exec(this.python, ["-B", path.join(project, "runtime/read_checkpoints.py"), directory, input.before || ""], { windowsHide: true, timeout: 15000, maxBuffer: 16000000, env: { ...process.env, PYTHONIOENCODING: "utf-8" } });
     return JSON.parse(stdout);
   }
   async runtimeStatus() {
-    try { const { stdout } = await exec(this.python, ["-c", "import importlib.metadata; print(importlib.metadata.version('langgraph'))"], { windowsHide: true, timeout: 15000 }); return { available: true, version: stdout.trim(), python: this.python }; }
+    try { const { stdout } = await exec(this.python, ["-B", "-c", "import importlib.metadata; print(importlib.metadata.version('langgraph'))"], { windowsHide: true, timeout: 15000 }); return { available: true, version: stdout.trim(), python: this.python }; }
     catch { return { available: false, version: "", python: this.python }; }
   }
 }

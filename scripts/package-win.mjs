@@ -1,0 +1,73 @@
+import { spawn } from "node:child_process";
+import { cp, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+const root = path.resolve(import.meta.dirname, "..");
+const output = path.join(root, "artifacts", "installer");
+const git = process.env.AUTOLOOP_PACKAGE_GIT || "F:/APP/Git/cmd/git.exe";
+const core = process.env.AUTOLOOP_PACKAGE_CORE || path.resolve(root, "../agent-autoloop");
+const python = process.env.AUTOLOOP_PACKAGE_PYTHON || "F:/env/python";
+const uv = process.env.AUTOLOOP_PACKAGE_UV || "F:/tool/uv/uv.exe";
+const iscc = process.env.AUTOLOOP_PACKAGE_ISCC || "F:/tool/innosetup/app/ISCC.exe";
+const coreCommit = "8e96e1c8faa5238f873b4ab3721c281a2d13338e";
+const { version } = JSON.parse(await readFile(path.join(root, "package.json")));
+
+if (process.platform !== "win32" || process.arch !== "x64" || Number(process.versions.node.split(".")[0]) < 24)
+  throw new Error("打包需要 Windows x64 与 Node.js 24 或更新版本。");
+if (!process.env.npm_execpath) throw new Error("请通过 npm run package:win 运行打包。");
+
+async function run(program, args, cwd = root, env = process.env) {
+  await new Promise((resolve, reject) => {
+    const child = spawn(program, args, { cwd, env, stdio: "inherit", windowsHide: true });
+    child.once("error", reject);
+    child.once("exit", (code, signal) => code === 0 ? resolve() : reject(new Error(`${path.basename(program)} 构建失败（${code ?? signal}）`)));
+  });
+}
+
+await mkdir(output, { recursive: true });
+const stage = await mkdtemp(path.join(output, "build-"));
+const payload = path.join(stage, "payload");
+const electron = path.join(root, "node_modules", "electron", "dist");
+const app = path.join(payload, "resources", "app");
+const coreOut = path.join(payload, "resources", "core");
+const nodeOut = path.join(payload, "resources", "node");
+const pythonOut = path.join(payload, "resources", "python");
+
+await run(process.execPath, ["scripts/build.mjs"]);
+await cp(electron, payload, {
+  recursive: true,
+  filter: src => !["default_app.asar", "electron.zip"].includes(path.basename(src)),
+});
+await rename(path.join(payload, "electron.exe"), path.join(payload, "Autoloop.exe"));
+await Promise.all([app, coreOut, nodeOut, pythonOut].map(dir => mkdir(dir, { recursive: true })));
+await Promise.all(["package.json", "package-lock.json", "dist", "electron", "backend", "shared", "runtime"].map(entry =>
+  cp(path.join(root, entry), path.join(app, entry), {
+    recursive: true,
+    filter: src => !["__pycache__", ".pytest_cache"].includes(path.basename(src)),
+  })));
+await copyFile(process.execPath, path.join(nodeOut, "node.exe"));
+await copyFile(path.join(path.dirname(process.execPath), "LICENSE"), path.join(nodeOut, "LICENSE"));
+
+const coreArchive = path.join(stage, "core.tar");
+await run(git, ["archive", "--format=tar", `--output=${coreArchive}`, coreCommit,
+  "bin", "cli", "host", "kernel", "plugins", "protocol", "worker", "package.json", "LICENSE"], core);
+await run("tar.exe", ["-xf", coreArchive, "-C", coreOut]);
+await writeFile(path.join(coreOut, "autoloop-commit.txt"), coreCommit);
+
+const pythonFiles = (await readdir(python)).filter(name =>
+  /^(?:[^.]+\.(?:exe|dll|pyd|cat)|python313\.zip|LICENSE\.txt)$/i.test(name));
+await Promise.all(pythonFiles.map(name => copyFile(path.join(python, name), path.join(pythonOut, name))));
+await writeFile(path.join(pythonOut, "python313._pth"), "python313.zip\r\n.\r\nLib/site-packages\r\n../app/runtime\r\nimport site\r\n");
+const npmEnvironment = Object.fromEntries(Object.entries(process.env)
+  .filter(([name]) => !/^npm_config_(allow_scripts|python|store[-_]dir)$/i.test(name)));
+await Promise.all([
+  run(process.execPath, [process.env.npm_execpath, "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], app, npmEnvironment),
+  run(uv, ["pip", "install", "--link-mode", "copy", "--python", path.join(pythonOut, "python.exe"),
+    "--target", path.join(pythonOut, "Lib", "site-packages"), "-r", path.join(root, "runtime", "requirements.txt")]),
+]);
+await run(path.join(pythonOut, "python.exe"), ["-c", "import workflow_runtime; from langgraph.graph import StateGraph; from langgraph.checkpoint.sqlite import SqliteSaver"]);
+await run(iscc, ["/Q", `/DPayloadDir=${payload}`, `/DAppVersion=${version}`, `/O${output}`, path.join(root, "installer", "autoloop.iss")]);
+const buildDirectory = await realpath(stage);
+if (path.dirname(buildDirectory) !== await realpath(output)) throw new Error("临时构建目录不在打包目录内。");
+await rm(buildDirectory, { recursive: true, maxRetries: 5, retryDelay: 100 });
+console.log(path.join(output, `Autoloop-Setup-${version}-x64.exe`));
