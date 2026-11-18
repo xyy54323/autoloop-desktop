@@ -70,6 +70,7 @@ export class FeishuConnection {
     const { appId, appSecret, owner, deliveries } = this.settings;
     return {
       appId: appId || "", hasSecret: Boolean(appSecret), bound: Boolean(owner),
+      enabled: this.settings.enabled === true,
       phase: this.phase, problem: this.problem, pending: deliveries.filter(item => !item.doneAt).length,
       code: this.pairing?.until > Date.now() ? this.pairing.code : "",
     };

@@ -135,6 +135,7 @@ try {
   const appId = "cli_integrationfixture", appSecret = "integration_fixture_secret";
   const connected = await feishu.connect({ appId, appSecret });
   assert.equal(connected.phase, "connected");
+  assert.equal(connected.enabled, true);
   assert(!JSON.stringify(connected).includes(appSecret));
   assert(!(await readFile(feishu.file, "utf8")).includes(appSecret));
   assert((await desk.snapshot()).eventSources.some(source => source.id === feishuSource && source.name === "飞书"));
@@ -184,6 +185,7 @@ try {
   assert.deepEqual(replies, [{ id: "om_text", text: "消息接入验收通过" }]);
   assert.equal((await feishu.status()).pending, 0);
   await feishu.disconnect();
+  assert.equal((await feishu.status()).enabled, false);
   assert.equal((await feishu.status()).phase, "disconnected");
   await client.onMessage(notification("afterDisconnect", "不应接收"));
   assert.equal((await feishu.status()).pending, 0);

@@ -593,11 +593,11 @@ main {
 .task-event-test-body { display: grid; gap: 8px; margin: 10px 0; }
 .task-event-test-body textarea { width: 100%; resize: vertical; }
 .task-event-test-body .input-action { align-items: center; }
-.message-connection { max-width: 740px; margin-top: 24px; padding: 20px; border: 1px solid #d7dee5; border-radius: 10px; }
-.message-connection header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
-.message-connection h2 { margin: 0; font-size: 18px; }
-.message-connection [data-connection-status] { color: #53636f; }
-.message-connection [data-connection-status].connected { color: #286849; }
+.message-connections { margin-top: 24px; }
+.message-connections .external-row { padding-left: 12px; }
+.message-connections .external-settings { padding-bottom: 16px; }
+.external-mark.feishu { background: #e6f2fb; color: #28618d; }
+.external-mark.feishu svg { width: 17px; height: 17px; }
 .message-connection-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .message-pairing { margin-top: 18px; padding-top: 15px; border-top: 1px solid #e0e5e9; }
 .message-pairing code { display: inline-block; padding: 6px 10px; background: #f0f3f5; border-radius: 4px; user-select: all; }
@@ -1311,14 +1311,14 @@ main {
 .workflow-card strong { font-size: 16px; line-height: 1.35; }
 .workflow-open .small-note { font-size: 13px; line-height: 1.4; }
 .workflow-card-actions { align-self: center; gap: 8px; }
-.workflow-switch { width: 36px; height: 21px; padding: 0; border: 0; border-radius: 12px; background: #b5bbc1; position: relative; flex-shrink: 0; }
-.workflow-switch > span { position: absolute; left: 3px; top: 3px; width: 15px; height: 15px; border-radius: 50%; background: #fff; transition: transform .15s; }
-.workflow-switch[aria-checked=true] { background: #4e6d59; }
-.workflow-switch[aria-checked=true] > span { transform: translateX(15px); }
-.workflow-switch:focus-visible { outline: 2px solid #7c9987; outline-offset: 3px; }
-.workflow-switch:disabled { opacity: .55; cursor: wait; }
-.workflow-switch[aria-busy=true]:disabled { opacity: 1; }
-@media(prefers-reduced-motion:reduce) { .workflow-switch > span { transition: none; } }
+:is(.workflow-switch, .connection-switch) { width: 36px; height: 21px; padding: 0; border: 0; border-radius: 12px; background: #b5bbc1; position: relative; flex-shrink: 0; }
+:is(.workflow-switch, .connection-switch) > span { position: absolute; left: 3px; top: 3px; width: 15px; height: 15px; border-radius: 50%; background: #fff; transition: transform .15s; }
+:is(.workflow-switch, .connection-switch)[aria-checked=true] { background: #4e6d59; }
+:is(.workflow-switch, .connection-switch)[aria-checked=true] > span { transform: translateX(15px); }
+:is(.workflow-switch, .connection-switch):focus-visible { outline: 2px solid #7c9987; outline-offset: 3px; }
+:is(.workflow-switch, .connection-switch):disabled { opacity: .55; cursor: wait; }
+:is(.workflow-switch, .connection-switch)[aria-busy=true]:disabled { opacity: 1; }
+@media(prefers-reduced-motion:reduce) { :is(.workflow-switch, .connection-switch) > span { transition: none; } }
 .workflow-card-actions .state-text { margin-right: 4px; }
 
 .sidebar-flow-row { display: flex; align-items: center; border-radius: 4px; margin-bottom: 3px; min-height: 35px; }

@@ -1472,10 +1472,76 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator('[data-view="connections"]').click();
   await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "未连接");
   assert.equal(await page.locator('[data-view="connections"]').innerText(), "消息接入");
+  const feishuSwitch = page.getByRole("switch", { name: "启用飞书接入" });
+  assert.equal((await page.locator(".message-connections .external-row").boundingBox()).height, density.height);
+  assert(await page.locator("#feishu-settings").isHidden());
+  assert.equal(await feishuSwitch.getAttribute("aria-checked"), "false");
+  await feishuSwitch.click();
+  await page.waitForSelector("#feishu-settings");
+  assert.equal(await page.locator("#feishu-app-id").evaluate(el => el === document.activeElement), true);
   assert.equal(await page.locator("#feishu-app-secret").getAttribute("type"), "password");
   assert(await page.locator("#feishu-pairing").isHidden());
-  assert(!existsSync(path.join(home, "desk/feishu.json")), "viewing the connection page must not provision a key");
-  console.log("PASS message connections navigation and unconfigured Feishu form");
+  await page.locator(".message-connections .external-expand").click();
+  assert(await page.locator("#feishu-settings").isHidden());
+  assert(!existsSync(path.join(home, "desk/feishu.json")), "expanding a new connection must not provision a key");
+  await desktop.evaluate(({ ipcMain }) => {
+    const original = ipcMain._invokeHandlers.get("desk");
+    const saved = { appId: "cli_testfixture", hasSecret: true, bound: true, enabled: false, phase: "disconnected", problem: "", pending: 0, code: "" };
+    let rejectConnect = true;
+    ipcMain.removeHandler("desk");
+    ipcMain.handle("desk", async (...args) => {
+      const [, method, input] = args;
+      if (method === "feishuStatus") return { ok: true, data: { ...saved } };
+      if (method === "feishuConnect") {
+        if (input.appId !== saved.appId || input.appSecret !== undefined) return { ok: false, error: "未使用已保存的凭据" };
+        if (rejectConnect) {
+          rejectConnect = false;
+          await new Promise(resolve => { globalThis.releaseConnectionSmoke = resolve; });
+          return { ok: false, error: "模拟连接失败" };
+        }
+        saved.enabled = true;
+        saved.phase = "connected";
+        return { ok: true, data: { ...saved } };
+      }
+      if (method === "feishuDisconnect") {
+        saved.enabled = false;
+        saved.phase = "disconnected";
+        return { ok: true, data: { ...saved } };
+      }
+      return original(...args);
+    });
+    globalThis.restoreConnectionSmokeHandler = () => {
+      ipcMain.removeHandler("desk");
+      ipcMain.handle("desk", original);
+    };
+  });
+  try {
+    await page.locator('[data-view="tasks"]').click();
+    await page.locator('[data-view="connections"]').click();
+    await waitForAsync(async () => document.querySelector("#feishu-app-id")?.value === "cli_testfixture");
+    await feishuSwitch.click();
+    await page.waitForSelector('#feishu-switch[aria-checked="true"][aria-busy="true"]');
+    await desktop.evaluate(async () => {
+      for (let attempt = 0; !globalThis.releaseConnectionSmoke && attempt < 200; attempt++)
+        await new Promise(resolve => setTimeout(resolve, 10));
+      globalThis.releaseConnectionSmoke();
+    });
+    await page.waitForSelector('#feishu-switch[aria-checked="false"]:not([aria-busy])');
+    await feishuSwitch.click();
+    await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "已连接");
+    assert(await page.locator("#feishu-settings").isHidden());
+    assert.equal(await feishuSwitch.getAttribute("aria-checked"), "true");
+    await page.screenshot({ path: "artifacts/connections-list.png" });
+    await feishuSwitch.click();
+    await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "未连接");
+    assert.equal(await feishuSwitch.getAttribute("aria-checked"), "false");
+  } finally {
+    await desktop.evaluate(() => {
+      globalThis.releaseConnectionSmoke?.();
+      globalThis.restoreConnectionSmokeHandler();
+    });
+  }
+  console.log("PASS compact connection row, collapsed settings, first-time setup, saved credential switch and failure rollback");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

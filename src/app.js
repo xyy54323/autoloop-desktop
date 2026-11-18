@@ -1193,7 +1193,7 @@ function render() {
   if (view === "connections") {
     $("#toolbar-actions").innerHTML = "";
     $("#status-left").textContent = "";
-    refreshConnections = mountConnections({ call: (...args) => window.desk.call(...args), toast, refresh });
+    refreshConnections = mountConnections({ call: (...args) => window.desk.call(...args), icon, toast, refresh });
     void refreshConnections();
   } else refreshConnections = null;
   if (view === "overview") overviewUI.mount(db, allRuns());
