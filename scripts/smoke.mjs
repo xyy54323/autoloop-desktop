@@ -1517,14 +1517,6 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
         saved.phase = "disconnected";
         return { ok: true, data: { ...saved } };
       }
-      if (method === "feishuSaveWorkspace") {
-        saved.workspaces = [{ id: "test-workspace", name: input.name, cwd: input.cwd }];
-        return { ok: true, data: { ...saved } };
-      }
-      if (method === "feishuDeleteWorkspace") {
-        saved.workspaces = saved.workspaces.filter(workspace => workspace.id !== input.id);
-        return { ok: true, data: { ...saved } };
-      }
       return original(...args);
     });
     globalThis.restoreConnectionSmokeHandler = () => {
@@ -1562,17 +1554,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     assert.doesNotMatch(await page.locator(".message-connections").innerText(), /飞书仅本人可用|配对码|绑定私聊|专用事件来源/);
     await page.getByRole("button", { name: "保存并连接" }).click();
     assert.equal(await setupDialog.count(), 0);
-    await page.locator("#feishu-workspace-name").fill("手机选的工作区");
-    await page.locator("#feishu-workspace-cwd").fill(home);
-    await page.getByRole("button", { name: "添加工作区" }).click();
-    await page.locator("#feishu-workspace-list").getByText("手机选的工作区").waitFor();
-    await page.locator("#feishu-workspace-list").getByRole("button", { name: "编辑" }).click();
-    await page.locator("#feishu-workspace-name").fill("手机工作区");
-    await page.getByRole("button", { name: "保存工作区" }).click();
-    await page.locator("#feishu-workspace-list").getByText("手机工作区", { exact: true }).waitFor();
-    await page.getByRole("button", { name: "删除工作区 手机工作区" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "删除", exact: true }).click();
-    await page.locator("#feishu-workspace-list li").waitFor({ state: "detached" });
+    assert.equal(await page.locator("#feishu-workspaces").count(), 0);
     await feishuSwitch.click();
     await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "未连接");
     assert.equal(await feishuSwitch.getAttribute("aria-checked"), "false");
@@ -1582,7 +1564,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       globalThis.restoreConnectionSmokeHandler();
     });
   }
-  console.log("PASS Feishu first connection, reconnect and workspace setup without pairing controls");
+  console.log("PASS Feishu connection credentials, reconnect and no workspace configuration panel");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

@@ -1,0 +1,83 @@
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { executeAgent } from "../runtime/agent-call.mjs";
+import { isConnectedAgent } from "../shared/agents.mjs";
+import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
+
+function explicitDirectories(text) {
+  const quoted = [...text.matchAll(/"([^"\r\n]+)"|“([^”\r\n]+)”|`([^`\r\n]+)`/g)];
+  const unquoted = text.replace(/"[^"\r\n]+"|“[^”\r\n]+”|`[^`\r\n]+`/g, " ");
+  const bare = process.platform === "win32"
+    ? unquoted.match(/(?:[a-z]:[\\/]|\\\\)[^\s，。；、！？,;]+/gi) || []
+    : [...unquoted.matchAll(/(?:^|\s)(\/[^\s，。；、！？,;]+)/g)].map(match => match[1]);
+  return [...new Set([...quoted.map(match => match[1] || match[2] || match[3]), ...bare])]
+    .filter(value => path.isAbsolute(value) && !/[\x00-\x1f]/.test(value) &&
+      (process.platform !== "win32" || /^[a-z]:[\\/]|^\\\\[^.?\\s][^\\/]*[\\/][^\\/]+/i.test(value)));
+}
+
+function directoryKey(value) {
+  const normalized = path.normalize(value);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+export async function chooseFeishuAction({ desk, message, conversation }) {
+  const [platform, workspaces] = await Promise.all([desk.platform.read(), desk.feishuWorkspaces()]);
+  const agent = platform.router.mode === "agent" && platform.agents.find(item => item.id === platform.router.agentId && isConnectedAgent(item));
+  if (!agent) return { response: "请先在 Autoloop 的「Agent → 调度设置」选好调度 Agent。" };
+
+  const workflows = platform.workflows.filter(isWorkflowEnabled).map(({ published }) => ({
+    id: published.id, name: published.name, description: published.description || "",
+  }));
+  const directories = explicitDirectories(message);
+  const cwd = path.join(desk.home, "desk", "feishu-router");
+  await mkdir(cwd, { recursive: true });
+  const prompt = [
+    "你是飞书中的 Autoloop 调度 Agent。通过 JSON 回复普通聊天、补问或安排工作，禁止调用工具、访问文件或直接执行任务。",
+    `工作流分配要求（仅用于选择工作流）：${platform.router.instruction}`,
+    '普通聊天、解释或补问输出 {"type":"reply","text":"给用户的回复"}。',
+    '用户明确要求配置工作区时输出 {"type":"workspace","workspace_name":"名称","workspace_path":"用户本条消息提供的确切完整路径"}。',
+    '用户明确要求执行任务时输出 {"type":"task","text":"要执行的任务","workflow_id":"启用的工作流 ID","workspace_id":"已有工作区 ID"}。只有用户明确给出新目录时，才用 workspace_path 和 workspace_name 代替 workspace_id。',
+    "选择工作区时以用户指定的名称或路径为准。未指定时，只有一个就用它，有多个就按任务内容匹配合适的工作区。无法确定时列出名称请用户选择。工作区没配置时，请用户发送用引号括起的完整本机路径。缺少匹配的工作流时告诉用户。",
+    "用最近对话理解用户补充的工作区名称。用户发来新的无关消息时单独处理，已经派发过的事项不要重新派发。只输出一个 JSON 对象。",
+    `已配置的工作区：${JSON.stringify(workspaces.map(({ id, name, cwd }) => ({ id, name, cwd })))}`,
+    `本条消息中用户提供的完整路径：${JSON.stringify(directories)}`,
+    `已启用的工作流：${JSON.stringify(workflows)}`,
+    `最近对话：${JSON.stringify(conversation)}`,
+    `本条消息：${JSON.stringify(message)}`,
+  ].join("\n");
+  const result = await executeAgent({ agent: { ...agent, access: "read", timeout: Math.min(agent.timeout || 5, 5) }, core: desk.root, cwd, prompt });
+  let choice;
+  try { choice = JSON.parse(result.text.match(/\{[\s\S]*\}/)?.[0]); }
+  catch { throw new Error("调度 Agent 没有返回可用回复"); }
+  const text = typeof choice?.text === "string" ? choice.text.trim().slice(0, 3000) : "";
+  if (choice?.type === "reply" && text) return { response: text };
+  if (!["task", "workspace"].includes(choice?.type)) throw new Error("调度 Agent 没有返回可用回复");
+
+  const workflow = workflows.find(item => item.id === choice.workflow_id);
+  if (choice.type === "task" && (!workflow || !text)) return { response: "没有找到适合处理这项任务的已启用工作流。" };
+  return { choice, text, workflow, directories };
+}
+
+export async function resolveFeishuWorkspace(desk, { choice, directories }) {
+  const workspaces = await desk.feishuWorkspaces();
+  const workspace = workspaces.find(item => item.id === choice.workspace_id);
+  if (workspace && (!directories.length || directories.some(value => directoryKey(value) === directoryKey(workspace.cwd)))) return { workspace };
+
+  const requested = directories.find(value => value === choice.workspace_path);
+  if (!requested) {
+    const hint = workspaces.length ? `可用工作区：${workspaces.map(item => item.name).join("、")}。\n` : "";
+    return { response: `${hint}请告诉我工作区名称，或发一个用引号括起的完整本机目录。` };
+  }
+  const existing = workspaces.find(item => directoryKey(item.cwd) === directoryKey(requested));
+  if (existing) return { workspace: existing };
+  const name = typeof choice.workspace_name === "string" && choice.workspace_name.trim().slice(0, 40) || path.basename(requested);
+  if (workspaces.some(item => item.name.toLowerCase() === name.toLowerCase()))
+    return { response: `「${name}」已用于其他目录，请为新工作区指定一个名称。` };
+  try {
+    const saved = await desk.saveFeishuWorkspace({ name, cwd: requested });
+    const created = saved.find(item => item.name === name);
+    return created ? { workspace: created } : { response: "新工作区未保存，请稍后重试。" };
+  } catch (error) {
+    return { response: `工作区设置失败。 ${error.message}` };
+  }
+}

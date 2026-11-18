@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { executeAgent } from "./agent-call.mjs";
 import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
 import { externalEvents } from "../shared/task-events.mjs";
-import { feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
+import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -49,8 +49,20 @@ export async function runFlow(options, hooks = {}) {
       if (events.length) run.events = events;
       const cardRequest = events.find(event => event.source === feishuSource && event.type.startsWith("workspace.") &&
         feishuWorkspaceId.test(event.type.slice("workspace.".length)) && typeof event.detail === "string");
-      if (cardRequest) run.input = cardRequest.detail;
-      const mode = run.workflowId !== "auto" ? "direct" : run.router.mode === "agent" ? "agent" : "manual";
+      let selectedByFeishu = false;
+      if (cardRequest) {
+        const detail = cardRequest.detail;
+        if (detail.startsWith(feishuDispatchPrefix) && run.workflowId === "auto") {
+          const dispatch = JSON.parse(detail.slice(feishuDispatchPrefix.length));
+          if (!run.catalog.some(workflow => workflow.id === dispatch.workflowId) || typeof dispatch.text !== "string")
+            throw new Error("飞书任务指定的工作流已不可用");
+          run.workflowId = dispatch.workflowId;
+          cardRequest.detail = dispatch.text;
+          selectedByFeishu = true;
+        }
+        run.input = cardRequest.detail;
+      }
+      const mode = selectedByFeishu ? "agent" : run.workflowId !== "auto" ? "direct" : run.router.mode === "agent" ? "agent" : "manual";
       const dispatcher = mode === "agent" ? run.agents.find(agent => agent.id === run.router.agentId) : null;
       run.dispatch = { mode, ...(dispatcher ? { agentId: dispatcher.id, agentName: dispatcher.name } : {}) };
       await save();

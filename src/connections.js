@@ -33,19 +33,6 @@ export function mountConnections({ call, icon, toast, refresh }) {
             </div>
             <button class="button primary" type="submit">保存并连接</button>
           </form>
-          <section class="feishu-workspaces" id="feishu-workspaces" hidden>
-            <h2>任务卡片工作区</h2>
-            <p class="small-note">在机器人私聊发送「发任务」，再选择工作区。</p>
-            <ul id="feishu-workspace-list"></ul>
-            <form id="feishu-workspace-form">
-              <div class="form-columns">
-                <div class="form-field"><label for="feishu-workspace-name">名称</label><input id="feishu-workspace-name" maxlength="40" required placeholder="例如 笔记"></div>
-                <div class="form-field"><label for="feishu-workspace-cwd">本机目录</label><div class="feishu-workspace-path"><input id="feishu-workspace-cwd" required placeholder="选择本机工作目录"><button type="button" class="button" id="feishu-workspace-pick">浏览</button></div></div>
-              </div>
-              <div class="message-connection-actions"><button class="button" type="submit" id="feishu-workspace-save">添加工作区</button><button class="button subtle" type="button" id="feishu-workspace-cancel" hidden>取消编辑</button></div>
-            </form>
-          </section>
-          <p class="small-note" id="feishu-pending" hidden></p>
           <p class="error" id="feishu-problem" role="alert" hidden></p>
         </div>
       </section>
@@ -58,50 +45,7 @@ export function mountConnections({ call, icon, toast, refresh }) {
   const appId = get("#feishu-app-id"), secret = get("#feishu-app-secret");
   const secretVisibility = get("#feishu-secret-visibility"), problem = get("#feishu-problem");
   const status = get("[data-connection-status]");
-  const workspaceList = get("#feishu-workspace-list"), workspaceForm = get("#feishu-workspace-form");
-  const workspaceName = get("#feishu-workspace-name"), workspaceCwd = get("#feishu-workspace-cwd");
-  const workspaceSave = get("#feishu-workspace-save"), workspaceCancel = get("#feishu-workspace-cancel");
   let busy = false, current, statusEpoch = 0, actionError = "";
-  let editingWorkspace, workspaceSnapshot;
-
-  function editWorkspace(item) {
-    editingWorkspace = item?.id;
-    workspaceName.value = item?.name || "";
-    workspaceCwd.value = item?.cwd || "";
-    workspaceSave.textContent = item ? "保存工作区" : "添加工作区";
-    workspaceCancel.hidden = !item;
-    if (item) workspaceName.focus();
-  }
-
-  function showWorkspaces(items) {
-    const snapshot = JSON.stringify(items);
-    if (workspaceSnapshot === snapshot) return;
-    workspaceSnapshot = snapshot;
-    workspaceList.replaceChildren(...items.map(item => {
-      const entry = document.createElement("li");
-      const copy = document.createElement("div");
-      const name = document.createElement("strong");
-      const cwd = document.createElement("span");
-      name.textContent = item.name;
-      cwd.textContent = item.cwd;
-      cwd.className = "small-note";
-      copy.append(name, cwd);
-      const edit = document.createElement("button");
-      edit.className = "button subtle";
-      edit.textContent = "编辑";
-      edit.onclick = () => editWorkspace(item);
-      const remove = document.createElement("button");
-      remove.className = "icon-button danger";
-      remove.innerHTML = icon("trash");
-      remove.setAttribute("aria-label", `删除工作区 ${item.name}`);
-      remove.onclick = async () => {
-        if (!await confirmAction({ title: "删除工作区", message: `从飞书任务卡片移除「${item.name}」？`, confirmLabel: "删除", danger: true })) return;
-        if (await action("feishuDeleteWorkspace", { id: item.id }) && editingWorkspace === item.id) editWorkspace();
-      };
-      entry.append(copy, edit, remove);
-      return entry;
-    }));
-  }
 
   function showSecret(visible) {
     secret.type = visible ? "text" : "password";
@@ -140,11 +84,6 @@ export function mountConnections({ call, icon, toast, refresh }) {
     status.textContent = needsSetup ? "待完成接入" : phases[state.phase] || "未连接";
     form.querySelector('[type="submit"]').textContent = needsSetup ? "完成接入" : "保存并连接";
     get(".connection-dot").classList.toggle("online", connected);
-    get("#feishu-workspaces").hidden = !state.enabled;
-    showWorkspaces(state.workspaces || []);
-    const pending = get("#feishu-pending");
-    pending.hidden = !state.pending;
-    pending.textContent = `${state.pending} 条消息待回复`;
     showProblem();
   }
   async function action(method, input) {
@@ -183,7 +122,7 @@ export function mountConnections({ call, icon, toast, refresh }) {
     if (input.appId.trim() !== current.appId || !(current.bound || current.privateAccess)) {
       if (!await confirmAction({
         title: "连接个人飞书应用",
-        message: "请确认应用的可用成员只有你，且已关闭外部用户单聊。连接后，在手机私聊机器人发送「发任务」即可打开卡片。",
+        message: "请确认应用的可用成员只有你，且已关闭外部用户单聊。连接后，可在飞书私聊机器人发消息。",
         confirmLabel: "连接",
       }) || !form.isConnected) return;
       input.personalApp = true;
@@ -200,18 +139,6 @@ export function mountConnections({ call, icon, toast, refresh }) {
     if (current.hasSecret) return connect({ appId: current.appId });
     setExpanded(true);
     (appId.value ? secret : appId).focus();
-  };
-  workspaceCancel.onclick = () => editWorkspace();
-  get("#feishu-workspace-pick").onclick = async () => {
-    try {
-      const folder = await call("pickFolder");
-      if (folder && workspaceCwd.isConnected) workspaceCwd.value = folder;
-    } catch (error) { toast(error.message, true); }
-  };
-  workspaceForm.onsubmit = async event => {
-    event.preventDefault();
-    if (await action("feishuSaveWorkspace", { id: editingWorkspace, name: workspaceName.value, cwd: workspaceCwd.value }))
-      editWorkspace();
   };
   return async () => {
     if (!form.isConnected || busy) return;

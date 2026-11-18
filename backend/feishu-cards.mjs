@@ -39,3 +39,13 @@ export function resultCard({ workspace, summary, success, workflows = [], runs =
     paragraph(summary),
   ]);
 }
+
+export function statusCard({ task, workspace, workflow, status, summary }) {
+  const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };
+  const details = [task, `工作区 · ${workspace}`, `工作流 · ${workflow}`].join("\n");
+  return {
+    config: { update_multi: true, enable_forward: false },
+    header: { title: plain(status), template: colors[status] || "blue" },
+    elements: [paragraph(details), ...(summary ? [{ tag: "hr" }, paragraph(summary)] : [])],
+  };
+}

@@ -121,15 +121,19 @@ try {
     encryptString: value => Buffer.from(value).reverse(),
     decryptString: value => Buffer.from(value).reverse().toString(),
   };
-  let client; const replies = [], cards = [];
+  let client; const replies = [], updates = [];
   const createTransport = options => {
     client = options;
     return {
       verify: async () => {},
       start: async () => options.onState("connected"),
       close() {},
-      reply: async (id, text, _uuid, card) => replies.push({ id, text, ...(card && { card }) }),
-      sendCard: async (chat, card) => cards.push({ chat, card }),
+      reply: async (id, text, _uuid, card) => {
+        const messageId = `om_bot_${id}`;
+        replies.push({ id, text, messageId, ...(card && { card }) });
+        return { message_id: messageId };
+      },
+      updateCard: async (messageId, card) => updates.push({ messageId, card }),
     };
   };
   feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
@@ -183,7 +187,7 @@ try {
   await until(async () => replies, value => value.length > 0, "从工作流结果回复飞书");
   await feishu.operations;
   await client.onMessage(message);
-  assert.deepEqual(replies, [{ id: "om_text", text: "消息接入验收通过" }]);
+  assert.deepEqual(replies, [{ id: "om_text", text: "消息接入验收通过", messageId: "om_bot_om_text" }]);
   assert.equal((await feishu.status()).pending, 0);
   console.log("PASS mocked Feishu transport → encrypted binding and scoped source → real Autoloop and LangGraph → approval and restart → one reply to the original message");
 
@@ -193,8 +197,6 @@ try {
   cardFlow.nodes[0].code = 'from pathlib import Path\nreturn {"output": Path.cwd().name + "｜" + state["events"][0]["detail"]}';
   await desk.saveWorkflow({ workflow: cardFlow, publish: true });
   const routerFixture = path.join(home, "router.mjs");
-  await writeFile(routerFixture, `if (!process.argv.at(-1).includes("手机任务验收")) process.exit(1);
-console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text: JSON.stringify({ workflow_id: ${JSON.stringify(cardFlow.id)} }) }));`);
   await desk.platform.update(null, settings => {
     Object.assign(settings.agents.find(agent => agent.id === "dsh"), {
       enabled: true, callable: true, model: "", launch: { executable: process.execPath, args: [routerFixture] },
@@ -206,6 +208,17 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await feishu.updateWorkspace({ name: "其他工作区", cwd: home });
   const { workspaces } = await feishu.updateWorkspace({ name: "选中的工作区", cwd: workPath });
   const chosen = workspaces.find(workspace => workspace.cwd === workPath);
+  const newPath = path.join(home, "新工作区 目录");
+  await mkdir(newPath);
+  await writeFile(routerFixture, `
+const prompt = process.argv.at(-1);
+const message = JSON.parse(prompt.split("\\n").at(-1).slice("本条消息：".length));
+const task = { type: "task", text: "手机任务验收", workflow_id: ${JSON.stringify(cardFlow.id)}, workspace_id: ${JSON.stringify(chosen.id)} };
+const reply = { type: "reply", text: message === "你好" ? "你好，我是调度 Agent。" : "请选择工作区。" };
+const setting = { type: "workspace", workspace_name: "笔记", workspace_path: ${JSON.stringify(newPath)} };
+const choice = message.startsWith("设置") ? setting : message === "选中的工作区" && prompt.includes("手机任务验收") ? task : reply;
+console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text: JSON.stringify(choice) }));
+`);
   await feishu.setPrivateAccess({ appId, enabled: true });
   const privateApp = "cli_privatefixture";
   assert.equal((await feishu.connect({ appId: privateApp, appSecret })).privateAccess, false);
@@ -216,64 +229,45 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await client.onMessage(notification("stale", "发任务", { timestamp: beforePrivateAccess }));
   await client.onMessage(notification("group", "发任务", { chatType: "group" }));
   await client.onMessage(notification("botText", "发任务", { senderType: "app" }));
-  await client.onMessage(notification("plainText", "帮我整理文件"));
   assert.equal((await feishu.status()).bound, false);
   assert.equal((await feishu.status()).pending, 0);
   assert(!replies.some(item => item.card));
-  await client.onMessage(notification("openTaskCard", "发任务"));
-  const taskForm = replies.find(item => item.id === "om_openTaskCard").card;
+  await client.onMessage(notification("greeting", "你好"));
+  await until(async () => replies.find(item => item.id === "om_greeting"), Boolean, "飞书聊天回复");
   assert.equal((await feishu.status()).bound, true);
+  assert.equal(replies.find(item => item.id === "om_greeting").text, "你好，我是调度 Agent。");
+  assert(!replies.some(item => item.card));
   await client.onMessage(notification("otherOwner", "发任务", { owner: "ou_outsider" }));
   await client.onMessage(notification("otherDirectChat", "发任务", { chat: "oc_outsider" }));
-  await client.onMessage(notification("plainTextAfterActivation", "帮我整理文件"));
-  assert.equal(replies.filter(item => item.card).length, 1);
-  assert.equal((await feishu.status()).pending, 0);
-  assert.equal(taskForm.schema, "2.0");
-  assert(!JSON.stringify(taskForm).includes(workPath), "private paths must not be sent to Feishu");
-  const [select, , button] = taskForm.body.elements[0].elements;
-  assert.equal(select.options.length, 2);
-  const action = {
-    operator: { open_id: "ou_outsider" },
-    context: { open_chat_id: "oc_example", open_message_id: "om_submitted_card" },
-    action: { value: button.behaviors[0].value, form_value: { workspace: chosen.id, task: "手机任务验收" } },
-  };
-  assert.equal((await client.onCardAction(action)).toast.type, "error");
-  action.operator.open_id = "ou_example";
-  assert.deepEqual(await client.onCardAction({
-    ...action, action: { tag: "select_static", value: select.behaviors[0].value, option: chosen.id },
-  }), {});
-  assert.equal((await feishu.status()).pending, 0);
-  assert.equal((await client.onCardAction(action)).toast.type, "success");
-  assert.equal((await client.onCardAction(action)).toast.type, "info");
-  const results = await until(async () => cards, value => value.length > 0, "手机任务结果卡片");
-  assert.equal(results.length, 1);
-  assert.equal(results[0].chat, "oc_example");
-  assert.equal(results[0].card.header.title.content, "任务完成");
-  assert.match(results[0].card.body.elements[0].text.content, /卡片工作区验证/);
-  assert.equal(results[0].card.body.elements[2].text.content, "选中的 工作区｜手机任务验收");
-  assert.equal((await feishu.status()).pending, 0);
+  await client.onMessage(notification("configureWithoutPath", "设置工作区"));
+  await until(async () => replies.some(item => item.id === "om_configureWithoutPath"), Boolean, "拒绝模型自行指定目录");
+  assert.equal((await desk.feishuWorkspaces()).length, 2);
+  await client.onMessage(notification("configure", `设置工作区笔记 "${newPath}"`));
+  await until(async () => replies.some(item => item.id === "om_configure" && item.text.includes("已设置")), Boolean, "从聊天设置工作区");
+  assert.equal((await desk.feishuWorkspaces()).find(item => item.name === "笔记").cwd, newPath);
 
-  const other = workspaces.find(workspace => workspace.id !== chosen.id);
-  await feishu.updateWorkspace({ id: other.id }, true);
-  await client.onMessage(notification("openSingleWorkspace", "发任务"));
-  const singleCard = replies.find(item => item.id === "om_openSingleWorkspace").card;
-  const [fixedWorkspace, , singleSubmit] = singleCard.body.elements[0].elements;
-  assert.equal(fixedWorkspace.tag, "div");
-  assert.equal(fixedWorkspace.text.content, `工作区 · ${chosen.name}`);
-  const singleAction = {
-    ...action, context: { ...action.context, open_message_id: "om_single_workspace" },
-    action: { value: singleSubmit.behaviors[0].value, form_value: { task: "手机任务验收（单工作区）" } },
-  };
-  assert.equal((await client.onCardAction(singleAction)).toast.type, "success");
-  await until(async () => cards, value => value.length === 2, "单工作区任务结果卡片");
-  assert.equal(cards[1].card.body.elements[2].text.content, "选中的 工作区｜手机任务验收（单工作区）");
-  assert.equal((await feishu.status()).pending, 0);
+  await client.onMessage(notification("task", "执行手机任务验收"));
+  await until(async () => replies.some(item => item.id === "om_task" && item.text === "请选择工作区。"), Boolean, "询问工作区");
+  const selection = notification("selection", "选中的工作区");
+  await client.onMessage(selection);
+  await client.onMessage(selection);
+  const finishedCard = await until(async () => updates.find(item => item.card.header.title.content === "已完成"), Boolean, "同一张卡片更新结果");
+  const sent = replies.filter(item => item.card);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, "om_selection");
+  assert.equal(sent[0].card.header.title.content, "已派发");
+  assert.equal(finishedCard.messageId, sent[0].messageId);
+  assert.match(sent[0].card.elements[0].text.content, /选中的工作区.*卡片工作区验证/s);
+  assert(!JSON.stringify(finishedCard.card).includes(workPath), "private paths must not be sent to Feishu");
+  assert.equal(finishedCard.card.elements[2].text.content, "选中的 工作区｜手机任务验收");
+  await until(() => feishu.status(), status => status.pending === 0, "飞书结果已保存");
+  assert(!replies.some(item => ["om_otherOwner", "om_otherDirectChat"].includes(item.id)));
   feishu.close();
   feishu = new FeishuConnection({ desk, secureStorage: credentials, createTransport });
   await feishu.startSaved();
   assert.equal((await feishu.status()).privateAccess, true);
   assert.equal((await feishu.status()).bound, true);
-  console.log("PASS private Feishu task cards for one and multiple workspaces → dispatcher → LangGraph → result cards in original chat, persisted on restart");
+  console.log("PASS private Feishu chat → workspace clarification and setup → worker and LangGraph → in-place status card update");
 
   await feishu.disconnect();
   assert.equal((await feishu.status()).enabled, false);

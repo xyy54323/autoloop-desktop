@@ -320,7 +320,7 @@ export class DeskService {
     if (existing && (existing.name !== name || existing.cwd !== input.cwd)) await this.checkTaskIdle(existing.ruleName);
     await this.saveTask({
       revision, originalName: existing?.ruleName, name: feishuWorkspaceTitle + name, cwd: input.cwd,
-      prompt: "处理用户在飞书任务卡片中提交的任务。", workflowId: "auto", schedule: "event",
+      prompt: "处理用户从飞书发来的任务。", workflowId: "auto", schedule: "event",
       eventSource: feishuSource,
     }, { workspace: existing?.id || randomUUID() });
     return this.feishuWorkspaces();

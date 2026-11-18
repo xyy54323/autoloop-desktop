@@ -25,12 +25,12 @@ function networkError(error) {
 export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onState, fetchImpl = globalThis.fetch }) {
   let token;
   let tokenExpires = 0;
-  async function post(url, data, authorization) {
+  async function request(url, data, authorization, method = "POST") {
     const oauth = url === authEndpoint;
     let response;
     try {
       response = await fetchImpl(url, {
-        method: "POST",
+        method,
         headers: {
           "Content-Type": oauth ? "application/x-www-form-urlencoded" : "application/json",
           ...(authorization && { Authorization: `Bearer ${authorization}` }),
@@ -65,7 +65,7 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onS
   }
   async function tokenForApp() {
     if (token && Date.now() < tokenExpires) return token;
-    const result = await post(authEndpoint, { grant_type: "client_credentials", client_id: appId, client_secret: appSecret });
+    const result = await request(authEndpoint, { grant_type: "client_credentials", client_id: appId, client_secret: appSecret });
     if (typeof result.access_token !== "string" || !result.access_token)
       throw new Error("飞书未返回应用令牌");
     token = result.access_token;
@@ -83,9 +83,10 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onS
   });
   const dispatcher = new EventDispatcher({ logger: quiet, loggerLevel: LoggerLevel.error })
     .register({ "im.message.receive_v1": onMessage, ...(onCardAction && { "card.action.trigger": onCardAction }) });
-  async function send(route, data) {
+  async function send(route, data, method) {
     try {
-      await post(endpoint + route, data, await tokenForApp());
+      const result = await request(endpoint + route, data, await tokenForApp(), method);
+      return result.data;
     } catch (error) {
       token = undefined;
       throw error;
@@ -104,6 +105,9 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onS
       return send(`/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
         msg_type: card ? "interactive" : "text", content: JSON.stringify(card || { text }), uuid,
       });
+    },
+    updateCard(messageId, card) {
+      return send(`/im/v1/messages/${encodeURIComponent(messageId)}`, { content: JSON.stringify(card) }, "PATCH");
     },
   };
 }
