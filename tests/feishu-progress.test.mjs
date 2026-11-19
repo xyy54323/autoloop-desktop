@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { FeishuConnection } from "../backend/feishu.mjs";
+import { renderWorkflowGraph, workflowGraphSvg, workflowProgressGraph } from "../backend/workflow-progress-graph.mjs";
+
+const day = 24 * 60 * 60 * 1000;
+const edge = (source, target, condition) => ({ source, target, condition });
+const workflow = {
+  name: "基础开发",
+  nodes: [
+    { id: "codex", name: "Codex 处理", type: "agent", agentId: "codex", x: 240, y: 84 },
+    { id: "check", name: "审核判断", type: "condition", x: 530, y: 84 },
+    { id: "review", name: "人工审核", type: "approval", x: 790, y: 235 },
+    { id: "finish", name: "完成", type: "python", x: 1080, y: 84 },
+  ],
+  edges: [
+    edge("__start__", "codex"), edge("codex", "check"), edge("check", "finish"),
+    edge("check", "review", { field: "needs_review", op: "eq", value: true }),
+    edge("review", "finish"), edge("finish", "__end__"),
+  ],
+};
+const agents = [{ id: "codex", name: "Codex" }];
+const executing = { workflow, agents, status: "running", nodes: { codex: { status: "running" } }, edges: [edge("__start__", "codex")] };
+const waiting = {
+  ...executing, status: "waiting",
+  nodes: { codex: { status: "completed" }, check: { status: "completed" }, review: { status: "waiting" } },
+  edges: [...executing.edges, edge("codex", "check"), edge("check", "review")],
+};
+const completed = {
+  ...waiting, status: "done", nodes: { ...waiting.nodes, review: { status: "completed" }, finish: { status: "completed" } },
+  edges: [...waiting.edges, edge("review", "finish"), edge("finish", "__end__")],
+};
+
+test("workflow preview renders a PNG highlighting the live node and the branch actually taken", async () => {
+  const graph = workflowProgressGraph(waiting, agents);
+  assert.equal(graph.current, "人工审核");
+  assert.equal(graph.nodes.find(node => node.id === "review").status, "waiting");
+  assert.equal(graph.edges.find(edge => edge.target.id === "review").status, "completed");
+  assert.equal(graph.edges.find(edge => edge.source.id === "check" && edge.target.id === "finish").status, "pending");
+  assert.equal(graph.nodes.find(node => node.id === "__end__").status, "pending");
+  assert.equal(workflowProgressGraph(completed, agents).nodes.at(-1).status, "completed");
+  const { svg, width, height } = workflowGraphSvg(graph);
+  assert.match(svg, /needs_review 等于 true/);
+  assert.match(svg, /人工审核/);
+  assert.match(svg, /#ac6b16/);
+  assert.ok(width <= 1500 && height <= 1100 && height > 100);
+  const png = await renderWorkflowGraph(graph);
+  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  assert.equal(png.readUInt32BE(16), width);
+  assert.equal(png.readUInt32BE(20), height);
+  const hostile = workflowProgressGraph({ ...executing, workflow: { ...workflow, nodes: [{ ...workflow.nodes[0], name: "<script>" }] } }, agents);
+  assert.match(workflowGraphSvg(hostile).svg, /&lt;script&gt;/);
+  assert.doesNotMatch(workflowGraphSvg(hostile).svg, /<script>/);
+});
+
+function task(id, eventId, age = 0) {
+  return {
+    id, eventId, at: Date.now() - age, uuid: id, direct: true, planned: true,
+    task: id === "om_first" ? "修复进度" : "修改文档", workflow: { name: "基础开发" }, workspace: { name: "Autoloop" },
+  };
+}
+
+test("progress keeps a fixed thread across days, restart, approval and parallel tasks", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-progress-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const runs = new Map([
+    [1, { id: "first", record: executing, native: "running" }],
+    [2, { id: "second", record: waiting, native: "done" }],
+  ]);
+  const sent = [], updated = [], uploaded = [];
+  const transport = {
+    async reply(id, text, uuid, card) {
+      sent.push({ id, card });
+      return { message_id: `om_card_${sent.length}` };
+    },
+    async sendCard(id, card) {
+      sent.push({ id, card });
+      return { message_id: `om_card_${sent.length}` };
+    },
+    async updateCard(id, card) { updated.push({ id, card }); },
+    async uploadImage(image) { uploaded.push(image); return `img_v3_${uploaded.length}`; },
+  };
+  const desk = {
+    home,
+    async request(route) {
+      if (route === "/v1/state") return { cards: [] };
+      const run = runs.get(Number(route.split("/").at(-1)));
+      return { routed: ["飞书"], runs: [{ run: Number(route.split("/").at(-1)), state: run.native, summary: "已结束" }] };
+    },
+    platform: {
+      async snapshot() {
+        return { runs: [...runs].map(([number, run]) => ({
+          id: run.id, originAutoloopRun: number, name: workflow.name,
+          state: run.record.status, hasWorkflow: true, summary: run.record.summary,
+        })) };
+      },
+      async runRecord(id) { return [...runs.values()].find(run => run.id === id).record; },
+      async runDetail() { return {}; },
+    },
+  };
+  const start = async () => {
+    const bridge = new FeishuConnection({ desk, renderGraph: async graph => Buffer.from(workflowGraphSvg(graph).svg) });
+    await bridge.loaded;
+    bridge.transport = transport;
+    bridge.phase = "connected";
+    return bridge;
+  };
+  let bridge = await start();
+  const owner = "ou_owner", chat = "oc_chat";
+  const oldFirst = { ...task("om_first", 1, 2 * day), doneAt: Date.now() - day, cardId: "om_old",
+    cardStatus: "失败", cardSummary: "任务尚未返回结果，请在 Autoloop 查阅运行记录。" };
+  await bridge.save({ ...bridge.settings, owner, chat, appId: "cli_test", deliveries: [oldFirst, task("om_second", 2)] });
+  bridge = await start();
+  await bridge.poll();
+  assert.equal(sent.length, 1);
+  assert.equal(updated[0].id, "om_old");
+  assert.equal(updated[0].card.header.title.content, "执行中");
+  assert.match(updated[0].card.elements[0].text.content, /当前节点 · Codex 处理/);
+  assert.equal(sent[0].card.header.title.content, "待确认");
+  assert.match(sent[0].card.elements[0].text.content, /待审核节点 · 人工审核/);
+  assert.equal(bridge.settings.deliveries.every(item => !item.doneAt), true);
+  assert.equal(uploaded.length, 2);
+
+  bridge = await start();
+  await bridge.poll();
+  assert.equal(updated.length, 1);
+  assert.equal(uploaded.length, 2);
+  runs.get(1).record = { ...executing, nodes: { codex: { status: "completed" }, check: { status: "running" } } };
+  await bridge.poll();
+  assert.equal(updated.at(-1).id, "om_old");
+  assert.match(updated.at(-1).card.elements[0].text.content, /当前节点 · 审核判断/);
+  assert.equal(uploaded.length, 3);
+
+  const menu = { event_key: "autoloop_task_progress", operator: { operator_id: { open_id: "ou_other" } } };
+  await bridge.receiveBotMenu(menu, bridge.generation);
+  assert.equal(sent.length, 1);
+  await bridge.receiveBotMenu({ ...menu, operator: { operator_id: { open_id: owner } } }, bridge.generation);
+  assert.equal(sent[1].id, chat);
+  assert.equal(sent[1].card.header.title.content, "任务进度");
+  const entry = sent[1].card.body.elements.find(element => element.behaviors?.[0]?.value?.id === "om_first");
+  const open = {
+    operator: { open_id: owner }, context: { open_chat_id: chat, open_message_id: "om_card_2" },
+    action: { value: entry.behaviors[0].value },
+  };
+  assert.equal((await bridge.cardAction({ ...open, context: { ...open.context, open_chat_id: "oc_other" } }, bridge.generation)).toast.type, "error");
+  const view = (await bridge.cardAction(open, bridge.generation)).card.data;
+  assert.equal(view.body.elements[1].img_key, "img_v3_3");
+
+  runs.get(1).record = { ...completed, summary: "**已修复**" };
+  runs.get(1).native = "done";
+  await bridge.poll();
+  assert.equal(updated.at(-1).id, "om_old");
+  assert.equal(updated.at(-1).card.header.title.content, "已完成");
+  assert.equal(updated.at(-1).card.elements.find(element => element.tag === "markdown").content, "**已修复**");
+  assert.ok(bridge.settings.deliveries[0].doneAt);
+  assert.equal(bridge.progressTasks()[0].id, "om_second");
+
+  // A card outside Feishu's update window gets a replacement when its state changes.
+  bridge.settings.deliveries[1].cardSentAt = Date.now() - 15 * day;
+  runs.get(2).record = { ...completed, summary: "文档已更新" };
+  await bridge.poll();
+  assert.equal(sent.at(-1).id, chat);
+  assert.equal(sent.at(-1).card.header.title.content, "已完成");
+  assert.equal(bridge.settings.deliveries[1].cardId, "om_card_3");
+
+  const command = {
+    sender: { sender_type: "user", sender_id: { open_id: owner } },
+    message: { chat_type: "p2p", chat_id: chat, message_id: "om_query", message_type: "text",
+      create_time: String(Date.now()), content: JSON.stringify({ text: "任务进度" }) },
+  };
+  await bridge.receive(command, bridge.generation);
+  assert.equal(sent.at(-1).id, "om_query");
+  assert.equal(sent.at(-1).card.header.title.content, "任务进度");
+});

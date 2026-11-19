@@ -123,6 +123,7 @@ try {
     decryptString: value => Buffer.from(value).reverse().toString(),
   };
   const fixtureImage = Buffer.from("89504e470d0a1a0a", "hex");
+  const fixtureGraph = Buffer.concat([fixtureImage, Buffer.from("workflow graph")]);
   let client; const replies = [], updates = [], recognized = [], screenshots = [], approvals = [];
   const createTransport = options => {
     client = options;
@@ -144,6 +145,7 @@ try {
       },
       updateCard: async (messageId, card) => updates.push({ messageId, card }),
       uploadImage: async bytes => {
+        if (bytes.equals(fixtureGraph)) return "img_workflow_graph";
         assert.deepEqual(bytes, fixtureImage);
         return "img_uploaded";
       },
@@ -152,6 +154,7 @@ try {
   };
   const feishuOptions = {
     desk, secureStorage: credentials, createTransport,
+    renderGraph: async () => fixtureGraph,
     recognize: async (_desk, _transport, images, text) => {
       recognized.push({ images, text });
       return "图片中有一个红色正方形";
@@ -358,8 +361,9 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal(finishedCard.messageId, sent[0].messageId);
   assert.match(sent[0].card.elements[0].text.content, /执行手机任务验收.*选中的工作区.*卡片工作区验证/s);
   assert(!JSON.stringify(finishedCard.card).includes(workPath), "private paths must not be sent to Feishu");
-  assert.equal(finishedCard.card.elements[2].content.trim(), (`选中的 工作区｜${originalTask}`).trim());
-  assert.equal(finishedCard.card.elements[3].img_key, "img_uploaded");
+  assert.equal(finishedCard.card.elements.find(element => element.tag === "markdown").content.trim(), (`选中的 工作区｜${originalTask}`).trim());
+  assert.equal(finishedCard.card.elements.find(element => element.alt?.content === "结果图片 1").img_key, "img_uploaded");
+  assert.equal(finishedCard.card.elements.find(element => element.alt?.content === "工作流进度图").img_key, "img_workflow_graph");
   const directRun = (await desk.snapshot()).state.runs.find(run => run.rule === chosen.ruleName);
   assert.equal(directRun.events[0].summary, "选中的工作区");
   const firstRouted = await until(() => desk.platform.snapshot(), state => state.runs.some(run => run.autoloopRun === directRun.id && run.state === "done"), "查工作流原始输入");

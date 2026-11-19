@@ -5,7 +5,7 @@ import { replaceFile } from "../shared/atomic-file.mjs";
 import { feishuDispatchDetail, feishuEvent, feishuEventDetailLimit, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
-import { resultCard, statusCard, taskCard } from "./feishu-cards.mjs";
+import { resultCard, statusCard, taskCard, taskProgressCard } from "./feishu-cards.mjs";
 import { chooseFeishuAction, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
 import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
 import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
@@ -14,11 +14,33 @@ import { isFeishuMessageId, sameApproval, syncFeishuApprovals } from "./feishu-a
 import { routerTools, toolEnabled } from "../shared/tools.mjs";
 import { approvalCommentLimit } from "../shared/approval-card.mjs";
 import { feishuTaskProgress, progressCommand } from "./tool-progress.mjs";
+import { renderWorkflowGraph, workflowProgressGraph } from "./workflow-progress-graph.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
+const cardUpdateLifetime = 14 * lifetime;
+const graphRetryDelays = [30000, 120000, 300000];
 const finished = new Set(["done", "nothing", "failed", "cancelled"]);
 const cardToast = (type, content) => ({ toast: { type, content } });
 const taskTooLong = "这条任务超出派发长度上限，请缩短后重发。";
+const taskTimeout = "任务尚未返回结果，请在 Autoloop 查阅运行记录。";
+const progressMenuKey = "autoloop_task_progress";
+const stableId = value => createHash("sha256").update(value).digest("hex").slice(0, 40);
+const trackedTask = item => Boolean(item.direct && item.workflow && item.workspace && !item.response);
+
+function recentDeliveries(deliveries, now) {
+  const recentTasks = new Set(deliveries.filter(item => item.doneAt && trackedTask(item)).slice(-100));
+  return deliveries.filter(item => !item.doneAt || now - item.doneAt < lifetime || recentTasks.has(item));
+}
+
+function progressFields(item) {
+  return {
+    id: item.id, task: Array.from(item.task || item.text || item.workflow.name).slice(0, 180).join(""),
+    workspace: item.workspace.name, workflow: item.cardWorkflow || item.workflow.name,
+    status: item.cardStatus || "等待派发", summary: item.cardSummary,
+    currentNode: item.currentNode, graphKey: item.graphKey, graphNote: item.graphNote, imageKeys: item.imageKeys,
+    done: Boolean(item.doneAt),
+  };
+}
 
 export function privateMessage(event) {
   const { sender, message } = event || {};
@@ -48,11 +70,12 @@ export function privateMessage(event) {
 }
 
 export class FeishuConnection {
-  constructor({ desk, secureStorage, createTransport, capture, recognize = recognizeFeishuImages }) {
+  constructor({ desk, secureStorage, createTransport, capture, recognize = recognizeFeishuImages, renderGraph = renderWorkflowGraph }) {
     this.desk = desk;
     this.secureStorage = secureStorage;
     this.capture = capture;
     this.recognize = recognize;
+    this.renderGraph = renderGraph;
     this.createTransport = createTransport ?? (async options => (await import("./feishu-transport.mjs")).feishuTransport(options));
     this.file = path.join(desk.home, "desk", "feishu.json");
     this.operations = Promise.resolve();
@@ -68,6 +91,9 @@ export class FeishuConnection {
     try {
       const data = JSON.parse(await readFile(this.file, "utf8"));
       if (data.version !== 1 || !Array.isArray(data.deliveries)) throw new Error("invalid settings");
+      for (const item of data.deliveries) {
+        if (trackedTask(item) && item.eventId && item.cardSummary === taskTimeout) delete item.doneAt;
+      }
       this.settings = data;
     } catch (error) {
       if (error.code === "ENOENT") return;
@@ -162,6 +188,7 @@ export class FeishuConnection {
       },
       onMessage: event => this.queue(() => this.receive(event, generation)),
       onCardAction: event => this.cardAction(event, generation),
+      onBotMenu: event => this.queue(() => this.receiveBotMenu(event, generation)),
     });
     try {
       if (verify) await transport.verify();
@@ -269,6 +296,10 @@ export class FeishuConnection {
       await this.save({ ...this.settings, owner, chat });
     }
     if (owner !== this.settings.owner || chat !== this.settings.chat || text.startsWith("绑定 ")) return;
+    if (!message.images.length && !message.parent && /^任务进度[。！!？?]?$/u.test(text)) {
+      await this.sendProgressList(id);
+      return;
+    }
     if (!privateAccessSince && text === "发任务") {
       const workspaces = await this.desk.feishuWorkspaces();
       const uuid = createHash("sha256").update(`task-card:${id}`).digest("hex").slice(0, 40);
@@ -286,7 +317,7 @@ export class FeishuConnection {
       return;
     }
     const now = Date.now();
-    const deliveries = this.settings.deliveries.filter(item => !item.doneAt || now - item.doneAt < lifetime);
+    const deliveries = recentDeliveries(this.settings.deliveries, now);
     if (Array.from(original).length > feishuEventDetailLimit) {
       deliveries.push({ id, uuid: randomUUID(), at: now, direct: true, planned: true, response: taskTooLong });
       await this.save({ ...this.settings, deliveries });
@@ -315,6 +346,7 @@ export class FeishuConnection {
 
   async cardAction(payload, generation) {
     const event = payload?.event || payload;
+    if (event?.action?.value?.action === "view_task_progress") return this.viewTaskProgress(event, generation);
     const approval = event?.action?.value?.action === "answer_workflow_approval";
     let expired = false;
     let timer;
@@ -340,6 +372,41 @@ export class FeishuConnection {
     return Boolean(this.transport && this.generation === generation && this.settings.owner &&
       event?.operator?.open_id === this.settings.owner && event?.context?.open_chat_id === this.settings.chat &&
       isFeishuMessageId(event.context.open_message_id));
+  }
+
+  async receiveBotMenu(payload, generation) {
+    const event = payload?.event || payload;
+    const { owner, chat, appId } = this.settings;
+    if (!this.transport || this.generation !== generation || !owner || !chat ||
+        event?.event_key !== progressMenuKey || event.operator?.operator_id?.open_id !== owner ||
+        (payload?.header?.app_id || event.app_id || appId) !== appId) return;
+    const eventId = payload?.header?.event_id || event.event_id;
+    await this.sendProgressList(undefined, eventId);
+  }
+
+  progressTasks() {
+    const tasks = this.settings.deliveries.filter(trackedTask).reverse().map(progressFields);
+    return tasks.sort((first, second) => Number(first.done) - Number(second.done));
+  }
+
+  async sendProgressList(replyId, menuEventId) {
+    const card = taskProgressCard(this.progressTasks());
+    const transport = this.transport;
+    try {
+      if (replyId) await transport.reply(replyId, "", stableId(`progress:${replyId}`), card);
+      else await transport.sendCard(this.settings.chat, card, menuEventId ? stableId(`progress-menu:${menuEventId}`) : randomUUID());
+    } catch {
+      this.problem = "飞书任务进度卡暂时无法发送，请稍后重试。";
+    }
+  }
+
+  viewTaskProgress(event, generation) {
+    if (!this.privateCardAction(event, generation)) return cardToast("error", "请在当前机器人的私聊查看任务进度。");
+    const tasks = this.progressTasks();
+    const { id, page } = event.action.value;
+    const selected = id && tasks.find(task => task.id === id);
+    if (id && !selected) return cardToast("info", "这条任务的进度记录已归档。");
+    return { card: { type: "raw", data: taskProgressCard(tasks, selected, Number.isSafeInteger(page) ? page : 0) } };
   }
 
   async acceptApproval(event, generation, expired) {
@@ -387,7 +454,7 @@ export class FeishuConnection {
     if (platform.router.mode !== "agent" || !platform.agents.some(agent => agent.id === platform.router.agentId && isConnectedAgent(agent)))
       return cardToast("error", "请先在 Autoloop 的「Agent → 调度设置」选定调度 Agent。");
     const now = Date.now();
-    const deliveries = this.settings.deliveries.filter(item => !item.doneAt || now - item.doneAt < lifetime);
+    const deliveries = recentDeliveries(this.settings.deliveries, now);
     if (deliveries.filter(item => !item.doneAt).length >= 50) return cardToast("error", "待处理任务已满，请稍后再试。");
     if (expired()) return cardToast("error", "调度繁忙，请重试。");
     deliveries.push({ id, text, uuid: randomUUID(), at: now, workspace });
@@ -519,20 +586,55 @@ export class FeishuConnection {
     }
   }
 
-  async showTaskStatus(transport, item, status, summary = "") {
-    if (item.cardStatus === status && item.cardSummary === summary) return;
-    const card = statusCard({
-      task: item.task.slice(0, 180), workspace: item.workspace.name, workflow: item.workflow.name, status, summary,
-      imageKeys: item.imageKeys,
-    });
-    if (item.cardId) await transport.updateCard(item.cardId, card);
-    else {
-      const sent = await transport.reply(item.id, "", item.uuid, card);
-      if (!/^om_[a-zA-Z0-9_-]{1,100}$/.test(sent?.message_id || "")) throw new Error("飞书未返回卡片编号");
-      item.cardId = sent.message_id;
+  async showTaskStatus(transport, item, status, summary = "", flow) {
+    const record = flow?.hasWorkflow ? await this.desk.platform.runRecord(flow.id) : null;
+    const graph = workflowProgressGraph(record, record?.agents);
+    const next = {
+      cardWorkflow: record?.workflow?.name || item.workflow.name, cardStatus: status, cardSummary: summary,
+      currentNode: undefined, graphFingerprint: undefined, graphKey: undefined, graphNote: undefined, graphRetry: undefined,
+    };
+    if (graph) {
+      const fingerprint = stableId(JSON.stringify(graph));
+      next.currentNode = Array.from(graph.current).slice(0, 160).join("");
+      next.graphFingerprint = fingerprint;
+      const retry = item.graphFingerprint === fingerprint ? item.graphRetry : undefined;
+      if (item.graphFingerprint === fingerprint && item.graphKey) next.graphKey = item.graphKey;
+      else if (retry && (!retry.at || retry.at > Date.now())) {
+        next.graphRetry = retry;
+        next.graphNote = item.graphNote;
+      }
+      else if (transport.uploadImage) {
+        try { next.graphKey = await transport.uploadImage(await this.renderGraph(graph)); }
+        catch (error) {
+          const permission = error.code === "FEISHU_RESOURCE_PERMISSION";
+          const attempt = (retry?.attempt || 0) + 1;
+          const delay = graphRetryDelays[attempt - 1];
+          next.graphRetry = { attempt, ...(delay && !permission && { at: Date.now() + delay }) };
+          next.graphNote = permission ? error.message : "流程图暂时无法上传。";
+        }
+      }
     }
-    item.cardStatus = status;
-    item.cardSummary = summary;
+    const before = progressFields(item);
+    const after = progressFields({ ...item, ...next });
+    if (item.cardId && JSON.stringify(before) === JSON.stringify(after)) {
+      const changed = next.graphFingerprint !== item.graphFingerprint || next.graphRetry !== item.graphRetry;
+      Object.assign(item, next);
+      return changed;
+    }
+
+    const card = statusCard(after);
+    if (item.cardId && Date.now() - (item.cardSentAt || item.at) < cardUpdateLifetime) {
+      await transport.updateCard(item.cardId, card);
+    } else {
+      const sent = item.cardId
+        ? await transport.sendCard(this.settings.chat, card, stableId(`renew:${item.cardId}`))
+        : await transport.reply(item.id, "", item.uuid, card);
+      if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回卡片编号");
+      item.cardId = sent.message_id;
+      item.cardSentAt = Date.now();
+    }
+    Object.assign(item, next);
+    return true;
   }
 
   async poll() {
@@ -553,7 +655,8 @@ export class FeishuConnection {
       }
     }
     const deliveries = structuredClone(this.settings.deliveries);
-    const pending = deliveries.filter(item => !item.doneAt && (!item.direct || item.planned));
+    const pending = deliveries.filter(item => (!item.doneAt && (!item.direct || item.planned)) ||
+      (item.graphRetry?.at && item.graphRetry.at <= Date.now()));
     if (!pending.length) return;
     const start = (this.pollOffset || 0) % pending.length;
     const batch = pending.slice(start).concat(pending.slice(0, start)).slice(0, 5);
@@ -593,16 +696,17 @@ export class FeishuConnection {
           changed = true;
         }
         const result = await this.desk.request(`/v1/events/${item.eventId}`, undefined, credential);
-        if (item.direct && !item.cardId && result.routed?.length) {
-          await this.showTaskStatus(transport, item, "已派发");
-          changed = true;
-        }
         let reply, success = false, workflows = [];
         let stopped = false;
+        let flow;
+        if (item.direct && result.routed?.length) {
+          flows ??= (await this.desk.platform.snapshot({ all: true })).runs;
+          flow = flows.find(entry => result.runs?.some(run => (entry.originAutoloopRun ?? entry.autoloopRun) === run.run));
+        }
         if (!result.routed?.length) {
           reply = result.paused?.length ? "匹配的任务已暂停。" : item.workspace ? "工作区未载入，请在 Autoloop 检查工作区设置后重试。" : "没有任务匹配这条消息。请在 Autoloop 配置「飞书」事件来源。";
-        } else if (Date.now() - item.at > lifetime) {
-          reply = "任务尚未返回结果，请在 Autoloop 查阅运行记录。";
+        } else if (!item.direct && Date.now() - item.at > lifetime) {
+          reply = taskTimeout;
         } else if (result.runs?.length && result.runs.every(run => finished.has(run.state))) {
           flows ??= (await this.desk.platform.snapshot({ all: true })).runs;
           const outputs = result.runs.map(run => {
@@ -624,11 +728,9 @@ export class FeishuConnection {
         }
         if (transport !== this.transport) continue;
         if (item.direct && !reply) {
-          flows ??= (await this.desk.platform.snapshot({ all: true })).runs;
-          const flow = flows.find(entry => result.runs?.some(run => (entry.originAutoloopRun ?? entry.autoloopRun) === run.run));
           const status = flow?.state === "waiting" ? "待确认" : flow?.state === "running" ? "执行中" : "已派发";
-          await this.showTaskStatus(transport, item, status, status === "待确认" ? "等待处理工作流审核。" : "");
-          changed = true;
+          const summary = status === "待确认" ? flow.hasWorkflow ? "等待处理工作流审核。" : "等待选择工作流。" : "";
+          changed = await this.showTaskStatus(transport, item, status, summary, flow) || changed;
           continue;
         }
         if (!reply) continue;
@@ -643,13 +745,13 @@ export class FeishuConnection {
             item.imageKeys = item.resultMedia.keys;
             summary = item.resultMedia.text;
           }
-          await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary);
+          await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary, flow);
         }
         else if (item.workspace) await transport.sendCard(this.settings.chat, resultCard({
           workspace: item.workspace.name, summary, success, workflows, runs: (result.runs || []).map(run => run.run),
         }), item.uuid);
         else await transport.reply(item.id, summary, item.uuid);
-        item.doneAt = Date.now();
+        item.doneAt ||= Date.now();
         changed = true;
         this.problem = "";
       } catch (error) {

@@ -25,7 +25,7 @@ function networkError(error) {
   return new Error("无法访问飞书接口，请检查网络或代理。");
 }
 
-export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onState, fetchImpl = globalThis.fetch }) {
+export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onBotMenu, onState, fetchImpl = globalThis.fetch }) {
   let token;
   let tokenExpires = 0;
   async function exchange(url, data, authorization, method) {
@@ -96,7 +96,11 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onS
     onError: () => onState("failed"),
   });
   const dispatcher = new EventDispatcher({ logger: quiet, loggerLevel: LoggerLevel.error })
-    .register({ "im.message.receive_v1": onMessage, ...(onCardAction && { "card.action.trigger": onCardAction }) });
+    .register({
+      "im.message.receive_v1": onMessage,
+      ...(onCardAction && { "card.action.trigger": onCardAction }),
+      ...(onBotMenu && { "application.bot.menu_v6": onBotMenu }),
+    });
   async function send(route, data, method) {
     try {
       const result = await request(endpoint + route, data, await tokenForApp(), method);

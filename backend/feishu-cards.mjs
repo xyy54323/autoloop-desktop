@@ -3,6 +3,9 @@ import { approvalCommentLimit } from "../shared/approval-card.mjs";
 const plain = content => ({ tag: "plain_text", content });
 const paragraph = content => ({ tag: "div", text: plain(content) });
 const formatted = content => ({ tag: "markdown", content: content.replace(/</g, "&lt;") });
+const callback = (title, value) => ({
+  tag: "button", type: "default", text: plain(title), behaviors: [{ type: "callback", value }],
+});
 const card = (title, color, elements) => ({
   schema: "2.0",
   config: { enable_forward: false },
@@ -63,16 +66,46 @@ export function approvalCard({ id, workflow, title, text, options, resolution })
   ]);
 }
 
-export function statusCard({ task, workspace, workflow, status, summary, imageKeys = [] }) {
+function statusElements({ task, workspace, workflow, currentNode, status, summary, graphKey, graphNote, imageKeys = [] }) {
+  const details = [task, `工作区 · ${workspace}`, `工作流 · ${workflow}`];
+  if (currentNode) details.push(`${status === "待确认" ? "待审核节点" : "当前节点"} · ${currentNode}`);
+  return [
+    paragraph(details.join("\n")),
+    ...(graphKey ? [{ tag: "img", img_key: graphKey, alt: plain("工作流进度图"), preview: true }] : []),
+    ...(graphNote ? [paragraph(graphNote)] : []),
+    ...(summary ? [{ tag: "hr" }, formatted(summary)] : []),
+    ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
+  ];
+}
+
+export function statusCard(fields) {
+  const { status } = fields;
   const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };
-  const details = [task, `工作区 · ${workspace}`, `工作流 · ${workflow}`].join("\n");
   return {
     config: { update_multi: true, enable_forward: false },
     header: { title: plain(status), template: colors[status] || "blue" },
-    elements: [
-      paragraph(details),
-      ...(summary ? [{ tag: "hr" }, formatted(summary)] : []),
-      ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
-    ],
+    elements: statusElements(fields),
   };
+}
+
+export function taskProgressCard(tasks, selected, page = 0) {
+  if (selected) {
+    return card(`任务进度 · ${selected.status}`, "blue", [
+      ...statusElements(selected),
+      ...(selected.done ? [] : [callback("刷新进度", { action: "view_task_progress", id: selected.id, page })]),
+      callback("返回任务列表", { action: "view_task_progress", page }),
+    ]);
+  }
+  const pageSize = 8;
+  const lastPage = Math.max(0, Math.ceil(tasks.length / pageSize) - 1);
+  const index = Math.max(0, Math.min(page, lastPage));
+  const elements = tasks.slice(index * pageSize, (index + 1) * pageSize).flatMap(task => [
+    paragraph([`${task.status} · ${task.task}`, task.currentNode || task.workflow].join("\n")),
+    callback("查看流程", { action: "view_task_progress", id: task.id, page: index }),
+  ]);
+  if (!elements.length) elements.push(paragraph("当前私聊暂无派发任务。"));
+  if (index > 0) elements.push(callback("上一页", { action: "view_task_progress", page: index - 1 }));
+  if (index < lastPage) elements.push(callback("下一页", { action: "view_task_progress", page: index + 1 }));
+  if (tasks.some(task => !task.done)) elements.push(callback("刷新列表", { action: "view_task_progress", page: index }));
+  return card("任务进度", "blue", elements);
 }
