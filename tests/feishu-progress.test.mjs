@@ -117,10 +117,10 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   await bridge.poll();
   assert.equal(sent.length, 1);
   assert.equal(updated[0].id, "om_old");
-  assert.equal(updated[0].card.header.title.content, "执行中");
-  assert.match(updated[0].card.elements[0].text.content, /当前节点 · Codex 处理/);
-  assert.equal(sent[0].card.header.title.content, "待确认");
-  assert.match(sent[0].card.elements[0].text.content, /待审核节点 · 人工审核/);
+  assert.equal(updated[0].card.header, undefined);
+  assert.deepEqual(updated[0].card.elements.map(element => element.tag), ["img"]);
+  assert.equal(sent[0].card.header, undefined);
+  assert.deepEqual(sent[0].card.elements.map(element => element.tag), ["img"]);
   assert.equal(bridge.settings.deliveries.every(item => !item.doneAt), true);
   assert.equal(uploaded.length, 2);
 
@@ -131,7 +131,7 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   runs.get(1).record = { ...executing, nodes: { codex: { status: "completed" }, check: { status: "running" } } };
   await bridge.poll();
   assert.equal(updated.at(-1).id, "om_old");
-  assert.match(updated.at(-1).card.elements[0].text.content, /当前节点 · 审核判断/);
+  assert.equal(updated.at(-1).card.elements[0].img_key, "img_v3_3");
   assert.equal(uploaded.length, 3);
 
   const menu = { event_key: "autoloop_task_progress", operator: { operator_id: { open_id: "ou_other" } } };
@@ -139,24 +139,34 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   assert.equal(sent.length, 1);
   await bridge.receiveBotMenu({ ...menu, operator: { operator_id: { open_id: owner } } }, bridge.generation);
   assert.equal(sent[1].id, chat);
-  assert.equal(sent[1].card.header.title.content, "任务进度");
-  const entry = sent[1].card.body.elements.find(element => element.behaviors?.[0]?.value?.id === "om_first");
-  const open = {
+  assert.equal(sent[1].card.header, undefined);
+  assert.deepEqual(sent[1].card.body.elements.map(element => element.tag), ["img", "img"]);
+  assert.deepEqual(sent[1].card.body.elements.map(element => element.img_key), ["img_v3_3", "img_v3_2"]);
+  assert.equal(uploaded.length, 3);
+  const oldListAction = {
     operator: { open_id: owner }, context: { open_chat_id: chat, open_message_id: "om_card_2" },
-    action: { value: entry.behaviors[0].value },
+    action: { value: { action: "view_task_progress" } },
   };
-  assert.equal((await bridge.cardAction({ ...open, context: { ...open.context, open_chat_id: "oc_other" } }, bridge.generation)).toast.type, "error");
-  const view = (await bridge.cardAction(open, bridge.generation)).card.data;
-  assert.equal(view.body.elements[1].img_key, "img_v3_3");
+  assert.equal((await bridge.cardAction({ ...oldListAction, context: { ...oldListAction.context, open_chat_id: "oc_other" } }, bridge.generation)).toast.type, "error");
+
+  bridge = await start();
+  const beforeSync = updated.length;
+  await bridge.poll();
+  assert.equal(updated.length, beforeSync);
+  runs.get(2).record = { ...waiting, status: "running", nodes: { ...waiting.nodes, review: { status: "running" } } };
+  await bridge.poll();
+  assert.equal(sent.length, 2);
+  assert.deepEqual(updated.findLast(item => item.id === "om_card_2").card.body.elements.map(element => element.img_key), ["img_v3_3", "img_v3_4"]);
+  assert.equal(uploaded.length, 4, "reuse each upload between the live view and the task card");
 
   runs.get(1).record = { ...completed, summary: "**已修复**" };
   runs.get(1).native = "done";
   await bridge.poll();
-  assert.equal(updated.at(-1).id, "om_old");
-  assert.equal(updated.at(-1).card.header.title.content, "已完成");
-  assert.equal(updated.at(-1).card.elements.find(element => element.tag === "markdown").content, "**已修复**");
+  const final = updated.findLast(item => item.id === "om_old").card;
+  assert.equal(final.header.title.content, "已完成");
+  assert.equal(final.elements.find(element => element.tag === "markdown").content, "**已修复**");
   assert.ok(bridge.settings.deliveries[0].doneAt);
-  assert.equal(bridge.progressTasks()[0].id, "om_second");
+  assert.deepEqual(updated.findLast(item => item.id === "om_card_2").card.body.elements.map(element => element.img_key), ["img_v3_4"]);
 
   // A card outside Feishu's update window gets a replacement when its state changes.
   bridge.settings.deliveries[1].cardSentAt = Date.now() - 15 * day;
@@ -169,9 +179,14 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   const command = {
     sender: { sender_type: "user", sender_id: { open_id: owner } },
     message: { chat_type: "p2p", chat_id: chat, message_id: "om_query", message_type: "text",
-      create_time: String(Date.now()), content: JSON.stringify({ text: "任务进度" }) },
+      create_time: String(Date.now()), content: JSON.stringify({ text: "做到哪了" }) },
   };
   await bridge.receive(command, bridge.generation);
   assert.equal(sent.at(-1).id, "om_query");
-  assert.equal(sent.at(-1).card.header.title.content, "任务进度");
+  assert.match(sent.at(-1).card.body.elements[0].text.content, /没有运行中/);
+  runs.set(3, { id: "desktop", record: executing, native: "running" });
+  await bridge.poll();
+  assert.equal(updated.at(-1).id, "om_card_4");
+  assert.deepEqual(updated.at(-1).card.body.elements.map(element => element.tag), ["img"]);
+  assert.equal(sent.length, 4);
 });

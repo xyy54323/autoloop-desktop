@@ -353,13 +353,13 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const selection = notification("selection", "选中的工作区");
   await client.onMessage(selection);
   await client.onMessage(selection);
-  const finishedCard = await until(async () => updates.find(item => item.card.header.title.content === "已完成"), Boolean, "同一张卡片更新结果");
+  const finishedCard = await until(async () => updates.find(item => item.card.header?.title.content === "已完成"), Boolean, "同一张卡片更新结果");
   const sent = replies.filter(item => item.card);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, "om_selection");
-  assert.equal(sent[0].card.header.title.content, "已派发");
+  assert.ok(sent[0].card.header?.title.content === "已派发" || sent[0].card.elements.every(element => element.tag === "img"));
   assert.equal(finishedCard.messageId, sent[0].messageId);
-  assert.match(sent[0].card.elements[0].text.content, /执行手机任务验收.*选中的工作区.*卡片工作区验证/s);
+  assert.match(finishedCard.card.elements[0].text.content, /执行手机任务验收.*选中的工作区.*卡片工作区验证/s);
   assert(!JSON.stringify(finishedCard.card).includes(workPath), "private paths must not be sent to Feishu");
   assert.equal(finishedCard.card.elements.find(element => element.tag === "markdown").content.trim(), (`选中的 工作区｜${originalTask}`).trim());
   assert.equal(finishedCard.card.elements.find(element => element.alt?.content === "结果图片 1").img_key, "img_uploaded");
@@ -387,7 +387,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
     zh_cn: { content: [[{ tag: "text", text: exact }, { tag: "img", image_key: "img_exact" }]] },
   } }));
   const exactSent = await until(async () => replies.find(item => item.id === "om_exact" && item.card), Boolean, "带图任务的原话派发");
-  await until(async () => updates.find(item => item.messageId === exactSent.messageId && item.card.header.title.content === "已完成"), Boolean, "带图任务完成");
+  await until(async () => updates.find(item => item.messageId === exactSent.messageId && item.card.header?.title.content === "已完成"), Boolean, "带图任务完成");
   const exactFlow = await until(() => desk.platform.snapshot(), state => state.runs.some(run => run.state === "done" && run.events?.some(event => event.message === exact.trim())), "查带图任务");
   const exactRecord = await desk.platform.runRecord(exactFlow.runs.find(run => run.events?.some(event => event.message === exact.trim())).id);
   assert.equal(exactRecord.input, exact);
@@ -398,8 +398,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
 
   await client.onMessage(notification("queryProgress", "做到哪了"));
   const progress = await until(async () => replies.find(item => item.id === "om_queryProgress"), Boolean, "飞书用运行记录回复进度");
-  assert.match(progress.text, /流程已结束/);
-  assert(!progress.card);
+  assert.match(progress.card.body.elements[0].text.content, /没有运行中/);
   assert(!feishu.settings.deliveries.find(item => item.id === "om_queryProgress").eventId);
 
   const toolFlow = createWorkflow("dsh");

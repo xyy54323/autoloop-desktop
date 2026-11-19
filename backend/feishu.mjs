@@ -13,7 +13,7 @@ import { recognizeFeishuImages } from "./feishu-vision.mjs";
 import { isFeishuMessageId, sameApproval, syncFeishuApprovals } from "./feishu-approvals.mjs";
 import { routerTools, toolEnabled } from "../shared/tools.mjs";
 import { approvalCommentLimit } from "../shared/approval-card.mjs";
-import { feishuTaskProgress, progressCommand } from "./tool-progress.mjs";
+import { progressCommand } from "./tool-progress.mjs";
 import { renderWorkflowGraph, workflowProgressGraph } from "./workflow-progress-graph.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
@@ -34,11 +34,10 @@ function recentDeliveries(deliveries, now) {
 
 function progressFields(item) {
   return {
-    id: item.id, task: Array.from(item.task || item.text || item.workflow.name).slice(0, 180).join(""),
+    task: Array.from(item.task || item.text || item.workflow.name).slice(0, 180).join(""),
     workspace: item.workspace.name, workflow: item.cardWorkflow || item.workflow.name,
     status: item.cardStatus || "等待派发", summary: item.cardSummary,
     currentNode: item.currentNode, graphKey: item.graphKey, graphNote: item.graphNote, imageKeys: item.imageKeys,
-    done: Boolean(item.doneAt),
   };
 }
 
@@ -154,7 +153,7 @@ export class FeishuConnection {
       const secret = supplied || this.decrypt(this.settings.appSecret);
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null }),
       };
       if (input.personalApp === true && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
@@ -286,7 +285,7 @@ export class FeishuConnection {
     const text = original.trim();
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
-      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null }) });
+      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null }) });
       this.pairing = null;
       this.pollSoon();
       return;
@@ -296,8 +295,9 @@ export class FeishuConnection {
       await this.save({ ...this.settings, owner, chat });
     }
     if (owner !== this.settings.owner || chat !== this.settings.chat || text.startsWith("绑定 ")) return;
-    if (!message.images.length && !message.parent && /^任务进度[。！!？?]?$/u.test(text)) {
-      await this.sendProgressList(id);
+    const progress = !message.images.length && (progressCommand(text) || (/^实时流程图[。！!？?]?$/u.test(text) && {}));
+    if (progress) {
+      await this.openProgressView({ replyId: id, ...progress, replyTo: message.parent });
       return;
     }
     if (!privateAccessSince && text === "发任务") {
@@ -346,7 +346,13 @@ export class FeishuConnection {
 
   async cardAction(payload, generation) {
     const event = payload?.event || payload;
-    if (event?.action?.value?.action === "view_task_progress") return this.viewTaskProgress(event, generation);
+    if (event?.action?.value?.action === "view_task_progress") {
+      if (!this.privateCardAction(event, generation)) return cardToast("error", "请在当前机器人的私聊查看流程图。");
+      void this.queue(async () => {
+        if (this.privateCardAction(event, generation)) await this.openProgressView({ menuEventId: payload?.header?.event_id });
+      }).catch(() => {});
+      return {};
+    }
     const approval = event?.action?.value?.action === "answer_workflow_approval";
     let expired = false;
     let timer;
@@ -381,32 +387,76 @@ export class FeishuConnection {
         event?.event_key !== progressMenuKey || event.operator?.operator_id?.open_id !== owner ||
         (payload?.header?.app_id || event.app_id || appId) !== appId) return;
     const eventId = payload?.header?.event_id || event.event_id;
-    await this.sendProgressList(undefined, eventId);
+    await this.openProgressView({ menuEventId: eventId });
   }
 
-  progressTasks() {
-    const tasks = this.settings.deliveries.filter(trackedTask).reverse().map(progressFields);
-    return tasks.sort((first, second) => Number(first.done) - Number(second.done));
+  async progressFrames(transport, view, knownRuns) {
+    const all = knownRuns ?? (await this.desk.platform.snapshot({ all: true })).runs;
+    const previous = new Map((view.graphs || []).map(graph => [graph.id, graph]));
+    let runs = all.filter(run => run.hasWorkflow);
+    if (Number.isSafeInteger(view.eventId)) {
+      if (view.eventId > 0) {
+        const result = await this.desk.request(`/v1/events/${view.eventId}`, undefined, { sourceKey: this.sourceKey });
+        const native = new Set((result.runs || []).map(run => run.run));
+        runs = runs.filter(run => native.has(run.originAutoloopRun ?? run.autoloopRun));
+      } else runs = [];
+    }
+    const active = runs.filter(run => ["running", "waiting"].includes(run.state));
+    const selected = active.length ? active : runs.filter(run => previous.has(run.id));
+    const deliveries = new Map(this.settings.deliveries.filter(item => item.cardRunId).map(item => [item.cardRunId, item]));
+    return Promise.all(selected.map(async run => {
+      const cached = previous.get(run.id);
+      const record = await this.desk.platform.runRecord(run.id).catch(() => null);
+      if (!record) return cached || { id: run.id, graphNote: "流程图暂时无法读取。" };
+      const media = await this.graphMedia(transport, record, [deliveries.get(run.id), cached]);
+      return { id: run.id, ...media };
+    }));
   }
 
-  async sendProgressList(replyId, menuEventId) {
-    const card = taskProgressCard(this.progressTasks());
+  async openProgressView({ replyId, menuEventId, number, replyTo }) {
     const transport = this.transport;
+    const trigger = replyId || menuEventId;
+    if (!transport) return false;
+    if (trigger && this.settings.progressView?.trigger === trigger) return true;
+    const selected = this.settings.deliveries.find(item => trackedTask(item) &&
+      (number ? item.eventId === number : replyTo && [item.id, item.cardId].includes(replyTo)));
+    const view = { trigger, ...(number || selected ? { eventId: selected?.eventId || 0 } : {}) };
     try {
-      if (replyId) await transport.reply(replyId, "", stableId(`progress:${replyId}`), card);
-      else await transport.sendCard(this.settings.chat, card, menuEventId ? stableId(`progress-menu:${menuEventId}`) : randomUUID());
+      const graphs = await this.progressFrames(transport, view).catch(() => [{ graphNote: "流程图暂时无法读取。" }]);
+      const card = taskProgressCard(graphs);
+      const uuid = trigger ? stableId(`progress:${trigger}`) : randomUUID();
+      const sent = replyId ? await transport.reply(replyId, "", uuid, card) : await transport.sendCard(this.settings.chat, card, uuid);
+      if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回流程图卡片编号");
+      await this.save({ ...this.settings, progressView: { ...view, graphs, id: sent.message_id, at: Date.now() } });
+      this.problem = "";
+      return true;
     } catch {
-      this.problem = "飞书任务进度卡暂时无法发送，请稍后重试。";
+      this.problem = "飞书流程图暂时无法发送，请稍后重试。";
+      return false;
     }
   }
 
-  viewTaskProgress(event, generation) {
-    if (!this.privateCardAction(event, generation)) return cardToast("error", "请在当前机器人的私聊查看任务进度。");
-    const tasks = this.progressTasks();
-    const { id, page } = event.action.value;
-    const selected = id && tasks.find(task => task.id === id);
-    if (id && !selected) return cardToast("info", "这条任务的进度记录已归档。");
-    return { card: { type: "raw", data: taskProgressCard(tasks, selected, Number.isSafeInteger(page) ? page : 0) } };
+  async syncProgressView(transport, runs) {
+    const view = this.settings.progressView;
+    if (!view || !this.settings.owner || !this.settings.chat) return;
+    try {
+      const graphs = await this.progressFrames(transport, view, runs);
+      if (JSON.stringify(graphs) === JSON.stringify(view.graphs)) return;
+      const card = taskProgressCard(graphs);
+      const sameCard = JSON.stringify(card) === JSON.stringify(taskProgressCard(view.graphs));
+      let updated = view;
+      const expired = Date.now() - view.at >= cardUpdateLifetime;
+      if (!sameCard && !expired) await transport.updateCard(view.id, card);
+      else if (!sameCard) {
+        const sent = await transport.sendCard(this.settings.chat, card, stableId(`renew:${view.id}`));
+        if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回流程图卡片编号");
+        updated = { ...view, id: sent.message_id, at: Date.now() };
+      }
+      await this.save({ ...this.settings, progressView: { ...updated, graphs } });
+      this.problem = "";
+    } catch {
+      this.problem = "飞书流程图暂时无法更新，稍后重试。";
+    }
   }
 
   async acceptApproval(event, generation, expired) {
@@ -500,7 +550,9 @@ export class FeishuConnection {
         if (plan.response) current.response = plan.response;
         if (plan.imageKey) current.imageKey = plan.imageKey;
         const response = plan.response || (plan.imageKey ? "已发送截图。" :
-          `已派发 ${current.task}，工作区 ${current.workspace.name}，工作流 ${current.workflow.name}。`);
+          plan.progressRequest ? "已打开实时流程图。" :
+            `已派发 ${current.task}，工作区 ${current.workspace.name}，工作流 ${current.workflow.name}。`);
+        if (plan.progressRequest) current.progressRequest = plan.progressRequest;
         await this.save({ ...this.settings, deliveries, conversation: [
           ...conversation, { role: "user", messageId: item.id, text: item.text }, { role: "assistant", text: response },
         ].slice(-12), ...(Object.hasOwn(plan, "windowChoices") && { windowChoices: plan.windowChoices }) });
@@ -549,11 +601,7 @@ export class FeishuConnection {
 
   async progressReply(item, { number }) {
     if (!await this.dispatchToolAllowed("task_progress")) return { response: "查任务进度工具未开启，或未分配给调度节点。" };
-    try {
-      return { response: await feishuTaskProgress({
-        desk: this.desk, deliveries: this.settings.deliveries, sourceKey: this.sourceKey, number, replyTo: item.replyTo,
-      }) };
-    } catch { return { response: "暂时读取不到本机运行记录，请稍后再查。" }; }
+    return { progressRequest: { number, replyTo: item.replyTo } };
   }
 
   async captureReply(command, transport) {
@@ -586,43 +634,53 @@ export class FeishuConnection {
     }
   }
 
-  async showTaskStatus(transport, item, status, summary = "", flow) {
-    const record = flow?.hasWorkflow ? await this.desk.platform.runRecord(flow.id) : null;
+  async graphMedia(transport, record, cached) {
     const graph = workflowProgressGraph(record, record?.agents);
-    const next = {
-      cardWorkflow: record?.workflow?.name || item.workflow.name, cardStatus: status, cardSummary: summary,
+    const media = {
       currentNode: undefined, graphFingerprint: undefined, graphKey: undefined, graphNote: undefined, graphRetry: undefined,
     };
-    if (graph) {
-      const fingerprint = stableId(JSON.stringify(graph));
-      next.currentNode = Array.from(graph.current).slice(0, 160).join("");
-      next.graphFingerprint = fingerprint;
-      const retry = item.graphFingerprint === fingerprint ? item.graphRetry : undefined;
-      if (item.graphFingerprint === fingerprint && item.graphKey) next.graphKey = item.graphKey;
-      else if (retry && (!retry.at || retry.at > Date.now())) {
-        next.graphRetry = retry;
-        next.graphNote = item.graphNote;
-      }
-      else if (transport.uploadImage) {
-        try { next.graphKey = await transport.uploadImage(await this.renderGraph(graph)); }
-        catch (error) {
-          const permission = error.code === "FEISHU_RESOURCE_PERMISSION";
-          const attempt = (retry?.attempt || 0) + 1;
-          const delay = graphRetryDelays[attempt - 1];
-          next.graphRetry = { attempt, ...(delay && !permission && { at: Date.now() + delay }) };
-          next.graphNote = permission ? error.message : "流程图暂时无法上传。";
-        }
+    if (!graph) return media;
+    media.currentNode = Array.from(graph.current).slice(0, 160).join("");
+    media.graphFingerprint = stableId(JSON.stringify(graph));
+    const matching = cached.filter(item => item?.graphFingerprint === media.graphFingerprint);
+    const uploaded = matching.find(item => item.graphKey);
+    const previous = matching.find(item => item.graphRetry);
+    const retry = previous?.graphRetry;
+    if (uploaded) media.graphKey = uploaded.graphKey;
+    else if (retry && (!retry.at || retry.at > Date.now())) {
+      media.graphRetry = retry;
+      media.graphNote = previous.graphNote;
+    } else if (transport.uploadImage) {
+      try { media.graphKey = await transport.uploadImage(await this.renderGraph(graph)); }
+      catch (error) {
+        const permission = error.code === "FEISHU_RESOURCE_PERMISSION";
+        const attempt = (retry?.attempt || 0) + 1;
+        const delay = graphRetryDelays[attempt - 1];
+        media.graphRetry = { attempt, ...(delay && !permission && { at: Date.now() + delay }) };
+        media.graphNote = permission ? error.message : "流程图暂时无法上传。";
       }
     }
+    return media;
+  }
+
+  async showTaskStatus(transport, item, status, summary = "", flow) {
+    const record = flow?.hasWorkflow ? await this.desk.platform.runRecord(flow.id) : null;
+    const cached = this.settings.progressView?.graphs?.find(graph => graph.id === flow?.id);
+    const next = {
+      cardWorkflow: record?.workflow?.name || item.workflow.name, cardStatus: status, cardSummary: summary,
+      cardRunId: record ? flow.id : undefined, ...await this.graphMedia(transport, record, [item, cached]),
+    };
     const before = progressFields(item);
     const after = progressFields({ ...item, ...next });
-    if (item.cardId && JSON.stringify(before) === JSON.stringify(after)) {
-      const changed = next.graphFingerprint !== item.graphFingerprint || next.graphRetry !== item.graphRetry;
+    const card = statusCard(after);
+    next.cardImageOnly = !card.header;
+    if (item.cardId && Boolean(item.cardImageOnly) === next.cardImageOnly && JSON.stringify(before) === JSON.stringify(after)) {
+      const changed = next.graphFingerprint !== item.graphFingerprint || next.graphRetry !== item.graphRetry ||
+        next.cardRunId !== item.cardRunId;
       Object.assign(item, next);
       return changed;
     }
 
-    const card = statusCard(after);
     if (item.cardId && Date.now() - (item.cardSentAt || item.at) < cardUpdateLifetime) {
       await transport.updateCard(item.cardId, card);
     } else {
@@ -657,7 +715,10 @@ export class FeishuConnection {
     const deliveries = structuredClone(this.settings.deliveries);
     const pending = deliveries.filter(item => (!item.doneAt && (!item.direct || item.planned)) ||
       (item.graphRetry?.at && item.graphRetry.at <= Date.now()));
-    if (!pending.length) return;
+    if (!pending.length) {
+      await this.syncProgressView(transport);
+      return;
+    }
     const start = (this.pollOffset || 0) % pending.length;
     const batch = pending.slice(start).concat(pending.slice(0, start)).slice(0, 5);
     this.pollOffset = start + batch.length;
@@ -670,6 +731,13 @@ export class FeishuConnection {
           ? item.dispatchDetail ?? feishuDispatchDetail(item.workflow.id, item.task)
           : item.text;
         if (detail === null) item.response = taskTooLong;
+        if (item.progressRequest) {
+          if (await this.openProgressView({ replyId: item.id, ...item.progressRequest })) {
+            item.doneAt = Date.now();
+            changed = true;
+          }
+          continue;
+        }
         if (item.response || item.imageKey) {
           if (item.imageKey) await transport.replyImage(item.id, item.imageKey, item.uuid);
           else await transport.reply(item.id, item.response, item.uuid);
@@ -759,6 +827,7 @@ export class FeishuConnection {
       }
     }
     if (changed) await this.save({ ...this.settings, deliveries });
+    await this.syncProgressView(transport, flows);
   }
 
   async collectResultImages(transport, item, matching, text) {
