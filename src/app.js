@@ -28,6 +28,7 @@ import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
 import { createOverview } from "./overview.js";
 import { mountConnections } from "./connections.js";
 import { mountTools } from "./tools-ui.js";
+import { approvalCommentLimit, approvalSession } from "../shared/approval-card.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -971,16 +972,19 @@ function renderInbox() {
   $("#document-title").textContent = "待你决定";
   $("#toolbar-actions").innerHTML = "";
   $("#status-left").textContent = `${cards.length} 条待处理`;
-  setPageContent(`<article class="document"><div class="eyebrow">INBOX</div><div class="section-header"><h1>待确认</h1><span class="number">${String(cards.length).padStart(2, "0")}</span></div>${cards.length ? cards.map((card) => `<section class="card-document" data-card="${card.id}"><div class="card-meta"><span>${escape(card.rule || "工作区通知")}</span><span>${escape(date(card.createdAt))}</span><span>#${card.id}</span></div><h2>${escape(card.title)}</h2><div class="card-text">${escape(card.text)}</div><div class="choice-buttons">${card.options.map((option, index) => `<button class="button ${card.recommend === index ? "primary" : ""}" data-choice="${index}" ${db.state ? "" : "disabled"}>${escape(option)}</button>`).join("")}<button class="button subtle" data-resolve>结束此事项</button></div>${card.kind === "ask" ? '<form class="card-response"><input name="answer" placeholder="或输入其他回答…" aria-label="其他回答" maxlength="10000"><button class="button" type="submit">发送</button></form>' : ""}</section>`).join("") : `<div class="empty">${icon("check")}<h2>暂时没有需要确认的事</h2><p>智能体需要你决定时，会出现在这里。</p></div>`}</article>`);
+  setPageContent(`<article class="document"><div class="eyebrow">INBOX</div><div class="section-header"><h1>待确认</h1><span class="number">${String(cards.length).padStart(2, "0")}</span></div>${cards.length ? cards.map((card) => `<section class="card-document" data-card="${card.id}"><div class="card-meta"><span>${escape(card.rule || "工作区通知")}</span><span>${escape(date(card.createdAt))}</span><span>#${card.id}</span></div><h2>${escape(card.title)}</h2><div class="card-text">${escape(card.text)}</div>${approvalSession(card) ? `<label class="approval-comment">审核意见（选填）<textarea data-approval-comment maxlength="${approvalCommentLimit}" rows="3"></textarea></label>` : ""}<div class="choice-buttons">${card.options.map((option, index) => `<button class="button ${card.recommend === index ? "primary" : ""}" data-choice="${index}" ${db.state ? "" : "disabled"}>${escape(option)}</button>`).join("")}<button class="button subtle" data-resolve>结束此事项</button></div>${card.kind === "ask" && !approvalSession(card) ? '<form class="card-response"><input name="answer" placeholder="或输入其他回答…" aria-label="其他回答" maxlength="10000"><button class="button" type="submit">发送</button></form>' : ""}</section>`).join("") : `<div class="empty">${icon("check")}<h2>暂时没有需要确认的事</h2><p>智能体需要你决定时，会出现在这里。</p></div>`}</article>`);
   for (const section of $("#content").querySelectorAll("[data-card]")) {
     const id = Number(section.dataset.card);
+    const comment = section.querySelector("[data-approval-comment]");
     section.querySelectorAll("[data-choice]").forEach(
       (button) =>
         (button.onclick = () =>
           action(async () => {
+            const opinion = comment?.value.trim();
             await window.desk.call("answer", {
               id,
               choice: Number(button.dataset.choice),
+              ...(opinion && { text: opinion }),
             });
             await refresh();
             render();

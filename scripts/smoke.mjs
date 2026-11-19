@@ -75,6 +75,7 @@ let cards = [
     title: "摘要保存为什么格式？",
     text: "内容已整理完成，请选择交付格式。",
     options: ["Markdown", "纯文本"],
+    about: `workflow-approval:ui-smoke:flow-${"a".repeat(48)}`,
     recommend: 0,
     rule: "每日笔记整理",
     createdAt: now,
@@ -1004,6 +1005,7 @@ try {
 
   await page.locator('[data-view="inbox"]').click();
   await page.waitForSelector('[data-card="1"]');
+  await page.getByRole("textbox", { name: "审核意见（选填）" }).fill("保留原有标题。");
   await page.screenshot({ path: "artifacts/inbox.png" });
   await page.locator('[data-choice="1"]').click();
   await page.waitForSelector(".empty");
@@ -1011,6 +1013,7 @@ try {
     calls.find((call) => call.path === "/v1/cards/1/answer").body.choice,
     1,
   );
+  assert.equal(calls.find(call => call.path === "/v1/cards/1/answer").body.text, "保留原有标题。");
   console.log("PASS answering an approval card");
 
   await desktop.evaluate(({ dialog }) => {

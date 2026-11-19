@@ -221,32 +221,45 @@ try {
   await feishu.operations;
   assert.deepEqual(replies, []);
   assert.equal((await feishu.status()).pending, 1);
-  assert.deepEqual(sentApproval.card.body.elements.filter(item => item.tag === "button").map(item => item.text.content), ["回复", "停止"]);
+  const buttons = sent => sent.card.body.elements.find(item => item.tag === "form").elements.filter(item => item.tag === "button");
+  assert.deepEqual(buttons(sentApproval).map(item => item.text.content), ["回复", "停止"]);
+  assert(buttons(sentApproval).every(button => button.form_action_type === "submit"));
+  assert.equal(sentApproval.card.body.elements[2].elements[0].required, false);
   assert.equal(sentApproval.card.body.elements[1].text.content, "消息接入验收通过");
   const tap = (sent, choice, overrides = {}) => ({
     event: {
       operator: { open_id: overrides.owner || "ou_example" },
       context: { open_chat_id: overrides.chat || "oc_example", open_message_id: overrides.messageId || sent.messageId },
-      action: { tag: "button", value: { ...sent.card.body.elements[2].behaviors[0].value, choice } },
+      action: { tag: "button", value: { ...buttons(sent)[0].behaviors[0].value, choice },
+        ...(overrides.comment !== undefined && { form_value: { comment: overrides.comment } }) },
     },
   });
   assert.equal((await client.onCardAction(tap(sentApproval, 0, { owner: "ou_outsider" }))).toast.type, "error");
   assert.equal((await client.onCardAction(tap(sentApproval, 0, { chat: "oc_outsider" }))).toast.type, "error");
   assert.equal((await client.onCardAction(tap(sentApproval, 0, { messageId: "om_original_message" }))).toast.type, "info");
   assert.equal((await client.onCardAction(tap(sentApproval, 9))).toast.type, "error");
+  assert.equal((await client.onCardAction(tap(sentApproval, 0, { comment: "字".repeat(1001) }))).toast.type, "error");
   assert((await desk.request("/v1/state")).cards.some(card => card.id === nativeApproval.id));
+  const legacyApproval = { ...feishu.settings.approvals[nativeApproval.id] };
+  delete legacyApproval.formVersion;
+  await feishu.queue(() => feishu.save({ ...feishu.settings, approvals: { ...feishu.settings.approvals, [nativeApproval.id]: legacyApproval } }));
   feishu.close();
   feishu = new FeishuConnection(feishuOptions);
   await feishu.startSaved();
   assert.equal((await feishu.status()).bound, true);
-  const taps = await Promise.all([client.onCardAction(tap(sentApproval, 0)), client.onCardAction(tap(sentApproval, 0))]);
+  await until(async () => updates.find(item => item.messageId === sentApproval.messageId && item.card.header.title.content === "工作流待审核"), Boolean, "旧版待审核卡片原位更新为意见表单");
+  const approve = tap(sentApproval, 0, { comment: "  同意，保留原始格式。\n不要加标题。  " });
+  const taps = await Promise.all([client.onCardAction(approve), client.onCardAction(approve)]);
   assert.deepEqual(taps.map(item => item.toast.type).sort(), ["info", "success"]);
   assert.equal(approvals.length, 1, "the approval should not be sent again after a restart");
   await until(async () => replies, value => value.length > 0, "从工作流结果回复飞书");
-  const settled = await until(async () => updates.find(item => item.messageId === sentApproval.messageId), Boolean, "飞书同步审核状态");
+  const settled = await until(async () => updates.find(item => item.messageId === sentApproval.messageId && item.card.header.title.content === "审核已处理"), Boolean, "飞书同步审核状态");
   assert.equal(settled.card.header.title.content, "审核已处理");
-  assert.equal(settled.card.body.elements[1].text.content, "已选择「回复」。");
-  assert(!settled.card.body.elements.some(item => item.tag === "button"));
+  assert.equal(settled.card.body.elements[1].text.content, "已选择「回复」。\n审核意见：同意，保留原始格式。\n不要加标题。");
+  assert(!settled.card.body.elements.some(item => item.tag === "form"));
+  const reviewRecord = await desk.platform.runRecord(nativeApproval.about.split(":")[1]);
+  assert.equal(reviewRecord.state.approved, true);
+  assert.equal(reviewRecord.state.approval_comments.review, "同意，保留原始格式。\n不要加标题。");
   await feishu.operations;
   await client.onMessage(message);
   assert.deepEqual(replies, [{ id: "om_text", text: "消息接入验收通过", messageId: "om_bot_om_text" }]);
@@ -256,11 +269,11 @@ try {
   await desk.runWorkflow({ id: approvalFlow.id, cwd: home, input: "桌面手动启动的审核" });
   const localApproval = await until(async () => approvals[1], Boolean, "桌面启动的工作流向飞书发出审核");
   assert.equal(localApproval.card.body.elements[1].text.content, "桌面手动启动的审核");
-  const localId = localApproval.card.body.elements[2].behaviors[0].value.approvalId;
-  assert.equal((await desk.answer({ id: localId, choice: 1 })).changed, true);
+  const localId = buttons(localApproval)[0].behaviors[0].value.approvalId;
+  assert.equal((await desk.answer({ id: localId, choice: 1, text: "不通过，先核对来源。" })).changed, true);
   assert.equal((await client.onCardAction(tap(localApproval, 0))).toast.type, "info");
   const localSettled = await until(async () => updates.find(item => item.messageId === localApproval.messageId), Boolean, "桌面审核同步到飞书");
-  assert.equal(localSettled.card.body.elements[1].text.content, "已选择「停止」。");
+  assert.equal(localSettled.card.body.elements[1].text.content, "已选择「停止」。\n审核意见：不通过，先核对来源。");
   console.log("PASS native approval card → Feishu tap → checkpoint resume; desktop decisions close the same Feishu card");
 
   const cardFlow = createWorkflow("", "code");

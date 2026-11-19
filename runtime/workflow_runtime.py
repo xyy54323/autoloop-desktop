@@ -135,11 +135,16 @@ class WorkflowContext:
 
     def approval(self, node_id, question, options, output_field, state):
         decision = interrupt({"node": node_id, "title": self.render(question, state)[:200], "text": str(state.get("output", ""))[:4000] or "请选择此步骤的处理方式。", "options": options})
+        comment = decision.get("text") if isinstance(decision, dict) else None
         if self.fields[output_field]["type"] == "boolean":
             decision = decision.get("choice") == 0 if isinstance(decision, dict) else bool(decision)
         elif isinstance(decision, dict):
             decision = decision.get("chosen", decision.get("text", ""))
-        return {output_field: self.convert(output_field, decision)}
+        update = {output_field: self.convert(output_field, decision)}
+        comment_field = self.request.get("approvalCommentsField")
+        if comment_field:
+            update[comment_field] = {node_id: comment if isinstance(comment, str) else ""}
+        return update
 
     def route(self, node_id, state):
         edges = [edge for edge in self.workflow["edges"] if edge["source"] == node_id]

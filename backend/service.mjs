@@ -14,6 +14,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
 import path from "node:path";
+import { approvalCommentLimit } from "../shared/approval-card.mjs";
 import { fileURLToPath } from "node:url";
 import { scheduleCron } from "../shared/schedule.mjs";
 import { eventTrigger, eventType, matchesEventType, sameEventTrigger, taskEventWhen } from "../shared/task-events.mjs";
@@ -479,7 +480,7 @@ export class DeskService {
       `/v1/cards/${id}/answer`,
       input.choice === undefined
         ? { text: text(input.text, "回答", 10000) }
-        : { choice: input.choice },
+        : { choice: input.choice, ...(input.text !== undefined && { text: text(input.text, "审核意见", approvalCommentLimit) }) },
     );
   }
 

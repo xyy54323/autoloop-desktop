@@ -1,3 +1,5 @@
+import { approvalCommentLimit } from "../shared/approval-card.mjs";
+
 const plain = content => ({ tag: "plain_text", content });
 const paragraph = content => ({ tag: "div", text: plain(content) });
 const formatted = content => ({ tag: "markdown", content: content.replace(/</g, "&lt;") });
@@ -46,10 +48,17 @@ export function approvalCard({ id, workflow, title, text, options, resolution })
     paragraph(`工作流 · ${workflow}\n${title}`),
     ...(resolution ? [paragraph(resolution)] : [
       paragraph(text),
-      ...options.map((option, choice) => ({
-        tag: "button", type: "default", width: "fill", text: plain(option),
-        behaviors: [{ type: "callback", value: { action: "answer_workflow_approval", approvalId: id, choice } }],
-      })),
+      {
+        tag: "form", name: "approval_form", elements: [
+          { tag: "input", name: "comment", input_type: "multiline_text", required: false,
+            max_length: approvalCommentLimit, width: "fill", placeholder: plain("审核意见（选填）") },
+          ...options.map((option, choice) => ({
+            tag: "button", name: `approval_choice_${choice}`, form_action_type: "submit",
+            type: "default", width: "fill", text: plain(option),
+            behaviors: [{ type: "callback", value: { action: "answer_workflow_approval", approvalId: id, choice } }],
+          })),
+        ],
+      },
     ]),
   ]);
 }

@@ -215,9 +215,10 @@ test("approval resumes the saved graph and branches on the user's actual choice"
   // Mutating published configuration cannot alter the graph already waiting for approval.
   f.settings.workflows = []; await f.save();
   const context = path.join(f.home, "answer.json");
-  await writeFile(context, JSON.stringify({ answers: [{ title: "是否继续？", choice: 1, chosen: "取消" }] }));
+  await writeFile(context, JSON.stringify({ answers: [{ title: "是否继续？", choice: 1, chosen: "取消", text: "补充来源后再继续。" }] }));
   const done = await f.invoke({ context }); assert.equal(done.error, undefined); assert.equal(done.text, "已取消");
   const finishedRecord = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")));
+  assert.deepEqual(finishedRecord.state.approval_comments, { approve: "补充来源后再继续。" });
   assert(finishedRecord.edges.some(edge => edge.source === "approve" && edge.target === "rejected"));
   assert(!finishedRecord.edges.some(edge => edge.source === "approve" && edge.target === "accepted"));
   assert.equal(await readFile(path.join(f.home, "executions.txt"), "utf8"), "x");

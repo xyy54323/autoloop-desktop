@@ -12,6 +12,7 @@ import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
 import { recognizeFeishuImages } from "./feishu-vision.mjs";
 import { isFeishuMessageId, sameApproval, syncFeishuApprovals } from "./feishu-approvals.mjs";
 import { routerTools, toolEnabled } from "../shared/tools.mjs";
+import { approvalCommentLimit } from "../shared/approval-card.mjs";
 import { feishuTaskProgress, progressCommand } from "./tool-progress.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
@@ -354,9 +355,12 @@ export class FeishuConnection {
     const card = cards.find(item => item.id === approvalId);
     if (!sameApproval(card, delivery)) return cardToast("info", "这项审核已处理。");
     if (choice >= card.options.length) return cardToast("error", "审核选项无效。");
+    const comment = event.action.form_value?.comment;
+    if (comment != null && (typeof comment !== "string" || comment.trim().length > approvalCommentLimit))
+      return cardToast("error", `审核意见最多 ${approvalCommentLimit} 字。`);
     if (expired() || !this.privateCardAction(event, generation))
       return cardToast("info", "审核提交未确认，请重试。");
-    const result = await this.desk.answer({ id: approvalId, choice });
+    const result = await this.desk.answer({ id: approvalId, choice, ...(comment?.trim() && { text: comment.trim() }) });
     if (!result.changed) return cardToast("info", "这项审核已处理。");
     return cardToast("success", "审核已提交。");
   }

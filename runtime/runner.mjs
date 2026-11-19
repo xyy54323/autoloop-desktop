@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { executeAgent } from "./agent-call.mjs";
-import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
+import { approvalCommentsName, validateWorkflow, generateWorkflowCode, withApprovalComments } from "../shared/workflows.mjs";
 import { externalEvents } from "../shared/task-events.mjs";
 import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
@@ -94,7 +94,7 @@ export async function runFlow(options, hooks = {}) {
           return finish(receipt(run.summary, { title: "选择工作流", text: run.input.slice(0, 3000) || "选择要执行的工作流。", options: [...run.catalog.map(workflow => workflow.name), ...(run.catalog.length === 1 ? ["取消本次执行"] : [])], key: `route-${session}` }));
         }
       }
-      run.workflow = run.catalog.find(workflow => workflow.id === run.workflowId);
+      run.workflow = withApprovalComments(run.catalog.find(workflow => workflow.id === run.workflowId));
       if (!run.workflow) throw new Error("工作流不存在或未启用");
       const errors = validateWorkflow(run.workflow, run.agents);
       if (errors.length) throw new Error(errors.join("；"));
@@ -111,11 +111,21 @@ export async function runFlow(options, hooks = {}) {
       await save();
     }
     run.autoloopRun = Number(process.env.AGENT_AUTOLOOP_RUN) || run.autoloopRun;
-    const resume = run.interrupt ? (context.answers || []).find(answer => answer.title === run.interrupt.title) : null;
+    const answers = context.answers || [];
+    const resume = run.interrupt ? (
+      answers.find(answer => answer.about === workflowApprovalIdentity(session, run.interrupt.id).about) ??
+      answers.find(answer => !answer.about && answer.title === run.interrupt.title)
+    ) : null;
     if (run.status === "waiting" && run.interrupt && !resume) return finish(run.finalText);
+    const workflow = withApprovalComments(run.workflow);
+    if (workflow !== run.workflow) {
+      run.workflow = workflow;
+      run.source = generateWorkflowCode(workflow);
+    }
     const recover = ["running", "failed"].includes(run.status);
     run.status = "running"; run.error = ""; await save();
     const request = { workflow: run.workflow, source: run.source, agents: run.agents, core: options.core, node: process.execPath, cwd: run.cwd, session, runDirectory: directory, initialState: run.initialState, recover, ...(resume && { resumeId: run.interrupt.id, resume: { choice: resume.choice, chosen: resume.chosen, text: resume.text } }) };
+    request.approvalCommentsField = approvalCommentsName(run.workflow);
     if (run.filterAgentContext) {
       request.filterAgentContext = true;
       if (run.workflow.nodes.some(node => node.type === "agent" && node.readSharedContext === true)) {

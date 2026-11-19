@@ -849,6 +849,22 @@ main {
   flex-wrap: wrap;
   margin-top: 18px;
 }
+.approval-comment {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.approval-comment textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid #cdd4db;
+  border-radius: 4px;
+  padding: 8px 11px;
+  font: inherit;
+  color: var(--ink);
+}
 .card-response {
   display: flex;
   gap: 8px;

@@ -8,6 +8,25 @@ const reserved = new Set(["class", "def", "return", "import", "from", "if", "els
 export const validFieldName = name => identifier.test(name) && !reserved.has(name) && !name.startsWith("__");
 export const messagesField = { name: "messages", type: "list", default: [], reducer: "append", description: "工作流消息记录" };
 
+export function approvalCommentsName(workflow) {
+  if (!Array.isArray(workflow?.nodes) || !Array.isArray(workflow.fields)) return null;
+  const approvals = workflow.nodes.filter(node => node.type === "approval");
+  if (!approvals.length) return null;
+  const usedAsDecision = new Set(approvals.map(node => node.outputField));
+  for (let index = 1; ; index++) {
+    const name = index === 1 ? "approval_comments" : `approval_comments_${index}`;
+    const field = workflow.fields.find(field => field.name === name);
+    if (!usedAsDecision.has(name) && (!field || field.type === "object" && field.reducer === "merge")) return name;
+  }
+}
+
+export function withApprovalComments(workflow) {
+  const name = workflow && approvalCommentsName(workflow);
+  if (!name || workflow.fields.some(field => field.name === name)) return workflow;
+  const field = { name, type: "object", reducer: "merge", default: {}, description: "审核意见（按节点记录）", system: "approval-comments" };
+  return { ...workflow, fields: [...workflow.fields, field] };
+}
+
 export function createWorkflow(agentId = "", preset = "single") {
   const id = crypto.randomUUID();
   const fields = [
@@ -30,7 +49,7 @@ export function createWorkflow(agentId = "", preset = "single") {
   if (preset === "code") {
     nodes[0] = { id: "process", name: "处理数据", type: "python", code: 'return {"output": state["input"].strip()}', x: 300, y: 90 };
   }
-  return { id, name: "未命名工作流", description: "", cwd: "", fields, nodes, edges, recursionLimit: 50, createdAt: new Date().toISOString() };
+  return withApprovalComments({ id, name: "未命名工作流", description: "", cwd: "", fields, nodes, edges, recursionLimit: 50, createdAt: new Date().toISOString() });
 }
 
 export function validateWorkflow(workflow, agents = []) {
@@ -38,7 +57,9 @@ export function validateWorkflow(workflow, agents = []) {
   if (!workflow || typeof workflow !== "object") return ["工作流格式无效"];
   if (!workflow.name?.trim()) errors.push("请填写工作流名称");
   if (!Array.isArray(workflow.fields) || !Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) return [...errors, "State、节点和连线必须是列表"];
-  if (workflow.nodes.length > 100 || workflow.edges.length > 300 || workflow.fields.length > 100) errors.push("工作流过大：最多 100 个节点、300 条连线、100 个字段");
+  const commentsName = approvalCommentsName(workflow);
+  const hasSystemField = workflow.fields.some(field => field.name === commentsName && field.system === "approval-comments");
+  if (workflow.nodes.length > 100 || workflow.edges.length > 300 || workflow.fields.length > 100 + Number(hasSystemField)) errors.push("工作流过大：最多 100 个节点、300 条连线、100 个字段");
   if (!Number.isInteger(workflow.recursionLimit) || workflow.recursionLimit < 1 || workflow.recursionLimit > 500) errors.push("最大执行步数应为 1–500");
   const fields = new Map();
   for (const field of workflow.fields) {

@@ -15,7 +15,7 @@ import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { python } from "@codemirror/lang-python";
 import { syntaxHighlighting, defaultHighlightStyle } from "@codemirror/language";
-import { createWorkflow, validateWorkflow, generateWorkflowCode, nodeCode, messagesField, NODE_TYPES, FIELD_TYPES, OPERATORS } from "../shared/workflows.mjs";
+import { createWorkflow, validateWorkflow, generateWorkflowCode, nodeCode, messagesField, withApprovalComments, NODE_TYPES, FIELD_TYPES, OPERATORS } from "../shared/workflows.mjs";
 import { tools, toolEnabled, routerTools } from "../shared/tools.mjs";
 
 export function createPlatformUI({ call, escape: e, icon, toast, getView, navigate, nativeRefresh }) {
@@ -91,6 +91,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function storeWorkflowDrafts() { localStorage.setItem(localKey, JSON.stringify(workflowDrafts)); }
   function remember() { if (workflow) workflowDrafts[workflow.id] = { workflow: structuredClone(workflow), base: structuredClone(base), updatedAt: Date.now() }; storeWorkflowDrafts(); }
   function change({ record = true } = {}) {
+    workflow = withApprovalComments(workflow);
     if (record) {
       const input = document.activeElement;
       const typing = input?.matches("input:not([type=checkbox]):not([type=radio]), textarea, [contenteditable=true]");
@@ -183,6 +184,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const current = data.workflows.find(item => item.id === id);
     dirty = isWorkflowEnabled(current) && hasWorkflowChanges(current) && !current.errors?.length;
     const local = workflowDrafts[id]; if (local?.workflow) { workflow = structuredClone(local.workflow); base = structuredClone(local.base); dirty = true; }
+    workflow = withApprovalComments(workflow);
+    base = withApprovalComments(base);
     if (dirty) { remember(); if (autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650); }
     editUndo.bind(workflow);
     monitorEpoch++;
