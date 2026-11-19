@@ -12,6 +12,17 @@ test("a request for a named window cannot resolve to capturing the primary deskt
   assert.equal(captureRequested("截图工具怎么用"), false);
 });
 
+test("natural desktop screenshot requests are recognized without intercepting development tasks", () => {
+  for (const text of ["帮我截图桌面", "截图 桌面", "截图一下当前桌面，发给我", "帮我截一下桌面"]) {
+    assert.equal(captureRequested(text), true, text);
+    assert.deepEqual(screenshotCommand(text), { target: "screen" }, text);
+  }
+  for (const text of ["截图桌面的功能怎么实现", "给项目加截图桌面的功能", "给 Autoloop 增加截图功能"]) {
+    assert.equal(captureRequested(text), false, text);
+    assert.equal(screenshotCommand(text), null, text);
+  }
+});
+
 test("window capture rechecks the selected window and primary screen capture honors display ID", async () => {
   const picture = bytes => ({ isEmpty: () => false, toJPEG: () => Buffer.from(bytes) });
   let windows = [

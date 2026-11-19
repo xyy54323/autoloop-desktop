@@ -1,5 +1,7 @@
 const limit = { width: 1920, height: 1440 };
 const withoutThumbnail = { width: 0, height: 0 };
+const primaryCommand = /^(?:截(?:图|屏)|截(?:图(?:一下)?|取|一下|一张|个)?\s*(?:当前\s*)?(?:主屏(?:幕)?|整个屏幕|全屏|桌面|屏幕|屏)(?:的?截图|画面)?)(?:\s*[，,]?\s*发给我)?$/u;
+const captureIntent = /^(?:截(?:图(?:$|\s|\d|发给我)|屏|一张|个|一下|取|主屏|窗口|第\s*\d|\s+.{1,120}窗口|\s*Autoloop\s*(?:的)?当前页面)|给\S.{0,120}截图(?:\s*发给我)?$)/iu;
 
 function commandText(text) {
   return text.trim().replace(/[。！!？?]+$/u, "")
@@ -7,19 +9,19 @@ function commandText(text) {
 }
 
 export function captureRequested(text) {
-  return /^(?:截(?:图(?:$|\s|\d|发给我)|屏|一张|个|一下|取|主屏|窗口|第\s*\d|\s+.{1,120}窗口|\s*Autoloop\s*(?:的)?当前页面)|给\S.{0,120}截图)/iu.test(commandText(text));
+  const message = commandText(text);
+  return primaryCommand.test(message) || captureIntent.test(message);
 }
 
 export function screenshotCommand(text) {
-  if (!captureRequested(text)) return null;
   const message = commandText(text);
+  if (primaryCommand.test(message)) return { target: "screen" };
+  if (!captureIntent.test(message)) return null;
   const pick = message.match(/截(?:图|窗口|第)\s*(\d{1,2})(?:\s*(?:号|个窗口))?$/u);
   if (pick) return { index: Number(pick[1]) };
   if (/^截(?:取|一下)?\s*Autoloop\s*(?:的)?当前页面(?:\s*发给我)?$/iu.test(message))
     return { target: "page" };
   if (/^截(?:一张|个)?图\s*(?:给我看看|看看|给我看)\s*(?:桌面|主屏(?:幕)?)$/u.test(message))
-    return { target: "screen" };
-  if (/^截(?:(?:图|屏)|(?:取|一下|一张|个)?\s*(?:主屏(?:幕)?|整个屏幕|全屏|桌面|屏幕|屏)(?:的?截图|画面)?)(?:\s*发给我)?$/u.test(message))
     return { target: "screen" };
   const window = message.match(/截(?:取|一下|一张|个)?\s*(.+?)\s*窗口(?:的?截图|发给我)?$/u)?.[1]?.replace(/^["“'「]|["”'」]$/g, "").trim();
   return window ? { target: "window", window } : null;

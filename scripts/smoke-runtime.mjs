@@ -403,7 +403,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.deepEqual(screenshots, []);
   await client.onMessage(notification("chooseWindow", "截窗口 2"));
   await until(async () => replies.find(item => item.id === "om_chooseWindow"), Boolean, "飞书回复选择的窗口图片");
-  await client.onMessage(notification("captureScreen", "截主屏"));
+  await client.onMessage(notification("captureScreen", "帮我截图桌面"));
   await until(async () => replies.find(item => item.id === "om_captureScreen"), Boolean, "飞书回复主屏图片");
   assert.deepEqual(screenshots, ["window:2:0", "primary"]);
   assert.equal(replies.find(item => item.id === "om_chooseWindow").key, "img_uploaded");
