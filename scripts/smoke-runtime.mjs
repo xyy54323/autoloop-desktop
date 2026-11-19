@@ -399,7 +399,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await client.onMessage(notification("queryProgress", "做到哪了"));
   const progress = await until(async () => replies.find(item => item.id === "om_queryProgress"), Boolean, "飞书用运行记录回复进度");
   assert.match(progress.card.body.elements[0].text.content, /没有运行中/);
-  assert(!feishu.settings.deliveries.find(item => item.id === "om_queryProgress").eventId);
+  assert(!feishu.settings.deliveries.some(item => item.id === "om_queryProgress"));
 
   const toolFlow = createWorkflow("dsh");
   toolFlow.name = "节点工具验收";
