@@ -564,6 +564,7 @@ export class DeskService {
   reorderAgents(input) { return this.platform.reorderAgents(input); }
   saveExternal(input) { return this.platform.saveExternal(input); }
   saveRouter(input) { return this.platform.saveRouter(input); }
+  saveTool(input) { return this.platform.saveTool(input); }
   renameWorkflow(input) { return this.platform.renameWorkflow(input); }
   setWorkflowEnabled(input) { return this.platform.setWorkflowEnabled(input); }
   saveWorkflow(input) { return this.platform.saveWorkflow(input); }

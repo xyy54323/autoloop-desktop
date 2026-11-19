@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from typing import Any
+from langgraph.config import get_config
 from langgraph.types import interrupt
 from langgraph.errors import GraphInterrupt
 
@@ -101,7 +102,15 @@ class WorkflowContext:
         environment = dict(os.environ)
         environment.pop("ELECTRON_RUN_AS_NODE", None)
         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-        result = subprocess.run([self.request["node"], str(Path(__file__).with_name("agent-call.mjs"))], input=json.dumps(job, ensure_ascii=False), encoding="utf-8", capture_output=True, cwd=self.request["cwd"], env=environment, **kwargs)
+        node_id = self.current_node.get()
+        tools = next((node.get("tools") for node in self.workflow["nodes"] if node["id"] == node_id), None)
+        entry = "agent-call.mjs"
+        if tools:
+            directory = Path(self.request["runDirectory"])
+            job.update({"tools": tools, "nodeId": node_id, "runId": directory.name, "home": str(directory.parents[2])})
+            job["cacheFile"] += f".step-{get_config()['metadata']['langgraph_step']}"
+            entry = "workflow-agent.mjs"
+        result = subprocess.run([self.request["node"], str(Path(__file__).with_name(entry))], input=json.dumps(job, ensure_ascii=False), encoding="utf-8", capture_output=True, cwd=self.request["cwd"], env=environment, **kwargs)
         if result.returncode:
             raise RuntimeError(result.stderr.strip()[-3000:] or "Agent 调用失败")
         response = json.loads(result.stdout)

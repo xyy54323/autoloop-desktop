@@ -1,4 +1,5 @@
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
+import { knownTool, validToolList } from "../shared/tools.mjs";
 import { dispatchOf } from "../shared/overview.mjs";
 import { feishuSource, feishuDispatchPrefix } from "../shared/feishu.mjs";
 import { readFile, writeFile, mkdir, unlink, readdir, stat, open } from "node:fs/promises";
@@ -107,7 +108,15 @@ export class Platform {
       if (!["ask", "agent"].includes(input.mode)) throw new Error("调度方式无效");
       if (input.mode === "agent" && !data.agents.some(agent => agent.id === input.agentId && isConnectedAgent(agent))) throw new Error("请选择已接入的外部 Agent");
       if (typeof input.instruction !== "string" || input.instruction.length > 20000) throw new Error("调度说明无效");
-      data.router = { mode: input.mode, agentId: input.agentId || "", instruction: input.instruction };
+      const tools = input.tools ?? data.router.tools;
+      if (tools !== undefined && !validToolList(tools)) throw new Error("调度工具配置无效");
+      data.router = { mode: input.mode, agentId: input.agentId || "", instruction: input.instruction, tools };
+    });
+  }
+  saveTool(input) {
+    return this.update(input.revision, data => {
+      if (!knownTool(input.id) || typeof input.enabled !== "boolean") throw new Error("工具配置无效");
+      data.tools = { ...data.tools, [input.id]: input.enabled };
     });
   }
   saveWorkflow(input) {

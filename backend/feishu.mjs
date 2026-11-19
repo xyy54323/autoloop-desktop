@@ -11,6 +11,8 @@ import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
 import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
 import { recognizeFeishuImages } from "./feishu-vision.mjs";
 import { isFeishuMessageId, sameApproval, syncFeishuApprovals } from "./feishu-approvals.mjs";
+import { routerTools, toolEnabled } from "../shared/tools.mjs";
+import { feishuTaskProgress, progressCommand } from "./tool-progress.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
 const finished = new Set(["done", "nothing", "failed", "cancelled"]);
@@ -441,6 +443,7 @@ export class FeishuConnection {
 
   async prepareMessage(item, conversation, transport) {
     if (item.wantsCapture) {
+      if (!await this.dispatchToolAllowed("desktop_capture")) return { response: "截图工具未开启，或未分配给调度节点。" };
       let command = screenshotCommand(item.text);
       if (!command) {
         const plan = await chooseFeishuAction({ desk: this.desk, message: item.text, conversation, canCapture: true });
@@ -449,6 +452,10 @@ export class FeishuConnection {
         else return { response: "请说明窗口名，或发「截主屏」。" };
       }
       return this.captureReply(command, transport);
+    }
+    if (!item.images?.length) {
+      const progress = progressCommand(item.text);
+      if (progress) return this.progressReply(item, progress);
     }
     let imageNotes;
     if (item.images?.length) {
@@ -459,7 +466,23 @@ export class FeishuConnection {
       }
       if (!item.text.trim()) return { response: imageNotes };
     }
-    return chooseFeishuAction({ desk: this.desk, message: item.text, replyTo: item.replyTo, conversation, imageNotes });
+    const plan = await chooseFeishuAction({ desk: this.desk, message: item.text, replyTo: item.replyTo, conversation,
+      imageNotes, canProgress: !item.images?.length });
+    return plan.progress ? this.progressReply(item, plan.progress) : plan;
+  }
+
+  async dispatchToolAllowed(id) {
+    const settings = await this.desk.platform.read();
+    return toolEnabled(settings, id) && routerTools(settings.router).includes(id);
+  }
+
+  async progressReply(item, { number }) {
+    if (!await this.dispatchToolAllowed("task_progress")) return { response: "查任务进度工具未开启，或未分配给调度节点。" };
+    try {
+      return { response: await feishuTaskProgress({
+        desk: this.desk, deliveries: this.settings.deliveries, sourceKey: this.sourceKey, number, replyTo: item.replyTo,
+      }) };
+    } catch { return { response: "暂时读取不到本机运行记录，请稍后再查。" }; }
   }
 
   async captureReply(command, transport) {
@@ -467,6 +490,10 @@ export class FeishuConnection {
     try {
       let bytes;
       if (command.target === "screen") bytes = await this.capture.primary();
+      else if (command.target === "page") {
+        if (!this.capture.page) return { response: "Autoloop 页面当前无法截图。" };
+        bytes = await this.capture.page();
+      }
       else if (command.index !== undefined) {
         const choices = this.settings.windowChoices;
         const selected = choices && Date.now() - choices.at < 5 * 60 * 1000 && choices.items[command.index - 1];

@@ -608,17 +608,26 @@ try {
   await page.locator("#router-mode").selectOption("agent");
   await page.locator("#router-agent").selectOption("dsh");
   await page.locator("#router-instruction").fill("按说明选择工作流，不执行具体任务。");
+  await page.locator('[data-router-tool="desktop_capture"]').uncheck();
   await page.locator('[data-view="workflows"]').click();
   await page.waitForSelector("#workflow-preset");
   platform = JSON.parse(await readFile(path.join(home, "desk/platform.json")));
   assert.equal(platform.router.mode, "agent");
   assert.equal(platform.router.agentId, "dsh");
+  assert.deepEqual(platform.router.tools, ["task_progress"]);
   await page.locator("#workflow-preset").selectOption("code");
   await page.locator("#create-from-preset").click();
   await page.waitForSelector("#workflow-graph");
   await page.locator("#workflow-name").fill("可视化验收");
   await page.locator('[data-node="process"] rect').click();
   await page.waitForSelector("#node-code-tab");
+  await page.locator("#node-type").selectOption("agent");
+  await page.locator('[data-node-tool="task_progress"]').check();
+  assert.equal(await page.locator('[data-node-tool="desktop_capture"]').isChecked(), false);
+  await page.locator("#close-flow-drawer").click();
+  await page.locator('[data-node="process"] rect').click();
+  assert.equal(await page.locator('[data-node-tool="task_progress"]').isChecked(), true);
+  await page.locator("#node-type").selectOption("python");
   await page.locator("#node-code-tab").click();
   await page.locator("#node-code-editor .cm-content").fill('return {"output": "界面验收完成"}');
   await page.locator("#close-flow-drawer").click();
@@ -1565,6 +1574,19 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     });
   }
   console.log("PASS Feishu connection credentials, reconnect and no workspace configuration panel");
+  await page.locator('[data-view="tools"]').click();
+  await page.waitForSelector('[data-tool="task_progress"]');
+  assert.equal(await page.locator("#tool-list [data-tool]").count(), 2);
+  assert.equal(await page.locator("#tool-list [data-node-tool], #tool-list [data-router-tool]").count(), 0);
+  await page.locator('[data-preview="task_progress"]').click();
+  await page.waitForSelector('[data-tool="task_progress"] .tool-preview:not([hidden])');
+  const toolSwitch = page.locator('[data-tool-enabled="task_progress"]');
+  await toolSwitch.click();
+  await page.waitForSelector('[data-tool-enabled="task_progress"][aria-checked="false"]');
+  assert(await page.locator('[data-preview="task_progress"]').isDisabled());
+  await toolSwitch.click();
+  await page.waitForSelector('[data-tool-enabled="task_progress"][aria-checked="true"]');
+  console.log("PASS tools list, preview, enable/disable and tool assignment in the node and dispatcher settings");
 
   await page.locator('[data-view="tasks"]').click();
   await page.locator("#new-task").click();
@@ -1592,7 +1614,10 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     await title.waitFor();
     assert.equal(await title.evaluate(el => getComputedStyle(el).textDecorationLine), "line-through");
   }
-  await page.getByRole("button", { name: "待删除的一次性任务的更多操作" }).click();
+  await page.waitForSelector("#run-task:not(:disabled)");
+  const taskMenu = page.getByRole("button", { name: "待删除的一次性任务的更多操作" });
+  await taskMenu.scrollIntoViewIfNeeded();
+  await taskMenu.click();
   await page.getByRole("menu", { name: "任务操作" }).getByRole("menuitem", { name: "删除" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "删除", exact: true }).click();
   await page.locator('[data-edit-task="待删除的一次性任务"]').waitFor({ state: "detached" });

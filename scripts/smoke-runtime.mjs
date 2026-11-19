@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { DeskService } from "../backend/service.mjs";
 import { createWorkflow } from "../shared/workflows.mjs";
 import { FeishuConnection } from "../backend/feishu.mjs";
+import { startToolService } from "../backend/tool-service.mjs";
 import { feishuEvent, feishuSource } from "../shared/feishu.mjs";
 const exec = promisify(execFile);
 const home = await mkdtemp(path.join(tmpdir(), "autoloop-native-flow-"));
@@ -15,7 +16,7 @@ const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-auto
 const cli = path.join(core, "bin/agent-autoloop.ts");
 const env = { ...process.env, AGENT_AUTOLOOP_HOME: home, NO_COLOR: "1" };
 delete env.ELECTRON_RUN_AS_NODE;
-let child, feishu, logs = "";
+let child, feishu, closeTools, logs = "";
 const closedPort = createServer();
 await new Promise(resolve => closedPort.listen(0, "127.0.0.1", resolve));
 const port = closedPort.address().port; await new Promise(resolve => closedPort.close(resolve));
@@ -278,6 +279,13 @@ try {
   await mkdir(newPath);
   await writeFile(routerFixture, `
 const prompt = process.argv.at(-1);
+const toolResults = prompt.split("\\n").find(line => line.startsWith("已返回的工具结果："));
+if (toolResults) {
+  const results = JSON.parse(toolResults.slice("已返回的工具结果：".length));
+  const text = results.length ? results[0].text || results[0].error : '{"autoloop_tool":"task_progress"}';
+  console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text }));
+  process.exit(0);
+}
 const message = JSON.parse(prompt.split("\\n").at(-1).slice("本条消息：".length));
 const history = JSON.parse(prompt.split("\\n").find(line => line.startsWith("最近对话：")).slice("最近对话：".length));
 const original = history.find(turn => turn.role === "user" && turn.text?.includes("执行手机任务验收"));
@@ -365,6 +373,23 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   recognized.length = 0;
   console.log("PASS original text survives router rewrites, workspace clarification, image context and oversized input");
 
+  await client.onMessage(notification("queryProgress", "做到哪了"));
+  const progress = await until(async () => replies.find(item => item.id === "om_queryProgress"), Boolean, "飞书用运行记录回复进度");
+  assert.match(progress.text, /流程已结束/);
+  assert(!progress.card);
+  assert(!feishu.settings.deliveries.find(item => item.id === "om_queryProgress").eventId);
+
+  const toolFlow = createWorkflow("dsh");
+  toolFlow.name = "节点工具验收";
+  toolFlow.nodes[0].name = "验证进度查询";
+  toolFlow.nodes[0].tools = ["task_progress"];
+  closeTools = await startToolService(desk, {});
+  await desk.saveWorkflow({ workflow: toolFlow, publish: true });
+  await desk.runWorkflow({ id: toolFlow.id, cwd: workPath });
+  const toolRun = await until(() => desk.platform.snapshot(), state => state.runs.find(run => run.workflowId === toolFlow.id && run.state === "done"), "由 Agent 节点实际调用工具");
+  assert.match(toolRun.runs.find(run => run.workflowId === toolFlow.id).summary, /执行中 · 验证进度查询/);
+  console.log("PASS Feishu queries real progress without dispatching and a LangGraph Agent node invokes its assigned tool");
+
   const image = { type: "image", content: { image_key: "img_fixture" } };
   await client.onMessage(notification("foreignImage", "", { ...image, owner: "ou_outsider" }));
   await client.onMessage(notification("foreignCapture", "截主屏", { chat: "oc_outsider" }));
@@ -398,6 +423,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await client.onMessage(notification("afterDisconnect", "不应接收"));
   assert.equal((await feishu.status()).pending, 0);
 } finally {
+  closeTools?.();
   feishu?.close();
   if (child && child.exitCode === null) {
     const exited = new Promise(resolve => child.once("exit", resolve));

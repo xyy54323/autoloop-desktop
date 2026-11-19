@@ -27,6 +27,7 @@ import { historyKey, nativeFinished } from "../shared/history.mjs";
 import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
 import { createOverview } from "./overview.js";
 import { mountConnections } from "./connections.js";
+import { mountTools } from "./tools-ui.js";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -42,6 +43,8 @@ const paths = {
   eyeOff: '<path d="m2.5 2.5 13 13M6.4 4.9A8.7 8.7 0 0 1 9 4.5c4.7 0 7.5 4.5 7.5 4.5a12 12 0 0 1-2.2 2.5M11.6 13.1a8.7 8.7 0 0 1-2.6.4c-4.7 0-7.5-4.5-7.5-4.5a12 12 0 0 1 2.2-2.5"/>',
   messages: '<path d="M3 3h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H8l-4 3v-3H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM5 7h8M5 10h5"/>',
   settings: '<path d="M3 4h12M3 9h12M3 14h12"/><circle cx="6" cy="4" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="7" cy="14" r="2"/>',
+  tool: '<path d="M10.4 5.2l2.4 2.4 3.2-1A5 5 0 0 1 9.7 12L5 16.6a2.2 2.2 0 0 1-3.1-3.1L6.6 9A5 5 0 0 1 12 2z"/>',
+  window: '<rect x="2" y="3" width="14" height="12" rx="2"/><path d="M2 6h14"/>',
   workflow: '<rect x="1" y="6" width="5" height="6" rx="1"/><rect x="12" y="1" width="5" height="6" rx="1"/><rect x="12" y="11" width="5" height="6" rx="1"/><path d="M6 9h3V4h3M9 9v5h3"/>',
   router: '<path d="M3 4h12M3 9h12M3 14h12"/><circle cx="6" cy="4" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="7" cy="14" r="2"/>',
   file: '<path d="M10 2H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V7z"/><path d="M10 2v5h5M6 10h6M6 13h4"/>',
@@ -104,6 +107,7 @@ const viewNames = {
   scheduler: "调度设置",
   settings: "设置",
   connections: "消息接入",
+  tools: "工具",
 };
 let refreshConnections;
 viewNames.agents = "Agent";
@@ -526,12 +530,12 @@ function renderConnection() {
 }
 
 function renderSidebar() {
-  $(".list-heading").hidden = $("#item-list").hidden = ["overview", "settings", "connections"].includes(view);
+  $(".list-heading").hidden = $("#item-list").hidden = ["overview", "settings", "connections", "tools"].includes(view);
   document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === (view === "scheduler" ? "agents" : view)));
   $("#section-title").textContent = viewNames[view];
   $("#window-caption").textContent = viewNames[view];
   if (platformUI.sidebar(view)) return;
-  if (["settings", "overview", "connections"].includes(view)) {
+  if (["settings", "overview", "connections", "tools"].includes(view)) {
     $("#list-label").textContent = ""; $("#item-list").innerHTML = "";
     $("#add-item").hidden = true; $(".search-wrap").hidden = true; return;
   }
@@ -1253,6 +1257,11 @@ function render() {
   renderConnection();
   $("#dirty-indicator").hidden = !dirty;
   if (view === "settings") renderSettings();
+  if (view === "tools") {
+    $("#toolbar-actions").innerHTML = "";
+    $("#status-left").textContent = "";
+    void mountTools({ call: (...args) => window.desk.call(...args), icon, toast });
+  }
   if (view === "connections") {
     $("#toolbar-actions").innerHTML = "";
     $("#status-left").textContent = "";
@@ -1314,7 +1323,7 @@ async function refresh(initial = false) {
       renderConnection();
       renderSidebar();
       if (view === "connections") void refreshConnections?.();
-      else if (revisionChanged && !dirty && !busy && !platformUI.known(view)) render();
+      else if (revisionChanged && !dirty && !busy && view !== "tools" && !platformUI.known(view)) render();
       else if (view === "tasks") { renderTaskActivity(); renderTaskList(); }
       else if (view === "overview") overviewUI.update(db, allRuns());
       else if (

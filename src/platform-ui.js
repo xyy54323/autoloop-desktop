@@ -15,6 +15,7 @@ import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { python } from "@codemirror/lang-python";
 import { syntaxHighlighting, defaultHighlightStyle } from "@codemirror/language";
 import { createWorkflow, validateWorkflow, generateWorkflowCode, nodeCode, NODE_TYPES, FIELD_TYPES, OPERATORS } from "../shared/workflows.mjs";
+import { tools, toolEnabled, routerTools } from "../shared/tools.mjs";
 
 export function createPlatformUI({ call, escape: e, icon, toast, getView, navigate, nativeRefresh }) {
   const $ = selector => document.querySelector(selector);
@@ -362,11 +363,23 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#toolbar-actions").innerHTML = saveControls();
     setPageContent(`<article class="document platform-document"><div class="eyebrow">DISPATCHER</div><h1>Agent</h1>${agentTabs("scheduler")}<p class="platform-description">Autoloop 负责触发和排队；调度 Agent 根据任务内容，从已启用的工作流中选择一个执行。</p><div class="form-field"><label for="router-mode">分配方式</label><select id="router-mode"><option value="ask">由我选择工作流</option><option value="agent">由调度 Agent 自动选择</option></select></div><div class="form-field"><label for="router-agent">调度 Agent</label><select id="router-agent"><option value="">请选择已接入的 Agent</option>${agentOptions(router.agentId)}</select><div class="help">只允许选择现有工作流，调度调用使用只读权限。</div></div><div class="form-field"><label for="router-instruction">分配要求</label><textarea id="router-instruction" rows="4">${e(router.instruction)}</textarea></div></article>`);
     bindAgentTabs(); bindManualSave();
+    $("#router-instruction").parentElement.insertAdjacentHTML("afterend", toolAssignment("调度节点工具", routerTools(router), "data-router-tool"));
     if (settingsFor("router")) status("草稿已保留，未生效");
     $("#router-mode").value = router.mode;
     $("#router-agent").disabled = router.mode !== "agent";
-    const update = () => { $("#router-agent").disabled = $("#router-mode").value !== "agent"; settingsChanged("router", { mode: $("#router-mode").value, agentId: $("#router-agent").value, instruction: $("#router-instruction").value }); };
+    const update = () => {
+      $("#router-agent").disabled = $("#router-mode").value !== "agent";
+      settingsChanged("router", { mode: $("#router-mode").value, agentId: $("#router-agent").value, instruction: $("#router-instruction").value, tools: checkedTools("data-router-tool") });
+    };
     $("#content").querySelectorAll("input, select, textarea").forEach(input => input.oninput = update);
+  }
+  function toolAssignment(label, selected, marker) {
+    return `<div class="form-field"><label>${label}</label><div class="field-checks">${tools.map(tool =>
+      `<label><input type="checkbox" ${marker}="${tool.id}" ${selected.includes(tool.id) ? "checked" : ""}>${tool.name}${toolEnabled(data, tool.id) ? "" : "（已停用）"}</label>`
+    ).join("")}</div></div>`;
+  }
+  function checkedTools(marker) {
+    return [...$("#content").querySelectorAll(`[${marker}]:checked`)].map(input => input.getAttribute(marker));
   }
   async function removeWorkflow(id) {
     if (deleting) return;
@@ -791,6 +804,13 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       $("#node-code-tab").onclick = () => { drawer.code = true; renderDrawer(); };
       if (drawer.code) { makeEditor($("#node-code-editor"), node.type === "python" ? node.code || "return {}" : nodeCode(node), node.type === "python", code => { node.code = code; change(); }); return; }
       $("#node-name").oninput = () => { node.name = $("#node-name").value; change(); };
+      if (node.type === "agent") {
+        $("#node-agent").parentElement.insertAdjacentHTML("afterend", toolAssignment("可用工具", node.tools || [], "data-node-tool"));
+        $("#flow-drawer").querySelectorAll("[data-node-tool]").forEach(input => input.oninput = () => {
+          node.tools = checkedTools("data-node-tool");
+          change();
+        });
+      }
       $("#node-type").oninput = () => { node.type = $("#node-type").value; node.code ||= 'return {"output": state.get("input", "")}'; node.updates ||= {}; node.options ||= ["继续", "取消"]; node.question ||= "是否继续？"; node.inputFields ||= []; node.outputField ||= workflow.fields[0]?.name; change(); renderDrawer(); };
       if ($("#node-agent")) $("#node-agent").oninput = () => { node.agentId = $("#node-agent").value; change(); };
       if ($("#node-prompt")) $("#node-prompt").oninput = () => { node.prompt = $("#node-prompt").value; change(); };

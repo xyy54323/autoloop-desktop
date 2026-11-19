@@ -49,7 +49,18 @@ else {
       }
       const { FeishuConnection } = await import("../backend/feishu.mjs");
       const { createDesktopCapture } = await import("../backend/desktop-capture.mjs");
-      const feishu = new FeishuConnection({ desk: service, secureStorage: safeStorage, capture: createDesktopCapture({ desktopCapturer, screen }) });
+      const { startToolService, previewTool } = await import("../backend/tool-service.mjs");
+      const capture = createDesktopCapture({ desktopCapturer, screen });
+      capture.page = async () => {
+        if (!window || window.isDestroyed()) throw new Error("Autoloop 窗口当前无法截图。");
+        const image = await window.webContents.capturePage();
+        if (image.isEmpty()) throw new Error("Autoloop 当前页面无法截图。");
+        return image.toJPEG(90);
+      };
+      const closeTools = await startToolService(service, capture).catch(error => {
+        console.error("本机工具服务启动失败：", error.message);
+      });
+      const feishu = new FeishuConnection({ desk: service, secureStorage: safeStorage, capture });
       const feishuActions = new Map([
         ["feishuStatus", () => feishu.status()],
         ["feishuConnect", input => feishu.connect(input)],
@@ -60,7 +71,7 @@ else {
         ["feishuDeleteWorkspace", input => feishu.updateWorkspace(input, true)],
       ]);
       void feishu.startSaved();
-      app.once("before-quit", () => feishu.close());
+      app.once("before-quit", () => { feishu.close(); closeTools?.(); });
       let lastScan = 0, scanning;
       const scanAutomatically = () => {
         if (process.env.AUTOLOOP_DESK_NO_SCAN === "1") return Promise.resolve();
@@ -125,9 +136,10 @@ else {
           return { ok: false, error: "不允许的来源。" };
         try {
           if (method === "undoText") { window.webContents.undo(); return { ok: true, data: null }; }
+          if (method === "previewTool") return { ok: true, data: await previewTool(service, capture, input.id) };
           if (feishuActions.has(method)) return { ok: true, data: await feishuActions.get(method)(input) };
           const methods = [
-            "snapshot", "editStatus",
+            "snapshot", "editStatus", "saveTool",
             "saveTask",
             "sendTestEvent",
             "deleteTask",
