@@ -4,15 +4,13 @@ export const feishuWorkspaceTitle = "飞书 · ";
 export const feishuWorkspaceId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 export const feishuWorkspaceEvent = id => `workspace.${id}`;
 export const feishuDispatchPrefix = "autoloop:feishu-dispatch\n";
+export const feishuEventDetailLimit = 4000;
 
-export function feishuDispatchDetail(workflowId, task) {
-  let text = task;
-  let detail = feishuDispatchPrefix + JSON.stringify({ workflowId, text });
-  while (detail.length > 4000) {
-    text = text.slice(0, Math.floor(text.length / 2));
-    detail = feishuDispatchPrefix + JSON.stringify({ workflowId, text });
-  }
-  return detail;
+export function feishuDispatchDetail(workflowId, text, { userRequest, imageNotes } = {}) {
+  const detail = feishuDispatchPrefix + JSON.stringify({
+    workflowId, text, ...(userRequest && { userRequest }), ...(imageNotes && { imageNotes }),
+  });
+  return Array.from(detail).length <= feishuEventDetailLimit ? detail : null;
 }
 
 export function feishuWorkspace(rule) {

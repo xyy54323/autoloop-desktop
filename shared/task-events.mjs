@@ -1,3 +1,5 @@
+import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "./feishu.mjs";
+
 export const eventType = /^[a-z][a-z0-9_.-]{0,63}$/;
 const manualType = /^desk\.[a-f0-9]{8}$/;
 const internalTypes = new Set(["run.manual", "schedule.tick", "card.answered", "timer.due"]);
@@ -27,5 +29,19 @@ export function matchesEventType(patterns, type) {
 
 export function externalEvents(events) {
   if (!Array.isArray(events)) return [];
-  return events.filter(event => typeof event?.source === "string" && eventType.test(event.type) && !internalTypes.has(event.type));
+  return events.filter(event => typeof event?.source === "string" && typeof event.type === "string" &&
+      eventType.test(event.type) && !internalTypes.has(event.type))
+    .map(event => {
+      if (event.source !== feishuSource || !event.type.startsWith("workspace.") ||
+          !feishuWorkspaceId.test(event.type.slice("workspace.".length)) ||
+          typeof event.detail !== "string" || !event.detail.startsWith(feishuDispatchPrefix)) return event;
+      try {
+        const { userRequest, imageNotes } = JSON.parse(event.detail.slice(feishuDispatchPrefix.length));
+        return {
+          ...event,
+          ...(typeof userRequest === "string" && { userRequest }),
+          ...(typeof imageNotes === "string" && { imageNotes }),
+        };
+      } catch { return event; }
+    });
 }

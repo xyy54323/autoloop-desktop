@@ -279,10 +279,15 @@ try {
   await writeFile(routerFixture, `
 const prompt = process.argv.at(-1);
 const message = JSON.parse(prompt.split("\\n").at(-1).slice("本条消息：".length));
-const task = { type: "task", text: "手机任务验收", workflow_id: ${JSON.stringify(cardFlow.id)}, workspace_id: ${JSON.stringify(chosen.id)} };
+const history = JSON.parse(prompt.split("\\n").find(line => line.startsWith("最近对话：")).slice("最近对话：".length));
+const original = history.find(turn => turn.role === "user" && turn.text?.includes("执行手机任务验收"));
+const task = { type: "task", text: "未经用户授权的改写", workflow_id: ${JSON.stringify(cardFlow.id)}, workspace_id: ${JSON.stringify(chosen.id)} };
 const reply = { type: "reply", text: message === "你好" ? "你好，我是调度 Agent。" : "请选择工作区。" };
 const setting = { type: "workspace", workspace_name: "笔记", workspace_path: ${JSON.stringify(newPath)} };
-const choice = message.startsWith("设置") ? setting : message === "选中的工作区" && prompt.includes("手机任务验收") ? task : reply;
+const choice = message.startsWith("设置") ? setting
+  : message === "选中的工作区" && original ? { ...task, source_message: original.number }
+  : message.includes("请求原文已丢失") ? { ...task, source_message: 99 }
+  : message.includes("直接派发原文") ? task : reply;
 console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text: JSON.stringify(choice) }));
 `);
   await feishu.setPrivateAccess({ appId, enabled: true });
@@ -312,7 +317,8 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await until(async () => replies.some(item => item.id === "om_configure" && item.text.includes("已设置")), Boolean, "从聊天设置工作区");
   assert.equal((await desk.feishuWorkspaces()).find(item => item.name === "笔记").cwd, newPath);
 
-  await client.onMessage(notification("task", "执行手机任务验收"));
+  const originalTask = '  执行手机任务验收 🚀\r\n  保留「原话」和 "引号"。\n  ';
+  await client.onMessage(notification("task", originalTask));
   await until(async () => replies.some(item => item.id === "om_task" && item.text === "请选择工作区。"), Boolean, "询问工作区");
   const selection = notification("selection", "选中的工作区");
   await client.onMessage(selection);
@@ -323,14 +329,41 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal(sent[0].id, "om_selection");
   assert.equal(sent[0].card.header.title.content, "已派发");
   assert.equal(finishedCard.messageId, sent[0].messageId);
-  assert.match(sent[0].card.elements[0].text.content, /选中的工作区.*卡片工作区验证/s);
+  assert.match(sent[0].card.elements[0].text.content, /执行手机任务验收.*选中的工作区.*卡片工作区验证/s);
   assert(!JSON.stringify(finishedCard.card).includes(workPath), "private paths must not be sent to Feishu");
-  assert.deepEqual(finishedCard.card.elements[2], { tag: "markdown", content: "选中的 工作区｜手机任务验收" });
+  assert.equal(finishedCard.card.elements[2].content.trim(), (`选中的 工作区｜${originalTask}`).trim());
   assert.equal(finishedCard.card.elements[3].img_key, "img_uploaded");
   const directRun = (await desk.snapshot()).state.runs.find(run => run.rule === chosen.ruleName);
   assert.equal(directRun.events[0].summary, "选中的工作区");
+  const firstRouted = await until(() => desk.platform.snapshot(), state => state.runs.some(run => run.autoloopRun === directRun.id && run.state === "done"), "查工作流原始输入");
+  const firstRecord = await desk.platform.runRecord(firstRouted.runs.find(run => run.autoloopRun === directRun.id).id);
+  assert.equal(firstRecord.input, originalTask);
+  assert.equal(firstRecord.state.events[0].detail, originalTask);
+  assert.equal(firstRecord.state.events[0].userRequest, "选中的工作区");
   await until(() => feishu.status(), status => status.pending === 0, "飞书结果已保存");
   assert(!replies.some(item => ["om_otherOwner", "om_otherDirectChat"].includes(item.id)));
+
+  await client.onMessage(notification("missingOriginal", "请求原文已丢失"));
+  await until(async () => replies.find(item => item.id === "om_missingOriginal"), Boolean, "引用无效时要求补原文");
+  assert.match(replies.find(item => item.id === "om_missingOriginal").text, /再发一次/);
+  await client.onMessage(notification("tooLong", "直接派发原文" + '"'.repeat(2500)));
+  await until(async () => replies.find(item => item.id === "om_tooLong"), Boolean, "编码后超长的任务保持原文并告知用户");
+  assert.match(replies.find(item => item.id === "om_tooLong").text, /超出派发长度上限/);
+  assert.equal(replies.filter(item => item.card).length, 1, "unavailable and oversized originals must not be dispatched");
+
+  const exact = '  直接派发原文 🧪\r\n最后一行。  ';
+  await client.onMessage(notification("exact", exact, { type: "post", content: {
+    zh_cn: { content: [[{ tag: "text", text: exact }, { tag: "img", image_key: "img_exact" }]] },
+  } }));
+  const exactSent = await until(async () => replies.find(item => item.id === "om_exact" && item.card), Boolean, "带图任务的原话派发");
+  await until(async () => updates.find(item => item.messageId === exactSent.messageId && item.card.header.title.content === "已完成"), Boolean, "带图任务完成");
+  const exactFlow = await until(() => desk.platform.snapshot(), state => state.runs.some(run => run.state === "done" && run.events?.some(event => event.message === exact.trim())), "查带图任务");
+  const exactRecord = await desk.platform.runRecord(exactFlow.runs.find(run => run.events?.some(event => event.message === exact.trim())).id);
+  assert.equal(exactRecord.input, exact);
+  assert.equal(exactRecord.state.events[0].detail, exact);
+  assert.equal(exactRecord.state.events[0].imageNotes, "图片中有一个红色正方形");
+  recognized.length = 0;
+  console.log("PASS original text survives router rewrites, workspace clarification, image context and oversized input");
 
   const image = { type: "image", content: { image_key: "img_fixture" } };
   await client.onMessage(notification("foreignImage", "", { ...image, owner: "ou_outsider" }));
