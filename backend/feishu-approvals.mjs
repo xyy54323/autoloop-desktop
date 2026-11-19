@@ -18,8 +18,8 @@ function resolutionFor(card) {
   return card?.answer ? `${status}\n审核意见：${card.answer}` : status;
 }
 
-export async function syncFeishuApprovals({ desk, transport, settings, offset }) {
-  const { cards, recentCards = [] } = await desk.request("/v1/state");
+export async function syncFeishuApprovals({ desk, transport, settings, offset, state }) {
+  const { cards, recentCards = [] } = state;
   const open = new Map(cards.filter(card => approvalSession(card)).map(card => [String(card.id), card]));
   const recent = new Map(recentCards.map(card => [String(card.id), card]));
   const approvals = { ...settings.approvals };

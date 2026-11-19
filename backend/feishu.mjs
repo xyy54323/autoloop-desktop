@@ -15,6 +15,7 @@ import { routerTools, toolEnabled } from "../shared/tools.mjs";
 import { approvalCommentLimit } from "../shared/approval-card.mjs";
 import { progressCommand } from "./tool-progress.mjs";
 import { renderWorkflowGraph, workflowProgressGraph } from "./workflow-progress-graph.mjs";
+import { scanDesktopResults, taskRunResult } from "./feishu-run-results.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
 const cardUpdateLifetime = 14 * lifetime;
@@ -81,6 +82,7 @@ export class FeishuConnection {
     this.phase = "disconnected";
     this.problem = "";
     this.approvalProblem = "";
+    this.resultProblem = "";
     this.generation = 0;
     this.settings = { enabled: false, deliveries: [] };
     this.loaded = this.load();
@@ -125,7 +127,7 @@ export class FeishuConnection {
       appId: appId || "", hasSecret: Boolean(appSecret), bound: Boolean(owner),
       privateAccess: this.settings.privateAccessSince > 0,
       enabled: this.settings.enabled === true,
-      phase: this.phase, problem: this.problem || this.approvalProblem, pending: deliveries.filter(item => !item.doneAt).length,
+      phase: this.phase, problem: this.problem || this.approvalProblem || this.resultProblem, pending: deliveries.filter(item => !item.doneAt).length,
       code: this.pairing?.until > Date.now() ? this.pairing.code : "",
       workspaces: this.settings.enabled ? await this.desk.feishuWorkspaces().catch(() => []) : [],
     };
@@ -153,7 +155,7 @@ export class FeishuConnection {
       const secret = supplied || this.decrypt(this.settings.appSecret);
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null }),
       };
       if (input.personalApp === true && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
@@ -232,6 +234,7 @@ export class FeishuConnection {
     this.sourceKey = null;
     this.pairing = null;
     this.approvalProblem = "";
+    this.resultProblem = "";
     this.phase = "disconnected";
   }
 
@@ -285,7 +288,7 @@ export class FeishuConnection {
     const text = original.trim();
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
-      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null }) });
+      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null }) });
       this.pairing = null;
       this.pollSoon();
       return;
@@ -699,10 +702,12 @@ export class FeishuConnection {
     if (this.phase !== "connected") return;
     const transport = this.transport;
     const credential = { sourceKey: this.sourceKey };
+    let ownerState;
     if (this.settings.owner && this.settings.chat) {
       try {
+        ownerState = await this.desk.request("/v1/state");
         const { approvals, offset, failed } = await syncFeishuApprovals({
-          desk: this.desk, transport, settings: this.settings, offset: this.approvalOffset || 0,
+          desk: this.desk, transport, settings: this.settings, offset: this.approvalOffset || 0, state: ownerState,
         });
         if (transport !== this.transport) return;
         this.approvalOffset = offset;
@@ -717,6 +722,7 @@ export class FeishuConnection {
       (item.graphRetry?.at && item.graphRetry.at <= Date.now()));
     if (!pending.length) {
       await this.syncProgressView(transport);
+      if (ownerState) await this.syncDesktopResults(transport, ownerState);
       return;
     }
     const start = (this.pollOffset || 0) % pending.length;
@@ -777,21 +783,13 @@ export class FeishuConnection {
           reply = taskTimeout;
         } else if (result.runs?.length && result.runs.every(run => finished.has(run.state))) {
           flows ??= (await this.desk.platform.snapshot({ all: true })).runs;
-          const outputs = result.runs.map(run => {
-            const flow = flows.find(flow => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run);
-            if (run.state === "cancelled" || flow?.state === "cancelled") return "任务已停止。";
-            if (flow && !["done", "failed"].includes(flow.state)) return null;
-            if (run.state === "failed" || flow?.state === "failed") return "工作流执行失败，请在 Autoloop 查看详情。";
-            if (run.summary === null) return "任务已结束，可以在 Autoloop 查看详情。";
-            return flow?.summary || run.summary || "任务已结束，可以在 Autoloop 查看详情。";
-          });
+          const matched = result.runs.map(run => flows.find(flow => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run));
+          const outputs = result.runs.map((run, index) => taskRunResult(run, matched[index]));
           if (outputs.every(Boolean)) {
-            reply = outputs.join("\n\n");
-            const matched = result.runs.map(run => flows.find(flow => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run));
+            reply = outputs.map(output => output.summary).join("\n\n");
             workflows = [...new Set(matched.filter(flow => flow?.hasWorkflow).map(flow => flow.name))];
-            stopped = result.runs.some((run, index) => run.state === "cancelled" || matched[index]?.state === "cancelled");
-            success = result.runs.every((run, index) => ["done", "nothing"].includes(run.state) &&
-              (!matched[index] || matched[index].state === "done"));
+            stopped = outputs.some(output => output.stopped);
+            success = outputs.every(output => output.success);
           }
         }
         if (transport !== this.transport) continue;
@@ -828,9 +826,46 @@ export class FeishuConnection {
     }
     if (changed) await this.save({ ...this.settings, deliveries });
     await this.syncProgressView(transport, flows);
+    if (ownerState) await this.syncDesktopResults(transport, ownerState, flows);
   }
 
-  async collectResultImages(transport, item, matching, text) {
+  async syncDesktopResults(transport, ownerState, flows) {
+    if (transport !== this.transport) return;
+    try {
+      const previous = this.settings.runResults;
+      const { cursor, pending, ready } = await scanDesktopResults({ desk: this.desk, state: ownerState, previous, flows });
+      let runResults = { cursor, pending };
+      if (JSON.stringify(runResults) !== JSON.stringify(previous)) await this.save({ ...this.settings, runResults });
+      const offset = ready.length ? (this.resultOffset || 0) % ready.length : 0;
+      this.resultOffset = ready.length > 5 ? offset + 5 : 0;
+      let failed = false;
+      for (const result of ready.slice(offset).concat(ready.slice(0, offset)).slice(0, 5)) {
+        if (transport !== this.transport) return;
+        try {
+          const summary = Array.from(result.summary).slice(0, 4000).join("");
+          const media = result.success && result.cwd && transport.uploadImage
+            ? await this.collectResultImages(transport, { workspace: { cwd: result.cwd } }, result.flow ? [result.flow] : [], summary, result.record?.state)
+            : { text: summary, keys: [] };
+          const uuid = stableId(JSON.stringify(["task-result", this.settings.appId, this.settings.chat, result.id]));
+          const sent = await transport.sendCard(this.settings.chat, resultCard({
+            ...result, summary: media.text, imageKeys: media.keys,
+            workflows: result.flow?.hasWorkflow ? [result.flow.name] : [], runs: [result.id],
+          }), uuid);
+          if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务结果卡片编号");
+          const next = { cursor, pending: runResults.pending.filter(id => id !== result.id) };
+          await this.save({ ...this.settings, runResults: next });
+          runResults = next;
+        } catch {
+          failed = true;
+        }
+      }
+      this.resultProblem = failed ? "飞书任务结果暂时无法发送，稍后重试。" : "";
+    } catch {
+      this.resultProblem = "暂时无法同步任务运行记录，稍后重试。";
+    }
+  }
+
+  async collectResultImages(transport, item, matching, text, knownState) {
     const files = [];
     const summary = text.replace(/!\[[^\]\n]*\]\((?:<([^>\n]+)>|([^)\n]+))\)/g, (full, quoted, bare) => {
       const file = (quoted || bare).trim();
@@ -838,9 +873,12 @@ export class FeishuConnection {
       files.push(file);
       return "";
     }).trim();
-    for (const flow of matching) {
-      const { state } = await this.desk.platform.runDetail({ id: flow.id }).catch(() => ({}));
-      if (Array.isArray(state?.images)) files.push(...state.images.slice(0, 3));
+    if (knownState && Array.isArray(knownState.images)) files.push(...knownState.images.slice(0, 3));
+    if (!knownState) {
+      for (const flow of matching) {
+        const { state } = await this.desk.platform.runDetail({ id: flow.id }).catch(() => ({}));
+        if (Array.isArray(state?.images)) files.push(...state.images.slice(0, 3));
+      }
     }
     const keys = [];
     const errors = new Set();

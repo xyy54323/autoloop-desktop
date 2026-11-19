@@ -124,7 +124,7 @@ try {
   };
   const fixtureImage = Buffer.from("89504e470d0a1a0a", "hex");
   const fixtureGraph = Buffer.concat([fixtureImage, Buffer.from("workflow graph")]);
-  let client; const replies = [], updates = [], recognized = [], screenshots = [], approvals = [];
+  let client; const replies = [], updates = [], recognized = [], screenshots = [], approvals = [], results = [];
   const createTransport = options => {
     client = options;
     return {
@@ -133,7 +133,11 @@ try {
       close() {},
       sendCard: async (chat, card, uuid) => {
         assert.equal(chat, "oc_example");
-        assert.equal(card.header.title.content, "工作流待审核");
+        if (card.header.title.content !== "工作流待审核") {
+          const messageId = `om_result_${results.length + 1}`;
+          results.push({ card, messageId, uuid });
+          return { message_id: messageId };
+        }
         const messageId = `om_approval_${approvals.length + 1}`;
         approvals.push({ card, messageId, uuid });
         return { message_id: messageId };
@@ -266,17 +270,28 @@ try {
   await feishu.operations;
   await client.onMessage(message);
   assert.deepEqual(replies, [{ id: "om_text", text: "消息接入验收通过", messageId: "om_bot_om_text" }]);
+  assert.equal(results.length, 0, "Feishu-origin runs use their original reply only");
   assert.equal((await feishu.status()).pending, 0);
   console.log("PASS mocked Feishu transport → encrypted binding and scoped source → real Autoloop and LangGraph → approval and restart → one reply to the original message");
 
-  await desk.runWorkflow({ id: approvalFlow.id, cwd: home, input: "桌面手动启动的审核" });
+  const desktopRun = await desk.runWorkflow({ id: approvalFlow.id, cwd: home, input: "桌面手动启动的审核" });
   const localApproval = await until(async () => approvals[1], Boolean, "桌面启动的工作流向飞书发出审核");
   assert.equal(localApproval.card.body.elements[1].text.content, "桌面手动启动的审核");
+  assert.equal(results.length, 0, "waiting for approval must not publish a finished result");
   const localId = buttons(localApproval)[0].behaviors[0].value.approvalId;
   assert.equal((await desk.answer({ id: localId, choice: 1, text: "不通过，先核对来源。" })).changed, true);
   assert.equal((await client.onCardAction(tap(localApproval, 0))).toast.type, "info");
   const localSettled = await until(async () => updates.find(item => item.messageId === localApproval.messageId), Boolean, "桌面审核同步到飞书");
   assert.equal(localSettled.card.body.elements[1].text.content, "已选择「停止」。\n审核意见：不通过，先核对来源。");
+  const localResult = await until(async () => results[0], Boolean, "桌面工作流结果发到飞书");
+  assert.match(localResult.card.body.elements[0].text.content, new RegExp(`运行编号 · #${desktopRun.run}$`));
+  assert.equal(localResult.card.body.elements.find(element => element.tag === "markdown").content, "桌面手动启动的审核");
+  await feishu.operations;
+  feishu.close();
+  feishu = new FeishuConnection(feishuOptions);
+  await feishu.startSaved();
+  await feishu.queue(() => feishu.poll());
+  assert.equal(results.length, 1, "the same desktop workflow result survives reconnect without duplicating");
   console.log("PASS native approval card → Feishu tap → checkpoint resume; desktop decisions close the same Feishu card");
 
   const cardFlow = createWorkflow("", "code");
