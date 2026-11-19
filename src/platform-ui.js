@@ -5,6 +5,7 @@ import { WorkflowUndo } from "../shared/workflow-undo.mjs";
 import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { autoSaveEnabled } from "./preferences.js";
 import { setPageContent } from "./page.js";
+import { bindWheelZoom } from "./canvas-zoom.js";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { confirmAction } from "./dialog.js";
@@ -661,9 +662,16 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#add-node").onclick = addNode;
     $("#add-edge").onclick = () => { selectedNodes.clear(); selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); };
     $("#auto-layout").onclick = () => { const levels = new Map([["__start__", 0]]); const queue = ["__start__"]; for (const source of queue) for (const edge of workflow.edges.filter(edge => edge.source === source)) if (!levels.has(edge.target)) { levels.set(edge.target, (levels.get(source) || 0) + 1); queue.push(edge.target); } const rows = new Map(); for (const item of positions()) { const level = levels.get(item.id) ?? 1, row = rows.get(level) || 0; rows.set(level, row + 1); setPosition(item.id, 35 + level * 245, 90 + row * 135); } change(); };
-    $("#zoom-in").onclick = () => { zoom = Math.min(1.5, zoom + .1); drawGraph(); };
-    $("#zoom-out").onclick = () => { zoom = Math.max(.5, zoom - .1); drawGraph(); };
+    const stepZoom = direction => {
+      const next = Math.min(1.5, Math.max(.5, zoom + direction * .1));
+      if (next === zoom) return;
+      zoom = next;
+      drawGraph();
+    };
+    $("#zoom-in").onclick = () => stepZoom(1);
+    $("#zoom-out").onclick = () => stepZoom(-1);
     const canvas = $("#graph-canvas");
+    bindWheelZoom(canvas, { getZoom: () => zoom, stepZoom, isInteracting: () => drag || marquee || linking });
     canvas.onpointerdown = event => {
       if (monitoring || event.button !== 0) return;
       canvas.focus({ preventScroll: true });

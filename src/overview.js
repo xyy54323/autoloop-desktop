@@ -1,6 +1,7 @@
 import { overviewRows, overviewGraph, currentOverviewRows } from "../shared/overview.mjs";
 import { createStateView } from "./state-view.js";
 import { setPageContent } from "./page.js";
+import { bindWheelZoom } from "./canvas-zoom.js";
 
 const statuses = { queued: "排队中", routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "失败", cancelled: "已停止", unknown: "待核实", idle: "等待输出" };
 export function createOverview({ escape: e, icon, call, openTask, openAgent, openWorkflow, openInbox, getView }) {
@@ -16,10 +17,17 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
     $("#overview-new-task").onclick = () => openTask();
     $("#close-overview-output").onclick = () => { epoch++; selected = null; $(".overview-output").hidden = true; };
     $("#overview-run").onchange = event => { chosenRun = event.target.value; fitPending = true; draw(); };
-    $("#overview-zoom-out").onclick = () => { zoom = Math.max(.4, zoom - .1); scale(); };
-    $("#overview-zoom-in").onclick = () => { zoom = Math.min(1.5, zoom + .1); scale(); };
+    const stepZoom = direction => {
+      const next = Math.min(1.5, Math.max(.4, zoom + direction * .1));
+      if (next === zoom) return;
+      zoom = next;
+      scale();
+    };
+    $("#overview-zoom-out").onclick = () => stepZoom(-1);
+    $("#overview-zoom-in").onclick = () => stepZoom(1);
     $("#overview-fit").onclick = () => { fitPending = true; draw(); };
     const canvas = $("#overview-traces"); let pan = null;
+    bindWheelZoom(canvas, { getZoom: () => zoom, stepZoom, isInteracting: () => pan });
     canvas.onpointerdown = event => {
       if (event.button !== 0 || event.target.closest("[data-overview-node]")) return;
       pan = { x: event.clientX, y: event.clientY, left: canvas.scrollLeft, top: canvas.scrollTop };

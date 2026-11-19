@@ -305,6 +305,21 @@ try {
   assert.equal(await page.locator(".trace-card").count(), 0);
   assert((await page.locator(".overview-edge").count()) > 0);
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].focus());
+  const overviewCanvas = await page.locator("#overview-traces").boundingBox();
+  const anchor = { x: overviewCanvas.x + 180, y: overviewCanvas.y + 60 };
+  const anchorX = () => page.locator("#overview-graph").evaluate((svg, at) =>
+    new DOMPoint(at.x, at.y).matrixTransform(svg.getScreenCTM().inverse()).x, anchor);
+  const beforeWheelX = await anchorX();
+  const fittedZoom = parseInt(await page.locator("#overview-zoom").textContent(), 10);
+  await page.mouse.move(anchor.x, anchor.y);
+  await page.keyboard.down("Control");
+  try {
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(expected => document.querySelector("#overview-zoom")?.textContent === expected, `${fittedZoom + 10}%`);
+    assert(Math.abs(await anchorX() - beforeWheelX) < 2, "scrollable canvas should retain the graph position under the cursor");
+    await page.mouse.wheel(0, 120);
+    await page.waitForFunction(expected => document.querySelector("#overview-zoom")?.textContent === expected, `${fittedZoom}%`);
+  } finally { await page.keyboard.up("Control"); }
   for (let attempt = 0; attempt < 8 && !await page.locator("#overview-traces").evaluate(element => element.scrollWidth > element.clientWidth + 100); attempt++) await page.locator("#overview-zoom-in").click();
   const panCanvas = await page.locator("#overview-traces").boundingBox();
   await page.mouse.move(panCanvas.x + 300, panCanvas.y + 50); await page.mouse.down();
@@ -677,7 +692,20 @@ try {
   await page.keyboard.press("Control+z");
   await page.waitForFunction(expected => [...document.querySelectorAll(".graph-node")].every(node => { const m = node.transform.baseVal.getItem(0).matrix; return m.e === expected[node.dataset.node].x && m.f === expected[node.dataset.node].y; }), groupBefore);
   await waitForAsync(async expected => (await window.desk.call("getPlatform")).workflows.some(item => Math.abs((item.draft.nodes[0]?.x ?? NaN) - expected) < .1), groupBefore.process.x);
-  await page.locator("#zoom-out").click();
+  const viewportScale = await page.evaluate(() => window.devicePixelRatio);
+  await page.mouse.move(canvasBox.x + 120, canvasBox.y + 80);
+  await page.mouse.wheel(0, -120);
+  assert.equal(await page.locator("#zoom-label").textContent(), "100%");
+  await page.keyboard.down("Control");
+  try {
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => document.querySelector("#zoom-label")?.textContent === "110%");
+    await page.mouse.wheel(0, 120);
+    await page.waitForFunction(() => document.querySelector("#zoom-label")?.textContent === "100%");
+    await page.mouse.wheel(0, 120);
+    await page.waitForFunction(() => document.querySelector("#zoom-label")?.textContent === "90%");
+  } finally { await page.keyboard.up("Control"); }
+  assert.equal(await page.evaluate(() => window.devicePixelRatio), viewportScale, "wheel must zoom the canvas instead of the window");
   const scaledBefore = await nodePositions(), scaledBox = await node.boundingBox();
   await page.mouse.move(scaledBox.x + 30, scaledBox.y + 20); await page.mouse.down();
   await page.mouse.move(scaledBox.x + 66, scaledBox.y + 47, { steps: 8 }); await page.mouse.up();
@@ -692,7 +720,7 @@ try {
   await page.keyboard.press("Escape"); await page.mouse.up();
   assert.deepEqual(await nodePositions(), beforeCancel, "Escape must restore the original layout");
   await page.locator("#zoom-in").click();
-  console.log("PASS rectangle selection, Ctrl toggle, group drag, zoom coordinates, saved layout and cancelled drag");
+  console.log("PASS Ctrl+wheel in overview and workflow, rectangle selection, group drag at zoom and cancelled drag");
   const beforeAutoLayout = await nodePositions();
   await page.locator("#auto-layout").click();
   await page.keyboard.press("Control+z");
@@ -1415,6 +1443,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.screenshot({ path: "artifacts/overview-live-output.png" });
   await liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="workflow"]').click();
   await page.waitForSelector('[data-node="later"].running');
+  const liveCanvas = await page.locator("#graph-canvas").boundingBox();
+  const liveZoom = parseInt(await page.locator("#zoom-label").textContent(), 10);
+  await page.mouse.move(liveCanvas.x + 120, liveCanvas.y + 80);
+  await page.keyboard.down("Control");
+  try {
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(expected => document.querySelector("#zoom-label")?.textContent === expected, `${liveZoom + 10}%`);
+  } finally { await page.keyboard.up("Control"); }
   assert.equal(await page.locator("#workflow-name").inputValue(), "执行快照");
   assert(await page.locator("#workflow-name").evaluate(element => element.readOnly));
   assert.equal(await page.locator('[data-node="later"] rect').evaluate(element => getComputedStyle(element).animationName), "node-live");
