@@ -7,6 +7,7 @@ import traceback
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from workflow_runtime import WorkflowContext, emit
+from workflow_history import append_history, seed_history
 
 
 def main():
@@ -15,20 +16,30 @@ def main():
     context = WorkflowContext(request)
     namespace = {}
     exec(compile(request["source"], "workflow.py", "exec"), namespace)
+    shared_context = request.get("sharedContext")
+    history_file = shared_context.get("file") if shared_context else None
+    workflow_id = request["workflow"]["id"]
+    run_id = request["session"]
     with sqlite3.connect(directory / "checkpoints.sqlite", check_same_thread=False) as connection:
         saver = SqliteSaver(connection)
         graph = namespace["build_graph"](context, saver)
         config = {"configurable": {"thread_id": request["session"]}, "recursion_limit": request["workflow"].get("recursionLimit", 50)}
         existing = graph.get_state(config)
+        history = seed_history(connection, history_file, workflow_id, run_id) if history_file else []
         has_interrupt = any(task.interrupts for task in existing.tasks)
         if request.get("resume") is not None and has_interrupt:
             value = Command(resume={request["resumeId"]: request["resume"]})
-        elif request.get("recover") or existing.values:
+        elif existing.values or existing.config.get("configurable", {}).get("checkpoint_id"):
             value = None
         else:
             value = {field["name"]: field.get("default") for field in request["workflow"]["fields"]}
             value.update(request.get("initialState", {}))
             context.validate_update(value)
+            if shared_context:
+                value["messages"] = history + value["messages"]
+                user_message = shared_context.get("userMessage")
+                if isinstance(user_message, str) and user_message.strip():
+                    value["messages"].append({"role": "user", "content": user_message})
         if value is not None and not isinstance(value, Command):
             for edge in request["workflow"]["edges"]:
                 if edge["source"] == "__start__":
@@ -43,6 +54,8 @@ def main():
         if pending:
             emit({"type": "graph_waiting", "state": snapshot.values, "interrupt": {"id": pending[0].id, **pending[0].value}})
         else:
+            if history_file:
+                append_history(history_file, workflow_id, run_id, snapshot.values.get("messages", [])[len(history):])
             emit({"type": "graph_done", "state": snapshot.values})
 
 

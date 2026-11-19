@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createWorkflow, validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
@@ -228,6 +229,78 @@ test("actual graph Agent node invokes registered CLI and appends messages", { sk
   assert.equal(record.state.review, "测试处理结果"); assert.equal(record.state.messages.length, 2);
   assert.equal(result.usage.input, 18); assert.equal(result.usage.output, 6);
 });
+test("workflow context is shared by opted-in nodes, persists after approval and stays isolated from other workflows and draft runs", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t, "approval");
+  const original = f.workflow.nodes[0];
+  const agentNode = (id, readSharedContext) => ({
+    ...original, id, name: id, readSharedContext,
+    inputFields: id === "B" ? ["input", "messages"] : ["input"],
+    prompt: `${id}\n{{input}}${id === "A" ? "" : "\n{{messages}}"}`,
+  });
+  const approval = { ...f.workflow.nodes[1], question: "是否继续共享流程？" };
+  f.workflow.nodes = [agentNode("A", true), agentNode("B", false), approval, agentNode("C", true)];
+  const order = ["__start__", "A", "B", approval.id, "C", "__end__"];
+  f.workflow.edges = order.slice(1).map((target, index) => ({ id: `edge-${index}`, source: order[index], target }));
+  const other = structuredClone(f.workflow);
+  other.id = "isolated-flow";
+  other.nodes = [agentNode("A", true)];
+  other.edges = [{ id: "start-A", source: "__start__", target: "A" }, { id: "A-end", source: "A", target: "__end__" }];
+  f.settings.workflows.push({ id: other.id, draft: other, published: other });
+  await f.save();
+  const callsFile = path.join(f.home, "context-calls.jsonl");
+  await writeFile(f.agent.launch.args[0], `import { appendFileSync } from 'node:fs';
+const prompt = process.argv.at(-1);
+appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(prompt) + '\\n');
+const node = prompt.split('\\n')[0];
+console.log(JSON.stringify({ type: 'session', sessionId: 'context-test' }));
+console.log(JSON.stringify({ type: 'final', text: '回复-' + node, reason: { kind: 'completed' } }));`);
+  const calls = async () => (await readFile(callsFile, "utf8")).trim().split("\n").map(JSON.parse);
+  const file = path.join(f.home, "desk/workflow-context.sqlite");
+  const turns = () => {
+    const database = new DatabaseSync(file);
+    try { return database.prepare("SELECT workflow, run, messages FROM turns ORDER BY id").all(); }
+    finally { database.close(); }
+  };
+
+  assert.equal((await f.invoke({ input: "第一轮原话" })).error, undefined);
+  assert.equal((await calls()).length, 2);
+  const [, b] = await calls();
+  assert.doesNotMatch(b, /messages|回复-A/);
+  assert.match(b, /第一轮原话/);
+  assert.equal(turns().length, 0, "an interrupted run should not yet change the shared conversation");
+  const answers = path.join(f.home, "answers.json");
+  await writeFile(answers, JSON.stringify({ answers: [{ title: approval.question, choice: 0, chosen: "同意" }] }));
+  assert.equal((await f.invoke({ context: answers })).text, "回复-C");
+  const [, , c] = await calls();
+  assert.match(c, /回复-A[\s\S]*回复-B/);
+  assert.deepEqual(JSON.parse(turns()[0].messages).map(message => message.content || message.output), ["第一轮原话", "回复-A", "回复-B", "回复-C"]);
+
+  const runFile = path.join(f.home, "desk/runs/flow-test/run.json");
+  const record = JSON.parse(await readFile(runFile, "utf8"));
+  record.status = "failed";
+  await writeFile(runFile, JSON.stringify(record));
+  assert.equal((await f.invoke()).text, "回复-C");
+  assert.equal(turns().length, 1);
+  assert.equal((await calls()).length, 3);
+
+  const second = { session: "second-turn", input: "第二轮原话" };
+  assert.equal((await f.invoke(second)).error, undefined);
+  const [, , , nextA, nextB] = await calls();
+  assert.match(nextA, /第一轮原话[\s\S]*回复-C[\s\S]*第二轮原话/);
+  assert.doesNotMatch(nextB, /第一轮原话|回复-A|回复-C/);
+  assert.equal((await f.invoke({ ...second, context: answers })).text, "回复-C");
+  assert.equal(turns().length, 2);
+  assert.deepEqual(JSON.parse(turns()[1].messages).map(message => message.content || message.output), ["第二轮原话", "回复-A", "回复-B", "回复-C"]);
+
+  assert.equal((await f.invoke({ session: "isolated", workflow: other.id, input: "另一工作流" })).text, "回复-A");
+  assert.doesNotMatch((await calls()).at(-1), /第一轮原话|第二轮原话/);
+  await mkdir(path.join(f.home, "desk/tests"));
+  await writeFile(path.join(f.home, "desk/tests/draft-test.json"), JSON.stringify({ id: "draft-test", workflow: other }));
+  assert.equal((await f.invoke({ session: "draft", workflow: other.id, testId: "draft-test", input: "测试输入" })).text, "回复-A");
+  assert.doesNotMatch((await calls()).at(-1), /另一工作流/);
+  assert.equal(turns().length, 3);
+});
+
 test("parallel approval nodes receive independent answers", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   f.workflow.fields.push(...["first", "second"].map(name => ({ name, type: "boolean", default: false, reducer: "replace" })));

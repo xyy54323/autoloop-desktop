@@ -641,6 +641,9 @@ try {
   await page.locator('[data-node="process"] rect').click();
   await page.waitForSelector("#node-code-tab");
   await page.locator("#node-type").selectOption("agent");
+  const readsContext = page.getByRole("checkbox", { name: "读取共享上下文" });
+  assert.equal(await readsContext.isChecked(), false);
+  await readsContext.check();
   const nodeToolsList = page.getByRole("group", { name: "可用工具" }).locator("li");
   assert.equal(await nodeToolsList.count(), 2);
   assert((await nodeToolsList.nth(1).boundingBox()).y > (await nodeToolsList.nth(0).boundingBox()).y);
@@ -649,6 +652,8 @@ try {
   await page.locator("#close-flow-drawer").click();
   await page.locator('[data-node="process"] rect').click();
   assert.equal(await page.locator('[data-node-tool="task_progress"]').isChecked(), true);
+  assert.equal(await readsContext.isChecked(), true);
+  await readsContext.uncheck();
   await page.locator("#node-type").selectOption("python");
   await page.locator("#node-code-tab").click();
   await page.locator("#node-code-editor .cm-content").fill('return {"output": "界面验收完成"}');

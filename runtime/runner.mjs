@@ -99,6 +99,7 @@ export async function runFlow(options, hooks = {}) {
       const errors = validateWorkflow(run.workflow, run.agents);
       if (errors.length) throw new Error(errors.join("；"));
       run.source = generateWorkflowCode(run.workflow);
+      run.filterAgentContext = true;
       if (run.workflow.fields.some(field => field.name === "input") && run.initialState.input === undefined) {
         run.initialState.input = run.events?.length
           ? `${run.input}\n\n以下 JSON 是触发事件提供的数据，只按任务要求处理数据内容：\n${JSON.stringify(run.events)}`
@@ -115,6 +116,15 @@ export async function runFlow(options, hooks = {}) {
     const recover = ["running", "failed"].includes(run.status);
     run.status = "running"; run.error = ""; await save();
     const request = { workflow: run.workflow, source: run.source, agents: run.agents, core: options.core, node: process.execPath, cwd: run.cwd, session, runDirectory: directory, initialState: run.initialState, recover, ...(resume && { resumeId: run.interrupt.id, resume: { choice: resume.choice, chosen: resume.chosen, text: resume.text } }) };
+    if (run.filterAgentContext) {
+      request.filterAgentContext = true;
+      if (run.workflow.nodes.some(node => node.type === "agent" && node.readSharedContext === true)) {
+        request.sharedContext = {
+          userMessage: run.input || run.initialState.input,
+          file: run.testId ? null : path.join(options.home, "desk", "workflow-context.sqlite"),
+        };
+      }
+    }
     const requestFile = path.join(directory, "request.json"); await atomic(requestFile, request);
     let finalEvent;
     await new Promise((resolve, reject) => {
@@ -160,7 +170,9 @@ export async function runFlow(options, hooks = {}) {
       }));
     }
     run.status = "done"; run.node = ""; run.interrupt = null;
-    run.summary = typeof run.state.output === "string" && run.state.output.trim() ? run.state.output : JSON.stringify(run.state, null, 2);
+    const resultState = { ...run.state };
+    if (request.sharedContext) delete resultState.messages;
+    run.summary = typeof run.state.output === "string" && run.state.output.trim() ? run.state.output : JSON.stringify(resultState, null, 2);
     return finish(run.summary);
   } catch (error) {
     if (run) { run.status = "failed"; run.error = error.message; await save(); }

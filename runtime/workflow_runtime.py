@@ -30,6 +30,7 @@ class WorkflowContext:
         self.request = request
         self.workflow = request["workflow"]
         self.fields = {field["name"]: field for field in self.workflow["fields"]}
+        self.nodes = {node["id"]: node for node in self.workflow["nodes"]}
         self.current_node = contextvars.ContextVar("workflow_node", default="")
 
     def render(self, template, state):
@@ -65,7 +66,11 @@ class WorkflowContext:
         return update
 
     def checked(self, function, node_id):
+        node = self.nodes[node_id]
+        hide_messages = self.request.get("filterAgentContext") and node["type"] == "agent" and node.get("readSharedContext") is not True
         def wrapped(state):
+            if hide_messages:
+                state = {name: value for name, value in state.items() if name != "messages"}
             started = time.perf_counter()
             emit({"type": "node_start", "node": node_id, "input": state})
             token = self.current_node.set(node_id)
@@ -93,17 +98,20 @@ class WorkflowContext:
         agent = next((item for item in self.request["agents"] if item["id"] == agent_id and item.get("enabled")), None)
         if not agent:
             raise ValueError(f"Agent {agent_id} 未接入")
+        node_id = self.current_node.get()
+        node = self.nodes[node_id]
         prompt = self.render(template, state)
-        if inputs:
-            selected = {name: state.get(name) for name in inputs}
+        selected = {name: state.get(name) for name in inputs if name != "messages" or not self.request.get("filterAgentContext")}
+        if node.get("readSharedContext") is True and "messages" in state and not re.search(r"\{\{\s*messages\s*\}\}", template):
+            selected["messages"] = state["messages"]
+        if selected:
             prompt += "\n\n本节点输入资料（JSON）：\n" + json.dumps(selected, ensure_ascii=False)
         signature = hashlib.sha256((self.current_node.get() + "\0" + agent_id + "\0" + prompt).encode()).hexdigest()
         job = {"agent": agent, "core": self.request["core"], "cwd": self.request["cwd"], "prompt": prompt, "cacheFile": str(Path(self.request["runDirectory"]) / "agent-cache" / f"{signature}.json")}
         environment = dict(os.environ)
         environment.pop("ELECTRON_RUN_AS_NODE", None)
         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-        node_id = self.current_node.get()
-        tools = next((node.get("tools") for node in self.workflow["nodes"] if node["id"] == node_id), None)
+        tools = node.get("tools")
         entry = "agent-call.mjs"
         if tools:
             directory = Path(self.request["runDirectory"])
@@ -119,7 +127,10 @@ class WorkflowContext:
             emit({"type": "usage", "usage": response.get("usage", {})})
         update = {output_field: self.convert(output_field, response["text"])}
         if "messages" in self.fields and self.fields["messages"].get("reducer") == "append" and output_field != "messages":
-            update["messages"] = [{"agent": agent_id, "output": response["text"]}]
+            message = {"agent": agent_id, "output": response["text"]}
+            if self.request.get("sharedContext"):
+                message.update({"role": "assistant", "node": node_id})
+            update["messages"] = [message]
         return update
 
     def approval(self, node_id, question, options, output_field, state):

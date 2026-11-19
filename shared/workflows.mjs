@@ -6,13 +6,14 @@ export const OPERATORS = { eq: "等于", ne: "不等于", contains: "包含", gt
 const identifier = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const reserved = new Set(["class", "def", "return", "import", "from", "if", "else", "for", "while", "None", "True", "False", "global", "lambda", "try", "except", "with", "as", "pass", "in", "is", "not", "and", "or", "async", "await", "yield", "del", "raise", "break", "continue", "finally", "nonlocal", "assert", "elif"]);
 export const validFieldName = name => identifier.test(name) && !reserved.has(name) && !name.startsWith("__");
+export const messagesField = { name: "messages", type: "list", default: [], reducer: "append", description: "工作流消息记录" };
 
 export function createWorkflow(agentId = "", preset = "single") {
   const id = crypto.randomUUID();
   const fields = [
     { name: "input", type: "string", default: "", reducer: "replace", description: "用户交给流程的任务内容" },
     { name: "output", type: "string", default: "", reducer: "replace", description: "流程最终结果" },
-    { name: "messages", type: "list", default: [], reducer: "append", description: "各步骤的处理记录" },
+    structuredClone(messagesField),
   ];
   const nodes = [{ id: "process", name: "处理请求", type: "agent", agentId, prompt: "请完成以下任务，并直接给出结果：\n{{input}}", inputFields: ["input"], outputField: "output", x: 300, y: 90 }];
   const edges = [{ id: "start-process", source: "__start__", target: "process" }, { id: "process-end", source: "process", target: "__end__" }];
@@ -59,6 +60,10 @@ export function validateWorkflow(workflow, agents = []) {
     if (!NODE_TYPES[node.type]) errors.push(`未知节点类型：${node.type}`);
     if (node.type === "agent") {
       if (node.tools !== undefined && !validToolList(node.tools)) errors.push(`节点「${node.name}」的工具配置无效`);
+      if (node.readSharedContext !== undefined && typeof node.readSharedContext !== "boolean") errors.push(`节点「${node.name}」的共享上下文设置无效`);
+      const messages = fields.get("messages");
+      if (node.readSharedContext === true && (messages?.type !== "list" || messages.reducer !== "append"))
+        errors.push(`节点「${node.name}」读取共享上下文需要列表字段 messages，更新方式为追加`);
       if (!agents.some(agent => agent.id === node.agentId && isConnectedAgent(agent))) errors.push(`节点「${node.name}」请选择已接入的外部 Agent`);
       if (!node.prompt?.trim()) errors.push(`节点「${node.name}」需要提示词`);
       for (const name of node.inputFields ?? []) if (!fields.has(name)) errors.push(`节点「${node.name}」读取了不存在的字段 ${name}`);

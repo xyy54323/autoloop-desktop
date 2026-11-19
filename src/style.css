@@ -101,6 +101,8 @@
 .drawer-tabs { margin: -10px 0 14px; gap: 26px; }
 .flow-drawer .form-field { margin-bottom: 14px; }
 .flow-drawer .form-field input,.flow-drawer .form-field select { padding: 6px 9px; }
+.flow-drawer .shared-context-option { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.flow-drawer .shared-context-option input { width: auto; margin: 0; padding: 0; accent-color: var(--accent); }
 .field-checks { display: flex; flex-wrap: wrap; gap: 8px 14px; }
 .field-checks label { display: flex; gap: 7px; align-items: center; }
 .field-checks input { width: auto; }
