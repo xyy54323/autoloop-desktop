@@ -501,7 +501,7 @@ export class FeishuConnection {
         bytes = await this.capture.window(selected);
       } else {
         const items = await this.capture.windows(command.window);
-        if (!items.length) return { response: `找不到窗口「${command.window}」，请确认窗口已打开。`, windowChoices: null };
+        if (!items.length) return { response: `找不到窗口「${command.window}」，请打开或恢复窗口后重试。`, windowChoices: null };
         if (items.length > 1) return {
           response: `找到多个窗口，请回复「截窗口 1」这样的编号。\n${items.map((item, index) => `${index + 1}. ${item.name}`).join("\n")}`,
           windowChoices: { at: Date.now(), items },

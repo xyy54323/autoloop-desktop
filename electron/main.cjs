@@ -53,7 +53,7 @@ else {
       const capture = createDesktopCapture({ desktopCapturer, screen });
       capture.page = async () => {
         if (!window || window.isDestroyed()) throw new Error("Autoloop 窗口当前无法截图。");
-        const image = await window.webContents.capturePage();
+        const image = await window.webContents.capturePage(undefined, { stayHidden: true });
         if (image.isEmpty()) throw new Error("Autoloop 当前页面无法截图。");
         return image.toJPEG(90);
       };

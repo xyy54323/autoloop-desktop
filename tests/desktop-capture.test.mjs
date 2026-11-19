@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { captureRequested, createDesktopCapture, screenshotCommand } from "../backend/desktop-capture.mjs";
 
 test("a request for a named window cannot resolve to capturing the primary desktop", () => {
-  assert.deepEqual(screenshotCommand("请截一下 Autoloop 窗口"), { target: "window", window: "Autoloop" });
+  assert.deepEqual(screenshotCommand("请截一下 VS Code 窗口"), { target: "window", window: "VS Code" });
   assert.deepEqual(screenshotCommand("截窗口 2"), { index: 2 });
   assert.deepEqual(screenshotCommand("帮我截主屏"), { target: "screen" });
   assert.deepEqual(screenshotCommand("帮我截一下屏发给我"), { target: "screen" });
@@ -21,6 +21,22 @@ test("natural desktop screenshot requests are recognized without intercepting de
     assert.equal(captureRequested(text), false, text);
     assert.equal(screenshotCommand(text), null, text);
   }
+});
+
+test("natural named application requests only resolve to the requested window", () => {
+  for (const [text, window] of [
+    ["帮我截下「Visual Studio Code」的应用窗口，发给我", "Visual Studio Code"],
+    ["截图 微信窗口", "微信"],
+  ]) {
+    assert.equal(captureRequested(text), true, text);
+    assert.deepEqual(screenshotCommand(text), { target: "window", window }, text);
+  }
+  for (const text of ["截下autoloop应用", "截一下 Autoloop 应用", "给 Autoloop 截图", "截下 Autoloop 当前页面", "截 Autoloop 窗口"]) {
+    assert.equal(captureRequested(text), true, text);
+    assert.deepEqual(screenshotCommand(text), { target: "page" }, text);
+  }
+  assert.equal(captureRequested("给 Autoloop 增加截图"), false);
+  assert.equal(captureRequested("给项目加截图"), false);
 });
 
 test("window capture rechecks the selected window and primary screen capture honors display ID", async () => {

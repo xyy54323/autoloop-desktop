@@ -157,15 +157,21 @@ try {
       return "图片中有一个红色正方形";
     },
     capture: {
-      windows: async name => [
-        { id: "window:1:0", name: name + " 1" }, { id: "window:2:0", name: name + " 2" },
-      ],
+      windows: async name => {
+        if (name === "微信") return [{ id: "window:app:0", name: "微信" }];
+        if (name === "不存在") return [];
+        return [{ id: "window:1:0", name: name + " 1" }, { id: "window:2:0", name: name + " 2" }];
+      },
       window: async window => {
         screenshots.push(window.id);
         return fixtureImage;
       },
       primary: async () => {
         screenshots.push("primary");
+        return fixtureImage;
+      },
+      page: async () => {
+        screenshots.push("page");
         return fixtureImage;
       },
     },
@@ -397,15 +403,25 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await until(async () => replies.find(item => item.id === "om_photo"), Boolean, "飞书图片送去识别并回复");
   assert.deepEqual(recognized, [{ text: "", images: [{ id: "om_photo", key: "img_fixture" }] }]);
   assert.equal(replies.find(item => item.id === "om_photo").text, "图片中有一个红色正方形");
-  await client.onMessage(notification("captureWindow", "截一下 Autoloop 窗口"));
+  await client.onMessage(notification("captureWindow", "截一下 VS Code 窗口"));
   await until(async () => replies.find(item => item.id === "om_captureWindow"), Boolean, "多个窗口要求选择");
-  assert.match(replies.find(item => item.id === "om_captureWindow").text, /1\. Autoloop 1\n2\. Autoloop 2/);
+  assert.match(replies.find(item => item.id === "om_captureWindow").text, /1\. VS Code 1\n2\. VS Code 2/);
   assert.deepEqual(screenshots, []);
   await client.onMessage(notification("chooseWindow", "截窗口 2"));
   await until(async () => replies.find(item => item.id === "om_chooseWindow"), Boolean, "飞书回复选择的窗口图片");
+  await client.onMessage(notification("captureApp", "截下autoloop应用"));
+  await until(async () => replies.find(item => item.id === "om_captureApp"), Boolean, "飞书回复指定应用的截图");
+  assert.equal(replies.find(item => item.id === "om_captureApp").key, "img_uploaded");
+  await client.onMessage(notification("captureNamed", "截下微信应用"));
+  await until(async () => replies.find(item => item.id === "om_captureNamed"), Boolean, "飞书回复指定的其他窗口");
+  assert.equal(replies.find(item => item.id === "om_captureNamed").key, "img_uploaded");
+  await client.onMessage(notification("missingApp", "截下不存在应用"));
+  await until(async () => replies.find(item => item.id === "om_missingApp"), Boolean, "指定窗口找不到时提示");
+  assert.match(replies.find(item => item.id === "om_missingApp").text, /找不到窗口/);
+  assert.deepEqual(screenshots, ["window:2:0", "page", "window:app:0"]);
   await client.onMessage(notification("captureScreen", "帮我截图桌面"));
   await until(async () => replies.find(item => item.id === "om_captureScreen"), Boolean, "飞书回复主屏图片");
-  assert.deepEqual(screenshots, ["window:2:0", "primary"]);
+  assert.deepEqual(screenshots, ["window:2:0", "page", "window:app:0", "primary"]);
   assert.equal(replies.find(item => item.id === "om_chooseWindow").key, "img_uploaded");
   assert.equal(replies.find(item => item.id === "om_captureScreen").key, "img_uploaded");
 
