@@ -49,7 +49,7 @@ else {
       }
       const { FeishuConnection } = await import("../backend/feishu.mjs");
       const { createDesktopCapture } = await import("../backend/desktop-capture.mjs");
-      const { startToolService, previewTool } = await import("../backend/tool-service.mjs");
+      const { startToolService } = await import("../backend/tool-service.mjs");
       const capture = createDesktopCapture({ desktopCapturer, screen });
       capture.page = async () => {
         if (!window || window.isDestroyed()) throw new Error("Autoloop 窗口当前无法截图。");
@@ -136,7 +136,6 @@ else {
           return { ok: false, error: "不允许的来源。" };
         try {
           if (method === "undoText") { window.webContents.undo(); return { ok: true, data: null }; }
-          if (method === "previewTool") return { ok: true, data: await previewTool(service, capture, input.id) };
           if (feishuActions.has(method)) return { ok: true, data: await feishuActions.get(method)(input) };
           const methods = [
             "snapshot", "editStatus", "saveTool",

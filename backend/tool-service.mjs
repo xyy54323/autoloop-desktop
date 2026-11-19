@@ -5,7 +5,7 @@ import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { toolEnabled } from "../shared/tools.mjs";
 import { screenshotCommand } from "./desktop-capture.mjs";
-import { progressLine, recentTaskProgress } from "./tool-progress.mjs";
+import { progressLine } from "./tool-progress.mjs";
 
 async function approvedCapture(capture, request) {
   const input = request.replace(/^(?:请\s*)?(?:用|通过)[^\n]{1,40}?(?=截)/u, "");
@@ -43,12 +43,6 @@ export async function invokeNodeTool(desk, capture, { runId, nodeId, tool }) {
   if (tool === "task_progress") return { text: progressLine({ run, number: run.originAutoloopRun ?? run.autoloopRun }) };
   const request = run.events?.find(event => typeof event.userRequest === "string")?.userRequest ?? run.input;
   return saveScreenshot(run, await approvedCapture(capture, String(request || "")));
-}
-
-export async function previewTool(desk, capture, id) {
-  if (!toolEnabled(await desk.platform.read(), id)) throw new Error("请先开启工具。");
-  if (id === "task_progress") return { text: await recentTaskProgress(desk) };
-  return { image: (await capture.primary()).toString("base64") };
 }
 
 export async function startToolService(desk, capture) {

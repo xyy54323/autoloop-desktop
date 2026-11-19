@@ -608,7 +608,11 @@ try {
   await page.locator("#router-mode").selectOption("agent");
   await page.locator("#router-agent").selectOption("dsh");
   await page.locator("#router-instruction").fill("按说明选择工作流，不执行具体任务。");
-  await page.locator('[data-router-tool="desktop_capture"]').uncheck();
+  const routerToolsList = page.getByRole("group", { name: "调度节点工具" }).locator("li");
+  assert.equal(await routerToolsList.count(), 2);
+  assert((await routerToolsList.nth(1).boundingBox()).y > (await routerToolsList.nth(0).boundingBox()).y);
+  await routerToolsList.nth(1).getByText("截图", { exact: true }).click();
+  assert.equal(await page.locator('[data-router-tool="desktop_capture"]').isChecked(), false);
   await page.locator('[data-view="workflows"]').click();
   await page.waitForSelector("#workflow-preset");
   platform = JSON.parse(await readFile(path.join(home, "desk/platform.json")));
@@ -622,6 +626,9 @@ try {
   await page.locator('[data-node="process"] rect').click();
   await page.waitForSelector("#node-code-tab");
   await page.locator("#node-type").selectOption("agent");
+  const nodeToolsList = page.getByRole("group", { name: "可用工具" }).locator("li");
+  assert.equal(await nodeToolsList.count(), 2);
+  assert((await nodeToolsList.nth(1).boundingBox()).y > (await nodeToolsList.nth(0).boundingBox()).y);
   await page.locator('[data-node-tool="task_progress"]').check();
   assert.equal(await page.locator('[data-node-tool="desktop_capture"]').isChecked(), false);
   await page.locator("#close-flow-drawer").click();
@@ -1578,15 +1585,15 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.waitForSelector('[data-tool="task_progress"]');
   assert.equal(await page.locator("#tool-list [data-tool]").count(), 2);
   assert.equal(await page.locator("#tool-list [data-node-tool], #tool-list [data-router-tool]").count(), 0);
-  await page.locator('[data-preview="task_progress"]').click();
-  await page.waitForSelector('[data-tool="task_progress"] .tool-preview:not([hidden])');
+  assert.equal(await page.locator("#tool-list button").count(), 2);
+  assert.equal(await page.locator("#tool-list").getByRole("switch").count(), 2);
+  assert.doesNotMatch(await page.locator("#tool-list").innerText(), /试用|试截主屏/);
   const toolSwitch = page.locator('[data-tool-enabled="task_progress"]');
   await toolSwitch.click();
   await page.waitForSelector('[data-tool-enabled="task_progress"][aria-checked="false"]');
-  assert(await page.locator('[data-preview="task_progress"]').isDisabled());
   await toolSwitch.click();
   await page.waitForSelector('[data-tool-enabled="task_progress"][aria-checked="true"]');
-  console.log("PASS tools list, preview, enable/disable and tool assignment in the node and dispatcher settings");
+  console.log("PASS tools list has only global switches and both node settings list tools in separate rows");
 
   await page.locator('[data-view="tasks"]').click();
   await page.locator("#new-task").click();

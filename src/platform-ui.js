@@ -374,9 +374,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#content").querySelectorAll("input, select, textarea").forEach(input => input.oninput = update);
   }
   function toolAssignment(label, selected, marker) {
-    return `<div class="form-field"><label>${label}</label><div class="field-checks">${tools.map(tool =>
-      `<label><input type="checkbox" ${marker}="${tool.id}" ${selected.includes(tool.id) ? "checked" : ""}>${tool.name}${toolEnabled(data, tool.id) ? "" : "（已停用）"}</label>`
-    ).join("")}</div></div>`;
+    return `<fieldset class="tool-assignment"><legend>${label}</legend><ul>${tools.map(tool =>
+      `<li><label><input type="checkbox" ${marker}="${tool.id}" ${selected.includes(tool.id) ? "checked" : ""}><span>${tool.name}${toolEnabled(data, tool.id) ? "" : "（已停用）"}</span></label></li>`
+    ).join("")}</ul></fieldset>`;
   }
   function checkedTools(marker) {
     return [...$("#content").querySelectorAll(`[${marker}]:checked`)].map(input => input.getAttribute(marker));

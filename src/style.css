@@ -19,8 +19,12 @@
 .tool-row { padding-left: 14px; gap: 12px; }
 .tool-row .external-copy { flex: 1; min-width: 0; }
 .tool-row .external-mark svg { width: 18px; height: 18px; }
-.tool-preview { padding: 12px 16px; white-space: pre-wrap; background: var(--paper-alt, #f6f7f8); }
-.tool-preview img { display: block; max-width: 100%; max-height: 380px; border-radius: 5px; }
+.tool-assignment { min-width: 0; margin: 0 0 14px; border: 0; padding: 0; }
+.tool-assignment legend { padding: 0; margin-bottom: 4px; font-size: 15px; color: #4b5966; }
+.tool-assignment ul { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 6px; }
+.tool-assignment li + li { border-top: 1px solid var(--line); }
+.tool-assignment label { display: flex; align-items: center; gap: 9px; padding: 6px 10px; min-height: 32px; font-size: 15px; cursor: pointer; }
+.tool-assignment input { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .external-expand { display: flex; flex: 1; min-width: 0; align-items: center; text-align: left; gap: 12px; padding: 10px 4px; min-height: var(--compact-row-height); }
 .external-expand > svg { margin-left: auto; flex-shrink: 0; }
 .expanded .external-expand > svg { transform: rotate(90deg); }

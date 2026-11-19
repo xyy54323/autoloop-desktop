@@ -43,15 +43,6 @@ async function runRecord(desk, flow) {
   return flow ? desk.platform.runRecord(flow.id).catch(() => null) : null;
 }
 
-export async function recentTaskProgress(desk) {
-  const { runs } = await desk.platform.snapshot({ all: true });
-  const flow = runs.find(item => ["running", "waiting", "routing"].includes(item.state)) ?? runs[0];
-  if (!flow) return "暂无工作流运行记录。";
-  const run = await runRecord(desk, flow);
-  return progressLine({ run, state: flow.state, number: flow.originAutoloopRun ?? flow.autoloopRun, title: flow.name,
-    startedAt: flow.createdAt, endedAt: ["done", "failed", "cancelled"].includes(flow.state) ? flow.updatedAt : null });
-}
-
 export async function feishuTaskProgress({ desk, deliveries, sourceKey, number, replyTo }) {
   const tasks = deliveries.filter(item => item.workflow && !item.response);
   const quoted = replyTo && tasks.find(item => item.cardId === replyTo || item.id === replyTo);
