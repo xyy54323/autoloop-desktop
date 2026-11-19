@@ -33,11 +33,12 @@ export function taskCard(workspaces, issuedAt = Date.now()) {
   }]);
 }
 
-export function resultCard({ task, workspace, summary, success, stopped, workflows = [], runs = [], imageKeys = [] }) {
+export function resultCard({ task, taskId, workspace, summary, success, stopped, workflows = [], runs = [], imageKeys = [] }) {
   const fields = [];
   if (task) fields.push(task);
   if (workspace) fields.push(`工作区 · ${workspace}`);
   if (workflows.length) fields.push(`工作流 · ${workflows.join("、")}`);
+  if (taskId) fields.push(`任务编号 · #${taskId}`);
   if (runs.length) fields.push(`运行编号 · ${runs.map(id => `#${id}`).join("、")}`);
   return card(stopped ? "任务已停止" : success ? "任务完成" : "任务结果", stopped ? "grey" : success ? "green" : "orange", [
     paragraph(fields.join("\n")),

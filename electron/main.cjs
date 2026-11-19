@@ -46,6 +46,10 @@ else {
       if (app.isPackaged) {
         const { startInstalledRuntime } = await import("../backend/installed-runtime.mjs");
         await startInstalledRuntime(service);
+      } else {
+        await service.platform.relocateBridge().catch(error => {
+          if (error.code !== "ENOENT") console.error("无法更新本机工作流入口", error.message);
+        });
       }
       const { FeishuConnection } = await import("../backend/feishu.mjs");
       const { createDesktopCapture } = await import("../backend/desktop-capture.mjs");
@@ -71,7 +75,11 @@ else {
         ["feishuDeleteWorkspace", input => feishu.updateWorkspace(input, true)],
       ]);
       void feishu.startSaved();
-      app.once("before-quit", () => { feishu.close(); closeTools?.(); });
+      const followupTimer = setInterval(() => {
+        void service.taskFollowups.tick().catch(error => console.error("任务续接检查失败", error.message));
+      }, 2500);
+      followupTimer.unref();
+      app.once("before-quit", () => { clearInterval(followupTimer); feishu.close(); closeTools?.(); });
       let lastScan = 0, scanning;
       const scanAutomatically = () => {
         if (process.env.AUTOLOOP_DESK_NO_SCAN === "1") return Promise.resolve();
@@ -141,6 +149,7 @@ else {
             "snapshot", "editStatus", "saveTool",
             "saveTask",
             "sendTestEvent",
+            "continueTask",
             "deleteTask",
             "saveAgent",
             "deleteAgent",

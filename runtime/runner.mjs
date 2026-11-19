@@ -11,6 +11,7 @@ import { approvalCommentsName, validateWorkflow, generateWorkflowCode, withAppro
 import { externalEvents } from "../shared/task-events.mjs";
 import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
+import { workflowFollowup, workspaceIdentity } from "./task-followup.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -47,7 +48,23 @@ export async function runFlow(options, hooks = {}) {
       run = { id: session, createdAt: new Date().toISOString(), status: "routing", workflowId: options.workflow || "auto", catalog: test ? [test.workflow] : settings.workflows.filter(isWorkflowEnabled).map(entry => entry.published), agents: test?.agents || settings.agents, router: test?.router || settings.router, testId: testId || null, input: options.input ?? options.prompt ?? "", initialState: options.initialState || {}, cwd: options.cwd, autoloopRun: Number(process.env.AGENT_AUTOLOOP_RUN) || null };
       const events = externalEvents(context.events);
       run.originAutoloopRun = run.autoloopRun;
-      if (events.length) run.events = events;
+      const followup = await workflowFollowup(options.home, run.cwd, events);
+      if (events.length && !followup) run.events = events;
+      if (!run.testId && run.originAutoloopRun) {
+        run.taskId = followup?.taskId ?? run.originAutoloopRun;
+        run.workspaceId = followup?.workspaceId ?? await workspaceIdentity(run.cwd);
+        run.taskContext = followup?.contextId ?? session;
+      }
+      if (followup) {
+        if (!run.taskId || test) throw new Error("续接需要正式工作流运行");
+        run.workflowId = followup.workflowId;
+        run.input = followup.text;
+        run.initialState = { ...followup.initialState };
+        run.taskName = followup.taskName;
+        run.followupId = followup.id;
+        run.taskEvent = followup.taskEvent;
+        if (followup.seed?.length) run.taskSeed = followup.seed;
+      }
       const cardRequest = events.find(event => event.source === feishuSource && event.type.startsWith("workspace.") &&
         feishuWorkspaceId.test(event.type.slice("workspace.".length)) && typeof event.detail === "string");
       let selectedByFeishu = false;
@@ -108,6 +125,13 @@ export async function runFlow(options, hooks = {}) {
       if (run.events?.length && run.workflow.fields.some(field => field.name === "events" && field.type === "list")) {
         run.initialState.events = run.events;
       }
+      if (run.followupId && run.workflow.fields.some(field => field.name === "events" && field.type === "list")) {
+        run.initialState.events = [{
+          ...(run.taskEvent || { source: "desktop", type: "task.continued" }),
+          subject: run.followupId, summary: Array.from(run.input).slice(0, 200).join(""),
+          detail: run.input, userRequest: run.input,
+        }];
+      }
       await save();
     }
     run.autoloopRun = Number(process.env.AGENT_AUTOLOOP_RUN) || run.autoloopRun;
@@ -132,6 +156,8 @@ export async function runFlow(options, hooks = {}) {
         request.sharedContext = {
           userMessage: run.input || run.initialState.input,
           file: run.testId ? null : path.join(options.home, "desk", "workflow-context.sqlite"),
+          ...(run.taskContext && { scope: `task:${run.taskContext}` }),
+          ...(run.taskSeed && { seed: run.taskSeed }),
         };
       }
     }

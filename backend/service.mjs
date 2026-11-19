@@ -20,6 +20,8 @@ import { scheduleCron } from "../shared/schedule.mjs";
 import { eventTrigger, eventType, matchesEventType, sameEventTrigger, taskEventWhen } from "../shared/task-events.mjs";
 import { feishuEvent, feishuSource, feishuWorkspace, feishuWorkspaceEvent, feishuWorkspaceId, feishuWorkspaceTitle } from "../shared/feishu.mjs";
 import { Platform } from "./platform.mjs";
+import { TaskFollowups } from "./task-followups.mjs";
+import { followupSource, followupRule } from "../shared/task-identity.mjs";
 import { readAgentModels } from "./agent-models.mjs";
 import { History } from "./history.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
@@ -84,6 +86,7 @@ export class DeskService {
         }));
     this.pending = Promise.resolve();
     this.platform = new Platform(this, options.python);
+    this.taskFollowups = new TaskFollowups(this);
     this.history = new History(this);
   }
 
@@ -168,7 +171,7 @@ export class DeskService {
     }
     return {
       revision,
-      tasks: rules.rules.filter(rule => !this.platform.isTestRule(rule, rules.agents) && !feishuWorkspace(rule)).map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
+      tasks: rules.rules.filter(rule => !this.platform.isTestRule(rule, rules.agents) && !feishuWorkspace(rule) && !followupRule(rule)).map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
       agents: Object.entries(rules.agents).map(([id, agent]) => ({
         id,
         name: agent.name,
@@ -179,7 +182,7 @@ export class DeskService {
       })),
       timezone: rules.timezone ?? "Asia/Shanghai",
       eventSources: Object.entries({ local: { name: "本机测试" }, ...rules.sources })
-        .filter(([id]) => id !== "schedule")
+        .filter(([id]) => id !== "schedule" && id !== followupSource)
         .map(([id, source]) => ({ id, name: id === "local" ? "本机测试" : source.name || id })),
       testEventSource: localConfig.source?.key ? localConfig.source.name : null,
       state: visible.state,
@@ -266,6 +269,7 @@ export class DeskService {
       let when;
       const previousTrigger = eventTrigger(existing?.when);
       if (input.schedule === "event") {
+        if (input.eventSource === followupSource) throw new Error("这个事件来源由系统管理。");
         if (!input.workflowId && !previousTrigger) throw new Error("请选择事件要启动的工作流。");
         const unchanged = previousTrigger?.source === input.eventSource
           && previousTrigger?.types.join(", ") === input.eventTypes;
@@ -340,9 +344,19 @@ export class DeskService {
     return this.feishuWorkspaces();
   }
 
-  async createFeishuSourceKey() {
+  continueTask({ taskId, text, requestId }) {
+    if (typeof requestId !== "string" || !/^[a-f0-9-]{36}$/.test(requestId)) throw new Error("续接请求编号无效");
+    return this.taskFollowups.enqueue({ id: hash(`desktop:${requestId}`).slice(0, 40), taskId, text });
+  }
+
+  createFeishuSourceKey() {
+    return this.createDesktopSourceKey(feishuSource);
+  }
+
+  async createDesktopSourceKey(source) {
+    if (![feishuSource, followupSource].includes(source)) throw new Error("本机事件来源无效");
     try {
-      const { stdout } = await exec(this.node, [path.join(this.root, "bin/agent-autoloop.ts"), "key", "new", "source", feishuSource], {
+      const { stdout } = await exec(this.node, [path.join(this.root, "bin/agent-autoloop.ts"), "key", "new", "source", source], {
         env: { ...process.env, AGENT_AUTOLOOP_HOME: this.home, ELECTRON_RUN_AS_NODE: "1" },
         windowsHide: true, timeout: 10000, maxBuffer: 8192,
       });
@@ -350,7 +364,7 @@ export class DeskService {
       if (!/^[A-Za-z0-9_-]{43}$/.test(key)) throw new Error("invalid source key");
       return key;
     } catch {
-      throw new Error("无法创建飞书的本机事件密钥，请检查调度服务。");
+      throw new Error("无法创建本机事件密钥，请检查调度服务。");
     }
   }
 

@@ -2,6 +2,7 @@ import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { knownTool, validToolList } from "../shared/tools.mjs";
 import { dispatchOf } from "../shared/overview.mjs";
 import { feishuSource, feishuDispatchPrefix } from "../shared/feishu.mjs";
+import { taskOf } from "../shared/task-identity.mjs";
 import { readFile, writeFile, mkdir, unlink, readdir, stat, open } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -72,7 +73,7 @@ export class Platform {
           }
           return { source, sourceName, type, subject, message: typeof message === "string" ? Array.from(message.trim()).slice(0, 200).join("") : "" };
         });
-        runs.push({ id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun, originAutoloopRun: run.originAutoloopRun, dispatch: dispatchOf(run), hasWorkflow: Boolean(run.workflow), events });
+        runs.push({ id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun, originAutoloopRun: run.originAutoloopRun, dispatch: dispatchOf(run), hasWorkflow: Boolean(run.workflow), events, taskId: taskOf(run), taskName: run.taskName, workspaceId: run.workspaceId, test: Boolean(run.testId) });
       } catch { /* A run directory may be created before its first atomic record. */ }
     }
     return { ...data, agents: data.agents.map(agent => ({ ...agent, ...agentStatus(agent) })), runs: runs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, all ? undefined : 100) };
@@ -226,7 +227,7 @@ export class Platform {
     const prefix = this.bridgeAgent("auto", "", "").command.slice(0, 8);
     const managed = Object.entries(rules.agents).filter(([id, agent]) => {
       const command = agent.command;
-      return id.startsWith("desk-task-") && agent.use === "desk-flow" &&
+      return (id.startsWith("desk-task-") || id.startsWith("desk-followup-")) && agent.use === "desk-flow" &&
         command?.[2] === "--home" && command[3] === this.desk.home &&
         command[4] === "--core" && command[6] === "--python" && command[8] === "--workflow" &&
         prefix.some((value, index) => value !== command[index]);

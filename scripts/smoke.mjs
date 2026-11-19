@@ -1,6 +1,6 @@
 import { _electron as electron } from "playwright";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, unlink } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -529,6 +529,21 @@ try {
   assert.equal(await page.evaluate(() => window.pwned), undefined);
   await page.screenshot({ path: "artifacts/history.png" });
   console.log("PASS result display and untrusted Markdown sanitization");
+
+  const continuationDirectory = path.join(home, "desk/runs/desktop-continuation-ui");
+  const continuationRecord = path.join(continuationDirectory, "run.json");
+  await mkdir(continuationDirectory);
+  await writeFile(continuationRecord, JSON.stringify({
+    workflowId: initialFlow.id, workflow: initialFlow, cwd: home, taskId: 3,
+    originAutoloopRun: 3, autoloopRun: 3, status: "done", createdAt: now, updatedAt: now,
+  }));
+  await page.waitForSelector("details:has(#continue-task) > summary");
+  await page.getByText("继续此任务", { exact: true }).click();
+  await page.locator("#continue-task textarea").fill("这次接着处理");
+  assert.match(await page.locator(".record-meta").innerText(), /任务 #3/);
+  assert(await page.getByRole("button", { name: "加入任务" }).isEnabled());
+  await unlink(continuationRecord);
+  console.log("PASS desktop run details display the task identity and continuation editor");
 
   await page.locator('[data-view="agents"]').click();
   await page.waitForSelector(".external-item");

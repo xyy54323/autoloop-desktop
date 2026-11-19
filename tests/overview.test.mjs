@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { dispatchOf, overviewRows, overviewGraph, currentOverviewRows } from "../shared/overview.mjs";
 import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
 import { feishuSource } from "../shared/feishu.mjs";
+import { followupSource, followupType } from "../shared/task-identity.mjs";
 
 test("overview joins native runs with workflow snapshots and preserves the actual routing Agent and workflow name", () => {
   const native = { id: 10, rule: "日报", agent: "bridge", state: "done", createdAt: "2026-11-17T01:00:00Z" };
@@ -84,4 +85,16 @@ test("Feishu event nodes show received text, recover legacy text and distinguish
   const nodes = overviewGraph(overviewRows(db, runs)).nodes.filter(node => node.type === "event");
   assert.deepEqual(new Set(nodes.map(node => node.label)), new Set(["飞书消息", "现在 天气怎么样", "查询当前天气情况"]));
   assert(nodes.every(node => node.source === "飞书"));
+});
+
+test("overview renders continuation instructions and the original task name", () => {
+  const db = { agents: [], platform: { workflows: [], runs: [{
+    id: "continued", autoloopRun: 2, taskId: 1, taskName: "日报任务", workflowId: "w", name: "日报流程", state: "running",
+  }] } };
+  const run = { id: 2, rule: "desk-followup-generated", events: [{
+    source: followupSource, type: followupType("a".repeat(32)), subject: "b".repeat(40), summary: "补充日报来源",
+  }] };
+  const graph = overviewGraph(overviewRows(db, [run]));
+  assert.equal(graph.nodes.find(node => node.type === "event").label, "补充日报来源");
+  assert.equal(graph.nodes.find(node => node.type === "task").label, "日报任务");
 });

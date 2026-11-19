@@ -16,6 +16,7 @@ import { approvalCommentLimit } from "../shared/approval-card.mjs";
 import { progressCommand } from "./tool-progress.mjs";
 import { renderWorkflowGraph, workflowProgressGraph } from "./workflow-progress-graph.mjs";
 import { scanDesktopResults, taskRunResult } from "./feishu-run-results.mjs";
+import { taskIntent, taskNumber, taskOf } from "../shared/task-identity.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
 const cardUpdateLifetime = 14 * lifetime;
@@ -27,6 +28,11 @@ const taskTimeout = "任务尚未返回结果，请在 Autoloop 查阅运行记�
 const progressMenuKey = "autoloop_task_progress";
 const stableId = value => createHash("sha256").update(value).digest("hex").slice(0, 40);
 const trackedTask = item => Boolean(item.direct && item.workflow && item.workspace && !item.response);
+
+function rememberTaskCard(cards, messageId, taskId) {
+  if (!isFeishuMessageId(messageId) || !taskNumber(taskId) || cards?.[messageId] === taskId) return cards;
+  return Object.fromEntries([...Object.entries(cards || {}), [messageId, taskId]].slice(-1000));
+}
 
 function recentDeliveries(deliveries, now) {
   const recentTasks = new Set(deliveries.filter(item => item.doneAt && trackedTask(item)).slice(-100));
@@ -155,7 +161,7 @@ export class FeishuConnection {
       const secret = supplied || this.decrypt(this.settings.appSecret);
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, taskCards: null, continuationChoice: null }),
       };
       if (input.personalApp === true && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
@@ -288,7 +294,7 @@ export class FeishuConnection {
     const text = original.trim();
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
-      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null }) });
+      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, taskCards: null, continuationChoice: null }) });
       this.pairing = null;
       this.pollSoon();
       return;
@@ -301,6 +307,19 @@ export class FeishuConnection {
     const progress = !message.images.length && (progressCommand(text) || (/^实时流程图[。！!？?]?$/u.test(text) && {}));
     if (progress) {
       await this.openProgressView({ replyId: id, ...progress, replyTo: message.parent });
+      return;
+    }
+    const intent = taskIntent(text);
+    let quotedTask = this.settings.taskCards?.[message.parent];
+    if (!intent?.newTask && !quotedTask && isFeishuMessageId(message.parent)) {
+      const previous = this.settings.deliveries.find(item => item.cardId === message.parent && item.cardRunId);
+      if (previous) {
+        const record = await this.desk.platform.runRecord(previous.cardRunId).catch(() => null);
+        if (record?.workflow && !record.testId) quotedTask = taskOf(record);
+      }
+    }
+    if (!intent?.newTask && !message.images.length && (intent || quotedTask)) {
+      await this.receiveContinuation(message, intent, quotedTask);
       return;
     }
     if (!privateAccessSince && text === "发任务") {
@@ -331,7 +350,7 @@ export class FeishuConnection {
     let images = message.images;
     const wantsCapture = !images.length && captureRequested(text);
     if (images.length) lastImages = { id, images, at: now, used: Boolean(text) };
-    else if (!wantsCapture && lastImages && now - lastImages.at < 20 * 60 * 1000 &&
+    else if (!intent?.newTask && !wantsCapture && lastImages && now - lastImages.at < 20 * 60 * 1000 &&
       (message.parent === lastImages.id || /(?:这张|这幅|上一张|刚发的|上面的).{0,5}(?:图|照片)|(?:图片|截图|照片)(?:里|中|上)|看图/u.test(text) ||
         (!lastImages.used && now - lastImages.at < 90000))) {
       images = lastImages.images;
@@ -339,12 +358,50 @@ export class FeishuConnection {
     }
     deliveries.push({
       id, text: original, uuid: randomUUID(), at: now,
-      ...(isFeishuMessageId(message.parent) && { replyTo: message.parent }),
-      ...((privateAccessSince > 0 || images.length || wantsCapture) && { direct: true }),
+      ...(!intent?.newTask && isFeishuMessageId(message.parent) && { replyTo: message.parent }),
+      ...((privateAccessSince > 0 || images.length || wantsCapture || intent?.newTask) && { direct: true }),
+      ...(intent?.newTask && { fresh: true }),
       ...(images.length && { images }), ...(wantsCapture && { wantsCapture: true }),
     });
     await this.save({ ...this.settings, deliveries, lastImages });
     this.pollSoon();
+  }
+
+  async receiveContinuation(message, intent, quotedTask) {
+    const uuid = stableId(`continue:${this.settings.appId}:${message.id}`);
+    const taskId = intent?.taskId ?? quotedTask;
+    const text = intent ? intent.text : message.text;
+    const choice = this.settings.continuationChoice;
+    let response, acceptedTask;
+    try {
+      const tasks = taskId === undefined ? await this.desk.taskFollowups.candidates() : [];
+      const selected = taskId ?? (tasks.length === 1 ? tasks[0].id : undefined);
+      if (selected === undefined && tasks.length > 1) {
+        const visible = tasks.slice(0, 8);
+        const list = visible.map(task => `#${task.id} ${task.name}`).join("\n");
+        if (text) await this.save({ ...this.settings, continuationChoice: { ids: visible.map(task => task.id), text, at: Date.now() } });
+        response = `请选择要继续的任务。\n${list}\n回复「继续 #编号」并写下补充要求。`;
+      } else if (selected === undefined) {
+        response = "没有可继续的工作流任务。";
+      } else {
+        const instruction = text || (intent?.taskId && choice?.ids.includes(selected) && Date.now() - choice.at < 10 * 60 * 1000 ? choice.text : "");
+        if (!instruction.trim()) response = "请写下要补充的要求。";
+        else {
+          await this.desk.taskFollowups.enqueue({
+            id: uuid, taskId: selected, text: instruction,
+            replyTo: { appId: this.settings.appId, chat: this.settings.chat, messageId: message.id },
+          });
+          if (choice) await this.save({ ...this.settings, continuationChoice: null });
+          acceptedTask = selected;
+          response = `已加入任务 #${selected}，会在前一轮结束后执行。`;
+        }
+      }
+    } catch (error) {
+      response = error.message;
+    }
+    const sent = await this.transport.reply(message.id, response, uuid);
+    const taskCards = rememberTaskCard(this.settings.taskCards, sent?.message_id, acceptedTask);
+    if (taskCards !== this.settings.taskCards) await this.save({ ...this.settings, taskCards });
   }
 
   async cardAction(payload, generation) {
@@ -592,7 +649,7 @@ export class FeishuConnection {
       }
       if (!item.text.trim()) return { response: imageNotes };
     }
-    const plan = await chooseFeishuAction({ desk: this.desk, message: item.text, replyTo: item.replyTo, conversation,
+    const plan = await chooseFeishuAction({ desk: this.desk, message: item.text, replyTo: item.replyTo, conversation: item.fresh ? [] : conversation,
       imageNotes, canProgress: !item.images?.length });
     return plan.progress ? this.progressReply(item, plan.progress) : plan;
   }
@@ -729,6 +786,7 @@ export class FeishuConnection {
     const batch = pending.slice(start).concat(pending.slice(0, start)).slice(0, 5);
     this.pollOffset = start + batch.length;
     let flows;
+    let taskCards = this.settings.taskCards;
     let changed = false;
     for (const item of batch) {
       if (transport !== this.transport) return;
@@ -797,10 +855,12 @@ export class FeishuConnection {
           const status = flow?.state === "waiting" ? "待确认" : flow?.state === "running" ? "执行中" : "已派发";
           const summary = status === "待确认" ? flow.hasWorkflow ? "等待处理工作流审核。" : "等待选择工作流。" : "";
           changed = await this.showTaskStatus(transport, item, status, summary, flow) || changed;
+          if (flow?.hasWorkflow) taskCards = rememberTaskCard(taskCards, item.cardId, taskOf(flow));
           continue;
         }
         if (!reply) continue;
         let summary = Array.from(reply).slice(0, 4000).join("");
+        let messageId;
         if (item.direct) {
           if (success && !item.resultMedia && this.transport.uploadImage) {
             const matching = flows?.filter(flow => result.runs?.some(run => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run)) || [];
@@ -812,11 +872,16 @@ export class FeishuConnection {
             summary = item.resultMedia.text;
           }
           await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary, flow);
+          messageId = item.cardId;
         }
-        else if (item.workspace) await transport.sendCard(this.settings.chat, resultCard({
+        else if (item.workspace) messageId = (await transport.sendCard(this.settings.chat, resultCard({
           workspace: item.workspace.name, summary, success, workflows, runs: (result.runs || []).map(run => run.run),
-        }), item.uuid);
-        else await transport.reply(item.id, summary, item.uuid);
+        }), item.uuid))?.message_id;
+        else messageId = (await transport.reply(item.id, summary, item.uuid))?.message_id;
+        if (result.runs?.length === 1) {
+          const match = flows?.find(entry => (entry.originAutoloopRun ?? entry.autoloopRun) === result.runs[0].run);
+          if (match?.hasWorkflow) taskCards = rememberTaskCard(taskCards, messageId, taskOf(match));
+        }
         item.doneAt ||= Date.now();
         changed = true;
         this.problem = "";
@@ -824,7 +889,7 @@ export class FeishuConnection {
         this.problem = error.code === "FEISHU_ACCESS_POLICY" ? error.message : "飞书任务或回复暂时无法确认，稍后重试。";
       }
     }
-    if (changed) await this.save({ ...this.settings, deliveries });
+    if (changed || taskCards !== this.settings.taskCards) await this.save({ ...this.settings, deliveries, taskCards });
     await this.syncProgressView(transport, flows);
     if (ownerState) await this.syncDesktopResults(transport, ownerState, flows);
   }
@@ -842,18 +907,30 @@ export class FeishuConnection {
       for (const result of ready.slice(offset).concat(ready.slice(0, offset)).slice(0, 5)) {
         if (transport !== this.transport) return;
         try {
+          const continuation = result.followupId && await this.desk.taskFollowups.read(result.followupId);
+          const replyTo = continuation?.replyTo;
+          const next = { cursor, pending: runResults.pending.filter(id => id !== result.id) };
+          if (replyTo && (replyTo.appId !== this.settings.appId || replyTo.chat !== this.settings.chat)) {
+            await this.save({ ...this.settings, runResults: next });
+            runResults = next;
+            continue;
+          }
           const summary = Array.from(result.summary).slice(0, 4000).join("");
           const media = result.success && result.cwd && transport.uploadImage
             ? await this.collectResultImages(transport, { workspace: { cwd: result.cwd } }, result.flow ? [result.flow] : [], summary, result.record?.state)
             : { text: summary, keys: [] };
           const uuid = stableId(JSON.stringify(["task-result", this.settings.appId, this.settings.chat, result.id]));
-          const sent = await transport.sendCard(this.settings.chat, resultCard({
-            ...result, summary: media.text, imageKeys: media.keys,
+          const taskId = continuation?.taskId ?? (result.flow?.hasWorkflow ? taskOf(result.flow) : undefined);
+          const card = resultCard({
+            ...result, task: continuation?.taskName || result.task, taskId, summary: media.text, imageKeys: media.keys,
             workflows: result.flow?.hasWorkflow ? [result.flow.name] : [], runs: [result.id],
-          }), uuid);
+          });
+          const sent = replyTo
+            ? await transport.reply(replyTo.messageId, "", uuid, card)
+            : await transport.sendCard(this.settings.chat, card, uuid);
           if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务结果卡片编号");
-          const next = { cursor, pending: runResults.pending.filter(id => id !== result.id) };
-          await this.save({ ...this.settings, runResults: next });
+          const taskCards = rememberTaskCard(this.settings.taskCards, sent.message_id, taskId);
+          await this.save({ ...this.settings, runResults: next, taskCards });
           runResults = next;
         } catch {
           failed = true;

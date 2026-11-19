@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer } from "node:net";
@@ -194,7 +195,7 @@ try {
   const notification = (id, text, options = {}) => ({
     sender: { sender_type: options.senderType || "user", sender_id: { open_id: options.owner || "ou_example" } },
     message: { chat_type: options.chatType || "p2p", chat_id: options.chat || "oc_example", message_type: options.type || "text",
-      message_id: `om_${id}`, content: JSON.stringify(options.content || { text }), create_time: String(options.timestamp ?? Date.now()) },
+      message_id: `om_${id}`, parent_id: options.parent, content: JSON.stringify(options.content || { text }), create_time: String(options.timestamp ?? Date.now()) },
   });
   await client.onMessage(notification("unbound", "连接前的消息"));
   const { code } = await feishu.pair();
@@ -455,6 +456,67 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.deepEqual(screenshots, ["window:2:0", "page", "window:app:0", "primary"]);
   assert.equal(replies.find(item => item.id === "om_chooseWindow").key, "img_uploaded");
   assert.equal(replies.find(item => item.id === "om_captureScreen").key, "img_uploaded");
+
+  const taskStartedOnDesktop = await desk.runWorkflow({ id: approvalFlow.id, cwd: home, input: "由当前飞书应用收到的桌面任务" });
+  const firstApproval = await until(() => desk.snapshot(), snapshot => snapshot.state?.cards.find(card => card.text === "由当前飞书应用收到的桌面任务"), "桌面任务进入审核");
+  await desk.answer({ id: firstApproval.state.cards.find(card => card.text === "由当前飞书应用收到的桌面任务").id, choice: 0 });
+  const desktopCard = await until(async () => results.find(item => item.card.body.elements[0].text.content.includes(`任务编号 · #${taskStartedOnDesktop.run}\n`)), Boolean, "当前飞书应用收到桌面任务卡");
+  const continuation = "手机接着补充桌面任务";
+  await client.onMessage(notification("continueDesktop", continuation, { parent: desktopCard.messageId }));
+  assert.match(replies.find(item => item.id === "om_continueDesktop").text, new RegExp(`#${taskStartedOnDesktop.run}`));
+  const followupDesk = new DeskService({ home, root: core, node: process.execPath });
+  const queuedApproval = await until(async () => {
+    await followupDesk.taskFollowups.tick();
+    return desk.snapshot();
+  }, snapshot => snapshot.platform.runs.some(run => run.taskId === taskStartedOnDesktop.run && run.originAutoloopRun !== taskStartedOnDesktop.run && run.state === "waiting") &&
+    snapshot.state?.cards.some(card => card.text === continuation), "飞书续接桌面任务并进入原审核流程");
+  const earlierTurn = queuedApproval.platform.runs.find(run => run.taskId === taskStartedOnDesktop.run && run.state === "waiting");
+  const earlierRecord = await desk.platform.runRecord(earlierTurn.id);
+  assert.equal(earlierRecord.input, continuation);
+  assert.equal(earlierRecord.cwd, home);
+  assert.equal(earlierRecord.workflow.id, approvalFlow.id);
+  const fromDesktop = { taskId: taskStartedOnDesktop.run, text: "排在手机指令之后的桌面要求", requestId: randomUUID() };
+  await desk.continueTask(fromDesktop);
+  await desk.continueTask(fromDesktop);
+  await followupDesk.taskFollowups.tick();
+  assert.equal((await desk.platform.snapshot()).runs.filter(run => run.taskId === taskStartedOnDesktop.run).length, 2);
+  await desk.answer({ id: queuedApproval.state.cards.find(card => card.text === continuation).id, choice: 0 });
+  const replyCard = await until(async () => replies.find(item => item.id === "om_continueDesktop" && item.card), Boolean, "续接结果回复到本条飞书补充要求");
+  assert.match(replyCard.card.body.elements[0].text.content, new RegExp(`任务编号 · #${taskStartedOnDesktop.run}`));
+  const laterApproval = await until(async () => {
+    await followupDesk.taskFollowups.tick();
+    return desk.snapshot();
+  }, snapshot => snapshot.state?.cards.some(card => card.text === fromDesktop.text), "审核完成后按序派发原任务下一轮");
+  await desk.answer({ id: laterApproval.state.cards.find(card => card.text === fromDesktop.text).id, choice: 0 });
+  await until(() => desk.platform.snapshot(), value => value.runs.filter(run => run.taskId === taskStartedOnDesktop.run && run.state === "done").length === 3, "同一正式任务完成三个独立运行");
+
+  await desk.continueTask({ taskId: firstRecord.taskId, text: "电脑接着补充飞书任务", requestId: randomUUID() });
+  const continued = await until(async () => {
+    await followupDesk.taskFollowups.tick();
+    return desk.platform.snapshot();
+  }, snapshot => snapshot.runs.some(run => run.taskId === firstRecord.taskId && run.originAutoloopRun !== firstRecord.originAutoloopRun && run.state === "done"),
+  "电脑续接飞书任务");
+  const continuedFlow = continued.runs.find(run => run.taskId === firstRecord.taskId && run.originAutoloopRun !== firstRecord.originAutoloopRun);
+  const continuedRecord = await desk.platform.runRecord(continuedFlow.id);
+  assert.equal(continuedRecord.workspaceId, firstRecord.workspaceId);
+  assert.equal(continuedRecord.taskContext, firstRecord.taskContext);
+  assert.equal(continuedRecord.workflow.id, cardFlow.id);
+  assert.equal(continuedRecord.summary, "选中的 工作区｜电脑接着补充飞书任务");
+  await until(async () => results.find(item => item.card.body.elements[0].text.content.endsWith(`运行编号 · #${continuedFlow.originAutoloopRun}`)),
+    Boolean, "电脑续接后的结果发到飞书");
+
+  await client.onMessage(notification("fresh", "新开一个工作流 直接派发原文", { parent: sent[0].messageId }));
+  const fresh = await until(() => desk.platform.snapshot(), snapshot => snapshot.runs.some(run =>
+    run.workflowId === cardFlow.id && run.taskId !== firstRecord.taskId && run.state === "done" && run.workspaceId === firstRecord.workspaceId &&
+    run.summary.includes("新开一个工作流")), "同工作区显式新建任务");
+  const freshFlow = fresh.runs.find(run => run.summary.includes("新开一个工作流"));
+  const freshRecord = await desk.platform.runRecord(freshFlow.id);
+  assert.notEqual(freshRecord.taskContext, firstRecord.taskContext);
+  assert.equal(freshRecord.taskId, freshRecord.originAutoloopRun);
+  await client.onMessage(notification("ambiguous", "继续 再核对一遍"));
+  assert.match(replies.find(item => item.id === "om_ambiguous").text, /请选择要继续的任务/);
+  await until(() => feishu.status(), status => status.pending === 0, "等待新任务结果卡完成同步");
+  console.log("PASS cross-entry continuation keeps task, workflow and workspace identity; approval gates sequential rounds; explicit new task stays independent");
 
   feishu.close();
   feishu = new FeishuConnection(feishuOptions);

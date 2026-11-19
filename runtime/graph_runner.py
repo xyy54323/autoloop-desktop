@@ -18,14 +18,14 @@ def main():
     exec(compile(request["source"], "workflow.py", "exec"), namespace)
     shared_context = request.get("sharedContext")
     history_file = shared_context.get("file") if shared_context else None
-    workflow_id = request["workflow"]["id"]
+    history_scope = (shared_context or {}).get("scope") or request["workflow"]["id"]
     run_id = request["session"]
     with sqlite3.connect(directory / "checkpoints.sqlite", check_same_thread=False) as connection:
         saver = SqliteSaver(connection)
         graph = namespace["build_graph"](context, saver)
         config = {"configurable": {"thread_id": request["session"]}, "recursion_limit": request["workflow"].get("recursionLimit", 50)}
         existing = graph.get_state(config)
-        history = seed_history(connection, history_file, workflow_id, run_id) if history_file else []
+        history = seed_history(connection, history_file, history_scope, run_id) if history_file else []
         has_interrupt = any(task.interrupts for task in existing.tasks)
         if request.get("resume") is not None and has_interrupt:
             value = Command(resume={request["resumeId"]: request["resume"]})
@@ -36,7 +36,7 @@ def main():
             value.update(request.get("initialState", {}))
             context.validate_update(value)
             if shared_context:
-                value["messages"] = history + value["messages"]
+                value["messages"] = (history or shared_context.get("seed", [])) + value["messages"]
                 user_message = shared_context.get("userMessage")
                 if isinstance(user_message, str) and user_message.strip():
                     value["messages"].append({"role": "user", "content": user_message})
@@ -55,7 +55,7 @@ def main():
             emit({"type": "graph_waiting", "state": snapshot.values, "interrupt": {"id": pending[0].id, **pending[0].value}})
         else:
             if history_file:
-                append_history(history_file, workflow_id, run_id, snapshot.values.get("messages", [])[len(history):])
+                append_history(history_file, history_scope, run_id, snapshot.values.get("messages", [])[len(history):])
             emit({"type": "graph_done", "state": snapshot.values})
 
 

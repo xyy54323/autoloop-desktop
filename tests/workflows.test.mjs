@@ -10,6 +10,8 @@ import { runFlow } from "../runtime/runner.mjs";
 import { executeAgent } from "../runtime/agent-call.mjs";
 import { resolveLaunch } from "../backend/external-agents.mjs";
 import { DeskService } from "../backend/service.mjs";
+import { followupSource, followupType } from "../shared/task-identity.mjs";
+import { followupFile, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { pathToFileURL } from "node:url";
 const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
 const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
@@ -230,6 +232,45 @@ test("actual graph Agent node invokes registered CLI and appends messages", { sk
   assert.equal(record.state.review, "测试处理结果"); assert.equal(record.state.messages.length, 2);
   assert.equal(result.usage.input, 18); assert.equal(result.usage.output, 6);
 });
+test("formal tasks in the same workflow and directory have isolated conversations", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t, "single");
+  f.workflow.nodes[0].readSharedContext = true;
+  await f.save();
+  const previous = process.env.AGENT_AUTOLOOP_RUN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENT_AUTOLOOP_RUN;
+    else process.env.AGENT_AUTOLOOP_RUN = previous;
+  });
+  process.env.AGENT_AUTOLOOP_RUN = "20";
+  await f.invoke({ session: "task-a", input: "任务甲原话" });
+  process.env.AGENT_AUTOLOOP_RUN = "21";
+  await f.invoke({ session: "task-b", input: "任务乙原话" });
+
+  const id = "abcde".repeat(8);
+  const workspaceId = await workspaceIdentity(f.home);
+  await mkdir(path.join(f.home, "desk", "task-followups"));
+  await writeFile(followupFile(f.home, id), JSON.stringify({
+    id, taskId: 20, text: "任务甲补充", workflowId: f.workflow.id,
+    workspaceId, contextId: "task-a", initialState: {},
+  }));
+  const context = path.join(f.home, "followup.json");
+  await writeFile(context, JSON.stringify({
+    events: [{ source: followupSource, type: followupType(workspaceId), subject: id, detail: id }],
+  }));
+  process.env.AGENT_AUTOLOOP_RUN = "22";
+  await f.invoke({ session: "followup-a", context });
+  const record = async session => JSON.parse(await readFile(path.join(f.home, "desk", "runs", session, "run.json")));
+  const a = await record("task-a"), b = await record("task-b"), continuation = await record("followup-a");
+  assert.equal(a.workspaceId, workspaceId);
+  assert.equal(b.workspaceId, a.workspaceId);
+  assert.equal(b.taskId, 21);
+  assert.doesNotMatch(JSON.stringify(b.state.messages), /任务甲原话/);
+  assert.equal(continuation.taskId, a.taskId);
+  assert.equal(continuation.originAutoloopRun, 22);
+  assert.match(JSON.stringify(continuation.state.messages), /任务甲原话[\s\S]*任务甲补充/);
+  assert.doesNotMatch(JSON.stringify(continuation.state.messages), /任务乙原话/);
+});
+
 test("workflow context is shared by opted-in nodes, persists after approval and stays isolated from other workflows and draft runs", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t, "approval");
   const original = f.workflow.nodes[0];

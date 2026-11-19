@@ -1,4 +1,5 @@
 import { feishuSource } from "../shared/feishu.mjs";
+import { followupId, followupSource } from "../shared/task-identity.mjs";
 
 const terminal = new Set(["done", "nothing", "failed", "cancelled"]);
 
@@ -95,7 +96,8 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
       pending.delete(id);
       continue;
     }
-    ready.push({ id, task: original.rule, flow, record, cwd: record?.cwd || rule?.cwd, ...result });
+    const followup = events.find(event => event.source === followupSource && followupId.test(event.subject || ""));
+    ready.push({ id, task: record?.taskName || original.rule, flow, record, followupId: record?.followupId || followup?.subject, cwd: record?.cwd || rule?.cwd, ...result });
   }
   return { cursor: Math.max(cursor, previous?.cursor || 0), pending: [...pending].sort((a, b) => a - b), ready };
 }
