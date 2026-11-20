@@ -1626,9 +1626,9 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.equal((await page.locator(".message-connections .external-row").boundingBox()).height, density.height);
   assert(await page.locator("#feishu-settings").isHidden());
   assert.equal(await feishuSwitch.getAttribute("aria-checked"), "false");
-  await feishuSwitch.click();
+  await page.locator(".message-connections .external-expand").click();
   await page.waitForSelector("#feishu-settings");
-  assert.equal(await page.locator("#feishu-app-id").evaluate(el => el === document.activeElement), true);
+  await page.getByText("使用已有飞书应用", { exact: true }).click();
   const secretInput = page.locator("#feishu-app-secret");
   assert.equal(await secretInput.getAttribute("type"), "password");
   await secretInput.fill("fixture_eye_button");
@@ -1644,12 +1644,17 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert(!existsSync(path.join(home, "desk/feishu.json")), "expanding a new connection must not provision a key");
   await desktop.evaluate(({ ipcMain }) => {
     const original = ipcMain._invokeHandlers.get("desk");
-    const saved = { appId: "cli_testfixture", hasSecret: true, bound: false, privateAccess: false, enabled: false, phase: "disconnected", problem: "", pending: 0, workspaces: [] };
+    const disconnected = { appId: "", hasSecret: false, bound: false, privateAccess: false, enabled: false, phase: "disconnected", problem: "", pending: 0, workspaces: [], registration: null };
+    let saved = { ...disconnected };
     let rejectConnect = true;
     ipcMain.removeHandler("desk");
     ipcMain.handle("desk", async (...args) => {
       const [, method, input] = args;
       if (method === "feishuStatus") return { ok: true, data: { ...saved } };
+      if (method === "feishuStartRegistration") {
+        saved.registration = { phase: "scan", image: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7ioAAAAASUVORK5CYII=" };
+        return { ok: true, data: { ...saved } };
+      }
       if (method === "feishuConnect") {
         if (input.appId !== saved.appId || input.appSecret) return { ok: false, error: "未使用已保存的凭据" };
         if (rejectConnect) {
@@ -1663,18 +1668,41 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
         return { ok: true, data: { ...saved } };
       }
       if (method === "feishuDisconnect") {
+        saved.registration = null;
         saved.enabled = false;
         saved.phase = "disconnected";
         return { ok: true, data: { ...saved } };
       }
       return original(...args);
     });
+    globalThis.completeConnectionQr = () => {
+      saved = { ...disconnected, appId: "cli_qrtestfixture", hasSecret: true, registeredByQr: true, enabled: true, phase: "connected" };
+    };
+    globalThis.mockSavedConnection = () => {
+      saved = { ...disconnected, appId: "cli_testfixture", hasSecret: true };
+    };
     globalThis.restoreConnectionSmokeHandler = () => {
       ipcMain.removeHandler("desk");
       ipcMain.handle("desk", original);
     };
   });
   try {
+    await page.locator('[data-view="tasks"]').click();
+    await page.locator('[data-view="connections"]').click();
+    await feishuSwitch.click();
+    await page.waitForSelector("#feishu-qr");
+    assert(await page.locator("#feishu-manual").isHidden(), "manual credentials stay out of the scan flow");
+    assert.equal(await feishuSwitch.getAttribute("aria-checked"), "true");
+    await feishuSwitch.click();
+    await page.waitForSelector("#feishu-qr", { state: "hidden" });
+    assert.equal(await feishuSwitch.getAttribute("aria-checked"), "false");
+    await feishuSwitch.click();
+    await page.waitForSelector("#feishu-qr");
+    await desktop.evaluate(() => globalThis.completeConnectionQr());
+    await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "已连接");
+    assert(await page.getByRole("button", { name: "打开飞书机器人" }).isVisible());
+    assert(await page.locator("#feishu-app-secret").isHidden(), "created app does not need a secret entered");
+    await desktop.evaluate(() => globalThis.mockSavedConnection());
     await page.locator('[data-view="tasks"]').click();
     await page.locator('[data-view="connections"]').click();
     await waitForAsync(async () => document.querySelector("#feishu-app-id")?.value === "cli_testfixture");
