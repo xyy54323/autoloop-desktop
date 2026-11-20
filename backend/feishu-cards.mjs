@@ -132,7 +132,18 @@ export function approvalCard({ id, workflow, title, text, options, resolution })
   ]);
 }
 
-function statusElements({ task, taskId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, imageKeys = [] }) {
+function stopTaskButton(status, stop) {
+  if (status !== "执行中" || !stop) return [];
+  return [{
+    tag: "action", actions: [{
+      tag: "button", type: "danger", text: plain("停止任务"),
+      value: { action: "stop_workflow", runId: stop.runId, dispatchId: String(stop.dispatchId), attempt: String(stop.attempt) },
+      confirm: { title: plain("停止任务？"), text: plain("这次运行将停止，后续节点不会继续执行。") },
+    }],
+  }];
+}
+
+function statusElements({ task, taskId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, imageKeys = [] }) {
   const details = [task, `工作区 · ${workspace}`, `工作流 · ${workflow}`];
   if (taskId) details.push(`任务编号 · #${taskId}`);
   if (currentNode && !failure) details.push(`${status === "待确认" ? "待审核节点" : "当前节点"} · ${currentNode}`);
@@ -140,6 +151,7 @@ function statusElements({ task, taskId, workspace, workflow, currentNode, status
     paragraph(details.join("\n")),
     ...(graphKey ? [graphImage(graphKey)] : []),
     ...(graphNote ? [paragraph(graphNote)] : []),
+    ...stopTaskButton(status, stop),
     ...(failure ? [{ tag: "hr" }, ...failureElements(failure, true)] : summary ? [{ tag: "hr" }, formatted(summary)] : []),
     ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
     ...(status === "已完成" && taskNumber(taskId) ? [{ tag: "hr" }, continuationForm(true)] : []),
@@ -147,10 +159,10 @@ function statusElements({ task, taskId, workspace, workflow, currentNode, status
 }
 
 export function statusCard(fields) {
-  const { status, graphKey, taskId } = fields;
+  const { status, graphKey, taskId, stop } = fields;
   const config = { update_multi: true, enable_forward: false };
   if (graphKey && ["执行中", "待确认", "已派发"].includes(status))
-    return { config, elements: [...(taskId ? [paragraph(`任务编号 · #${taskId}`)] : []), graphImage(graphKey)] };
+    return { config, elements: [...(taskId ? [paragraph(`任务编号 · #${taskId}`)] : []), graphImage(graphKey), ...stopTaskButton(status, stop)] };
   const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };
   return {
     config,

@@ -51,7 +51,7 @@ function progressFields(item) {
     taskId: item.cardTaskId,
     workspace: item.workspace.name, workflow: item.cardWorkflow || item.workflow.name,
     status: item.cardStatus || "等待派发", summary: item.cardSummary,
-    failure: item.cardFailure,
+    failure: item.cardFailure, stop: item.cardStop,
     currentNode: item.currentNode, graphKey: item.graphKey, graphNote: item.graphNote, imageKeys: item.imageKeys,
   };
 }
@@ -436,6 +436,7 @@ export class FeishuConnection {
     }
     const approval = kind === "answer_workflow_approval";
     const continuation = kind === "continue_task" || kind === "select_continuation_access" || event?.action?.name === "continue_task";
+    const stop = kind === "stop_workflow";
     const appId = payload?.header?.app_id || event?.app_id;
     let expired = false;
     let timer;
@@ -449,13 +450,15 @@ export class FeishuConnection {
       const action = approval ? this.acceptApproval(event, generation, () => expired) : this.queue(async () => {
         if (expired) return cardToast("error", "调度繁忙，请重试。");
         if (continuation) return this.acceptContinuationForm(event, generation, appId, () => expired);
+        if (stop) return this.acceptStop(event, generation, appId, () => expired);
         if (kind === "retry_workflow") return this.acceptRetry(event, generation, appId);
         if (kind === "confirm_task_permission") return this.acceptTaskPermission(event, generation, appId, () => expired);
         return this.acceptCard(event, generation, () => expired);
       });
       return await Promise.race([deadline, action.catch(() => cardToast("error", approval ?
         "无法确认审核是否提交，请重试或查看 Autoloop 的「待确认」。" : continuation ?
-        "暂时无法确认补充要求是否已提交，请重试。" : kind === "retry_workflow" ?
+        "暂时无法确认补充要求是否已提交，请重试。" : stop ?
+        "暂时无法确认停止请求，请查看运行状态。" : kind === "retry_workflow" ?
         "暂时无法确认重试是否已提交，请稍后再试。" : "任务未提交，请在 Autoloop 检查工作区配置。"))]);
     } finally {
       clearTimeout(timer);
@@ -466,6 +469,32 @@ export class FeishuConnection {
     return Boolean(this.transport && this.generation === generation && this.settings.owner &&
       event?.operator?.open_id === this.settings.owner && event?.context?.open_chat_id === this.settings.chat &&
       isFeishuMessageId(event.context.open_message_id));
+  }
+
+  async acceptStop(event, generation, appId, expired) {
+    if (!this.privateCardAction(event, generation) || (appId && appId !== this.settings.appId))
+      return cardToast("error", "请在当前机器人的私聊内停止任务。");
+    const { action, context } = event;
+    const delivery = this.settings.deliveries.find(item => item.cardId === context.open_message_id);
+    if (delivery?.cardStatus === "正在停止") return cardToast("info", "正在停止这次运行。");
+    const target = delivery?.cardStop;
+    if (!target || delivery.doneAt || delivery.cardStatus !== "执行中" || action.tag !== "button" ||
+        action.value.runId !== target.runId || action.value.dispatchId !== String(target.dispatchId) ||
+        action.value.attempt !== String(target.attempt))
+      return cardToast("info", "这张卡片对应的运行已变化，请查看最新进度。");
+    const [record, state] = await Promise.all([
+      this.desk.platform.runRecord(target.runId).catch(() => null), this.desk.request("/v1/state"),
+    ]);
+    const run = state.runs.find(item => item.id === target.dispatchId);
+    if (record?.status !== "running" || record.autoloopRun !== target.dispatchId || record.testId ||
+        run?.state !== "claimed" || run.attempts !== target.attempt)
+      return cardToast("info", "这次运行已结束或已变化，请查看最新进度。");
+    if (run.stopping) return cardToast("info", "正在停止这次运行。");
+    if (expired() || !this.privateCardAction(event, generation))
+      return cardToast("info", "停止请求未提交，请重试。");
+    await this.desk.stop({ id: target.dispatchId });
+    this.pollSoon();
+    return cardToast("success", "已请求停止，正在等待本次运行结束。");
   }
 
   async acceptRetry(event, generation, appId) {
@@ -833,12 +862,17 @@ export class FeishuConnection {
     return media;
   }
 
-  async showTaskStatus(transport, item, status, summary = "", flow, taskId = flow?.hasWorkflow ? taskOf(flow) : item.cardTaskId) {
+  async showTaskStatus(transport, item, status, summary, flow, {
+    taskId = flow?.hasWorkflow ? taskOf(flow) : item.cardTaskId, native,
+  } = {}) {
     const record = flow?.hasWorkflow ? await this.desk.platform.runRecord(flow.id) : null;
     const cached = this.settings.progressView?.graphs?.find(graph => graph.id === flow?.id);
     const next = {
       cardWorkflow: record?.workflow?.name || item.workflow.name, cardStatus: status, cardSummary: summary,
       cardRunId: record ? flow.id : undefined, cardTaskId: taskId,
+      cardStop: status === "执行中" && record?.status === "running" && !record.testId &&
+        native?.state === "claimed" && record.autoloopRun === native.id && Number.isSafeInteger(native.attempts)
+        ? { runId: record.id, dispatchId: native.id, attempt: native.attempts } : undefined,
       cardFailure: status === "失败" && record?.status === "failed"
         ? workflowFailure(record, taskNumber(taskId) && await this.desk.taskFollowups.canRetry(record)) : undefined,
       ...await this.graphMedia(transport, record, [item, cached]),
@@ -889,18 +923,19 @@ export class FeishuConnection {
     }
     const deliveries = structuredClone(this.settings.deliveries);
     const now = Date.now();
+    let flows;
+    const readFlows = async () => flows ??= (await this.desk.platform.snapshot({ all: true, state: ownerState })).runs;
     const pending = deliveries.filter(item => (!item.doneAt && (!item.direct || item.planned) &&
       (!item.permissionChoice?.messageId || now - item.plannedAt >= lifetime)) ||
       (item.graphRetry?.at && item.graphRetry.at <= Date.now()));
     if (!pending.length) {
-      await this.syncProgressView(transport);
-      if (ownerState) await this.syncDesktopResults(transport, ownerState);
+      if (this.settings.progressView) await this.syncProgressView(transport, await readFlows());
+      if (ownerState) await this.syncDesktopResults(transport, ownerState, flows);
       return;
     }
     const start = (this.pollOffset || 0) % pending.length;
     const batch = pending.slice(start).concat(pending.slice(0, start)).slice(0, 5);
     this.pollOffset = start + batch.length;
-    let flows;
     let taskCards = this.settings.taskCards;
     let retryCards = this.settings.retryCards;
     let changed = false;
@@ -960,7 +995,7 @@ export class FeishuConnection {
         let stopped = false;
         let flow;
         if (item.direct && result.routed?.length) {
-          flows ??= (await this.desk.platform.snapshot({ all: true })).runs;
+          await readFlows();
           flow = flows.find(entry => result.runs?.some(run => (entry.originAutoloopRun ?? entry.autoloopRun) === run.run));
         }
         if (!result.routed?.length) {
@@ -968,7 +1003,7 @@ export class FeishuConnection {
         } else if (!item.direct && Date.now() - item.at > lifetime) {
           reply = taskTimeout;
         } else if (result.runs?.length && result.runs.every(run => finished.has(run.state))) {
-          flows ??= (await this.desk.platform.snapshot({ all: true })).runs;
+          await readFlows();
           const matched = result.runs.map(run => flows.find(flow => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run));
           const outputs = result.runs.map((run, index) => taskRunResult(run, matched[index]));
           if (outputs.every(Boolean)) {
@@ -980,9 +1015,11 @@ export class FeishuConnection {
         }
         if (transport !== this.transport) continue;
         if (item.direct && !reply) {
-          const status = flow?.state === "waiting" ? "待确认" : flow?.state === "running" ? "执行中" : "已派发";
+          const native = ownerState?.runs?.find(run => run.id === flow?.autoloopRun);
+          const status = flow?.state === "waiting" ? "待确认" : flow?.state !== "running" ? "已派发" :
+            native?.stopping ? "正在停止" : "执行中";
           const summary = status === "待确认" ? flow.hasWorkflow ? "等待处理工作流审核。" : "等待选择工作流。" : "";
-          changed = await this.showTaskStatus(transport, item, status, summary, flow) || changed;
+          changed = await this.showTaskStatus(transport, item, status, summary, flow, { native }) || changed;
           if (flow?.hasWorkflow) taskCards = rememberTaskCard(taskCards, item.cardId, taskOf(flow));
           continue;
         }
@@ -1002,7 +1039,7 @@ export class FeishuConnection {
             item.imageKeys = item.resultMedia.keys;
             summary = item.resultMedia.text;
           }
-          await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary, match || flow, taskId ?? null);
+          await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary, match || flow, { taskId: taskId ?? null });
           messageId = item.cardId;
           retryCards = rememberCard(retryCards, messageId, item.cardFailure?.retryRunId);
         } else if (item.workspace) {
@@ -1023,7 +1060,7 @@ export class FeishuConnection {
     }
     if (changed || taskCards !== this.settings.taskCards || retryCards !== this.settings.retryCards)
       await this.save({ ...this.settings, deliveries, taskCards, retryCards });
-    await this.syncProgressView(transport, flows);
+    if (this.settings.progressView) await this.syncProgressView(transport, await readFlows());
     if (ownerState) await this.syncDesktopResults(transport, ownerState, flows);
   }
 

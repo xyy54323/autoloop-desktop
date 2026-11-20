@@ -125,7 +125,7 @@ const overviewUI = createOverview({ escape, icon, call: (...args) => window.desk
 const active = (run) => ["claimed", "queued", "unknown"].includes(run.state);
 const stateLabel = (run) =>
   ({
-    claimed: "运行中",
+    claimed: run.stopping ? "正在停止" : "运行中",
     queued: run.attempts ? "等待重试" : "排队中",
     unknown: "状态待核实",
     done: "已完成",

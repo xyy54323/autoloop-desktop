@@ -192,7 +192,7 @@ export class TaskFollowups {
       .sort((a, b) => a.at - b.at);
     if (!jobs.length) return;
     const state = await this.desk.request("/v1/state");
-    const { runs: flows } = await this.desk.platform.snapshot({ all: true });
+    const { runs: flows } = await this.desk.platform.snapshot({ all: true, state });
     const busy = new Set();
     const sourceKey = await this.sourceKey();
     for (const entry of jobs) {

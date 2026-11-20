@@ -59,13 +59,34 @@ export class Platform {
     });
     this.pending = operation.catch(() => {}); return operation;
   }
-  async snapshot({ all = false } = {}) {
+  async snapshot({ all = false, state } = {}) {
     const data = await this.read();
     const directory = path.join(this.directory, "runs");
+    const stopped = new Map((state?.runs || []).filter(run => run.state === "cancelled").map(run => [run.id, run]));
     const runs = [];
     for (const id of (await readdir(directory).catch(() => [])).filter(validId)) {
       try {
-        const run = JSON.parse(await readFile(path.join(directory, id, "run.json"), "utf8"));
+        const file = path.join(directory, id, "run.json");
+        const raw = await readFile(file, "utf8");
+        let run = JSON.parse(raw);
+        const actual = stopped.get(run.autoloopRun);
+        if (actual && ["running", "routing"].includes(run.status)) {
+          Object.assign(run, { status: "cancelled", summary: "已停止", updatedAt: actual.finishedAt || new Date().toISOString() });
+          const temporary = `${file}.${randomUUID()}.tmp`;
+          let newer;
+          try {
+            await writeFile(temporary, JSON.stringify(run), { flag: "wx", mode: 0o600 });
+            await replaceFile(temporary, file, { beforeReplace: async () => {
+              const current = await readFile(file, "utf8");
+              if (current === raw) return;
+              newer = JSON.parse(current);
+              throw new Error("运行记录已更新");
+            } });
+          } catch (error) {
+            if (!newer) throw error;
+            run = newer;
+          } finally { await unlink(temporary).catch(() => {}); }
+        }
         const events = run.events?.map(({ source, sourceName, type, subject, detail }) => {
           if (source !== feishuSource) return { source, sourceName, type };
           let message = typeof detail === "string" ? detail : "";
@@ -216,13 +237,6 @@ export class Platform {
     const agent = agents[rule?.to];
     const index = agent?.use === "desk-flow" ? agent.command?.indexOf("--workspace-access") : -1;
     return index >= 0 ? workspaceAccess(agent.command[index + 1]) : undefined;
-  }
-  async markStopped(autoloopRun) {
-    for (const run of (await this.snapshot()).runs.filter(run => run.autoloopRun === autoloopRun && ["running", "routing"].includes(run.state))) {
-      const file = path.join(this.directory, "runs", run.id, "run.json");
-      const data = JSON.parse(await readFile(file, "utf8")); data.status = "cancelled"; data.summary = "已停止"; data.updatedAt = new Date().toISOString();
-      const temporary = `${file}.${randomUUID()}.tmp`; try { await writeFile(temporary, JSON.stringify(data), { mode: 0o600 }); await replaceFile(temporary, file); } finally { await unlink(temporary).catch(() => {}); }
-    }
   }
   async ensureBridge() {
     const dir = path.join(this.desk.home, "plugins/desk-flow"); await mkdir(dir, { recursive: true });

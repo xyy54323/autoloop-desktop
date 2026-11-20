@@ -4,12 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { FeishuConnection } from "../backend/feishu.mjs";
-import { scanDesktopResults } from "../backend/feishu-run-results.mjs";
+import { scanDesktopResults, taskRunResult } from "../backend/feishu-run-results.mjs";
 import { feishuSource } from "../shared/feishu.mjs";
 
 const task = (id, state, fields) => ({
   id, rule: "天气", agent: "weather", state, summary: "晴",
   events: [{ type: "run.manual", source: "local" }], ...fields,
+});
+
+test("stop results wait for the workflow graph to reflect native cancellation", () => {
+  assert.equal(taskRunResult(task(1, "claimed", { stopping: true }), { state: "running" }), null);
+  const stopped = task(1, "cancelled");
+  assert.equal(taskRunResult(stopped, { state: "running" }), null);
+  assert.deepEqual(taskRunResult(stopped, { state: "cancelled" }), { stopped: true, summary: "任务已停止。" });
+  assert.deepEqual(taskRunResult(stopped), { stopped: true, summary: "任务已停止。" });
 });
 
 test("desktop results follow the original run across approval, pagination and Feishu deduplication", async () => {

@@ -5,6 +5,7 @@ const terminal = new Set(["done", "nothing", "failed", "cancelled"]);
 
 export function taskRunResult(run, flow) {
   if (!terminal.has(run?.state)) return null;
+  if (run.state === "cancelled" && ["running", "routing"].includes(flow?.state)) return null;
   if (run.state === "cancelled" || flow?.state === "cancelled")
     return { stopped: true, summary: "任务已停止。" };
   if (flow && !["done", "failed"].includes(flow.state)) return null;
@@ -42,7 +43,7 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
   }
 
   if (previous && !pending.size) return { cursor: Math.max(cursor, previous.cursor), pending: [], ready };
-  const workflows = flows ?? (await desk.platform.snapshot({ all: true })).runs;
+  const workflows = flows ?? (await desk.platform.snapshot({ all: true, state })).runs;
   const byRun = new Map();
   for (const flow of workflows) {
     const origin = flow.originAutoloopRun ?? flow.autoloopRun;

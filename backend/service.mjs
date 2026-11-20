@@ -159,7 +159,7 @@ export class DeskService {
       connectionError =
         error.cause?.code === "ECONNREFUSED" ? "调度服务未启动" : error.message;
     }
-    const platform = await this.platform.snapshot({ all: true });
+    const platform = await this.platform.snapshot({ all: true, state });
     const history = await this.history.read();
     let visible = this.history.present(state, platform, history);
     let cursor = before || Infinity;
@@ -521,10 +521,8 @@ export class DeskService {
       reason: text(input.reason, "处理说明", 10000),
     });
   }
-  async stop(input) {
-    const id = runId(input.id), result = await this.request(`/v1/runs/${id}/cancel`, {});
-    await this.platform.markStopped(id);
-    return result;
+  stop(input) {
+    return this.request(`/v1/runs/${runId(input.id)}/cancel`, {});
   }
 
   async runDetails(input) {
@@ -587,7 +585,7 @@ export class DeskService {
   async getPlatform() {
     let state = null;
     try { state = await this.request("/v1/state"); } catch { /* Offline graphs remain readable. */ }
-    const platform = await this.platform.snapshot({ all: true });
+    const platform = await this.platform.snapshot({ all: true, state });
     return this.history.present(state, platform, await this.history.read()).platform;
   }
   deleteHistory(input) { return this.history.mutate(input); }

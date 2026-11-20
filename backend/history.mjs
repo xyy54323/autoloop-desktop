@@ -47,7 +47,7 @@ export class History {
       if (!clear && (typeof input.createdAt !== "string" || (input.kind === "native" ? !Number.isSafeInteger(input.id) || input.id < 1 : typeof input.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(input.id)))) throw new Error("运行记录编号无效");
       const history = await this.read();
       const state = await this.collect();
-      const platform = await this.desk.platform.snapshot({ all: true });
+      const platform = await this.desk.platform.snapshot({ all: true, state });
       const flows = platform.runs;
       const native = new Set(history.native), workflow = new Set(history.workflow);
       const selected = { native: new Set(), workflow: new Set() };

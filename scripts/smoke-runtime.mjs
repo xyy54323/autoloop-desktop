@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile, rm, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -83,7 +83,7 @@ try {
   const running = await until(() => desk.getPlatform(), value => value.runs.some(run => run.state === "running" && run.node === "long_step"), "可停止的运行");
   const run = running.runs.find(run => run.state === "running");
   await desk.stop({ id: run.autoloopRun });
-  assert.equal((await desk.getPlatform()).runs.find(item => item.id === run.id).state, "cancelled");
+  await until(() => desk.getPlatform(), value => value.runs.some(item => item.id === run.id && item.state === "cancelled"), "停止原生进程后同步工作流状态");
   console.log("PASS stopping the actual native process tree also marks the workflow stopped");
 
   const eventWorkflow = createWorkflow("", "code");
@@ -125,7 +125,7 @@ try {
   };
   const fixtureImage = Buffer.from("89504e470d0a1a0a", "hex");
   const fixtureGraph = Buffer.concat([fixtureImage, Buffer.from("workflow graph")]);
-  let client; const replies = [], updates = [], recognized = [], screenshots = [], approvals = [], results = [];
+  let client; const replies = [], updates = [], recognized = [], screenshots = [], approvals = [], results = [], renderedGraphs = [];
   const createTransport = options => {
     client = options;
     return {
@@ -159,7 +159,10 @@ try {
   };
   const feishuOptions = {
     desk, secureStorage: credentials, createTransport,
-    renderGraph: async () => fixtureGraph,
+    renderGraph: async graph => {
+      renderedGraphs.push(graph);
+      return fixtureGraph;
+    },
     recognize: async (_desk, _transport, images, text) => {
       recognized.push({ images, text });
       return "图片中有一个红色正方形";
@@ -387,9 +390,9 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const firstRecord = await desk.platform.runRecord(firstRouted.runs.find(run => run.autoloopRun === directRun.id).id);
   const taskNumber = `任务编号 · #${firstRecord.taskId}`;
   if (initialCard.header) {
-    assert.equal(initialCard.header.title.content, "已派发");
+    assert(["已派发", "执行中"].includes(initialCard.header.title.content));
   } else {
-    assert.deepEqual(initialCard.elements.map(element => element.tag), ["div", "img"]);
+    assert.deepEqual(initialCard.elements.slice(0, 2).map(element => element.tag), ["div", "img"]);
     assert.equal(initialCard.elements[0].text.content, taskNumber);
     assert.equal(initialCard.elements[1].img_key, "img_workflow_graph");
   }
@@ -667,6 +670,70 @@ return {"output": state["output"] + "，飞书重试成功"}` });
     .endsWith(`运行编号 · #${retried.originAutoloopRun}`)), Boolean, "重试结果返回原私聊");
   assert.match(JSON.stringify(retriedCard.card), /准备完成，飞书重试成功/);
   console.log("PASS Feishu shows the failed node and reason, rejects another user, deduplicates manual retry and returns the recovered result");
+
+  const stopFlow = structuredClone(cardFlow);
+  stopFlow.nodes[0].name = "等待停止";
+  stopFlow.nodes[0].code = 'import time\ntime.sleep(90)\nreturn {}';
+  stopFlow.nodes.push({
+    id: "after_stop", name: "停止后不应执行", type: "python",
+    code: 'from pathlib import Path\nPath("after-stop.txt").touch()\nreturn {"output": "不应执行"}',
+  });
+  stopFlow.edges.find(edge => edge.target === "__end__").target = "after_stop";
+  stopFlow.edges.push({ id: "after-stop-end", source: "after_stop", target: "__end__" });
+  await desk.saveWorkflow({ workflow: stopFlow, publish: true });
+  const stopMarker = replies.length, updateMarker = updates.length;
+  await client.onMessage(notification("stopCurrent", "工作区权限：工作区可写\n新开一个任务 直接派发原文并验证停止"));
+  const actionButton = card => card.elements?.find(element => element.tag === "action")
+    ?.actions.find(button => button.value?.action === "stop_workflow");
+  const liveCard = await until(async () => [...replies.slice(stopMarker), ...updates.slice(updateMarker)]
+    .find(item => item.card && actionButton(item.card)), Boolean, "收到飞书运行卡片及停止按钮");
+  const stopButton = actionButton(liveCard.card);
+  assert.equal(stopButton.text.content, "停止任务");
+  assert.equal(stopButton.confirm.title.content, "停止任务？");
+  const target = await desk.platform.runRecord(stopButton.value.runId);
+  const cancel = {
+    app_id: feishu.settings.appId, operator: { open_id: "ou_example" },
+    context: { open_chat_id: "oc_example", open_message_id: liveCard.messageId },
+    action: { tag: "button", value: stopButton.value },
+  };
+  const tapStop = event => client.onCardAction({ event_id: randomUUID(), ...event });
+  assert.equal((await tapStop({ ...cancel, operator: { open_id: "ou_outsider" } })).toast.type, "error");
+  assert.equal((await tapStop({ ...cancel, app_id: "cli_other" })).toast.type, "error");
+  assert.equal((await tapStop({ ...cancel, context: { ...cancel.context, open_message_id: failureCard.messageId } })).toast.type, "info");
+  for (const key of ["dispatchId", "attempt"]) {
+    const wrongValue = String(Number(stopButton.value[key]) + 1);
+    const mismatched = { ...cancel, action: { tag: "button", value: { ...stopButton.value, [key]: wrongValue } } };
+    assert.equal((await tapStop(mismatched)).toast.type, "info", `the card must reject a mismatched ${key}`);
+  }
+  const stopNative = desk.stop.bind(desk);
+  const requested = [];
+  desk.stop = async input => {
+    requested.push(input.id);
+    const result = await stopNative(input);
+    assert.equal((await desk.platform.runRecord(target.id)).status, "running",
+      "a stop request does not mark the workflow cancelled");
+    return result;
+  };
+  try {
+    const [first, duplicate] = await Promise.all([tapStop(cancel), tapStop(cancel)]);
+    assert.equal(first.toast.type, "success");
+    assert.equal(duplicate.toast.type, "info");
+    assert.deepEqual(requested, [target.autoloopRun]);
+  } finally { desk.stop = stopNative; }
+  const stoppedCard = await until(async () => updates.find(item => item.messageId === liveCard.messageId && item.card.header?.title.content === "已停止"),
+    Boolean, "工作流停止后更新原飞书进度卡片");
+  assert(!actionButton(stoppedCard.card));
+  assert(stoppedCard.card.elements.some(element => element.alt?.content === "工作流进度图"));
+  assert(stoppedCard.card.elements[0].text.content.includes(`任务编号 · #${target.taskId}`));
+  const stoppedGraph = renderedGraphs.findLast(graph => graph.nodes.some(node => node.name === "等待停止"));
+  assert.equal(stoppedGraph.nodes.find(node => node.name === "等待停止").status, "stopped");
+  assert.equal(stoppedGraph.nodes.find(node => node.id === "after_stop").status, "pending");
+  assert.equal((await desk.request("/v1/state")).runs.find(run => run.id === target.autoloopRun).state, "cancelled");
+  assert.equal((await desk.getPlatform()).runs.find(run => run.id === target.id).state, "cancelled");
+  assert.equal((await desk.platform.runRecord(target.id)).nodes.after_stop, undefined);
+  await assert.rejects(stat(path.join(workPath, "after-stop.txt")), { code: "ENOENT" });
+  assert.equal((await tapStop(cancel)).toast.type, "info");
+  console.log("PASS the Feishu stop button confirms, checks the exact attempt, submits once and updates the original card after native cancellation");
 
   await feishu.disconnect();
   assert.equal((await feishu.status()).enabled, false);
