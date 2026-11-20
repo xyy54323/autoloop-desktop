@@ -31,6 +31,35 @@ test("unrecognized Feishu errors preserve the numeric code without blaming the c
   });
 });
 
+test("Feishu native menus use the floating layout and publish the same application", async t => {
+  const requests = [];
+  const transport = feishuTransport({
+    appId: "cli_fixture", appSecret: secret, onMessage() {}, onState() {},
+    async fetchImpl(url, options) {
+      requests.push({ url, method: options.method, body: options.body });
+      return Response.json(requests.length === 1 ? { access_token: "fixture_token", expires_in: 7200 } : { code: 0, data: {} });
+    },
+  });
+  t.after(() => transport.close());
+  await transport.configureMenus([{ id: "menu_progress", name: "任务进度", eventKey: "autoloop_task_progress" }]);
+  await transport.publishMenus();
+  await transport.sendCardToUser("ou_scanner", { elements: [] }, "menu-click");
+  assert.match(requests[1].url, /\/application\/v7\/applications\/cli_fixture\/ability$/);
+  assert.equal(requests[1].method, "PATCH");
+  assert.deepEqual(JSON.parse(requests[1].body), {
+    bot: {
+      enable: true, bot_menu_enable: true, bot_menu_display_strategy: 3,
+      bot_menus: [{ menu_id: "menu_progress", parent_menu_id: "", sort: 1, default_name: "任务进度",
+        i18n_name: { zh_cn: "任务进度" }, event_key: "autoloop_task_progress", menu_content_type: 2 }],
+    },
+  });
+  assert.match(requests[2].url, /\/application\/v7\/applications\/cli_fixture\/publish$/);
+  assert.equal(requests[2].method, "POST");
+  assert.equal(JSON.parse(requests[2].body).mobile_default_ability, "bot");
+  assert.match(requests[3].url, /\/im\/v1\/messages\?receive_id_type=open_id$/);
+  assert.equal(JSON.parse(requests[3].body).receive_id, "ou_scanner");
+});
+
 test("HTTP, DNS, certificate and timeout failures remain distinct from credential errors", async t => {
   await assert.rejects(verify(t, async () => new Response("<html>Service unavailable</html>", { status: 503 })), /HTTP 503/);
   for (const [code, reason] of [["ENOTFOUND", /DNS/], ["SELF_SIGNED_CERT_IN_CHAIN", /HTTPS 证书/], ["UND_ERR_CONNECT_TIMEOUT", /超时/]]) {

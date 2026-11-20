@@ -30,9 +30,16 @@ const taskTooLong = "这条任务超出派发长度上限，请缩短后重发�
 const taskTimeout = "任务尚未返回结果，请在 Autoloop 查阅运行记录。";
 const progressMenuKey = "autoloop_task_progress";
 const taskMenuKey = "autoloop_task_create";
+const botMenus = [
+  { name: "任务进度", eventKey: progressMenuKey, id: "menu_progress" },
+  { name: "任务发布", eventKey: taskMenuKey, id: "menu_create" },
+];
+const botMenuEvent = "application.bot.menu_v6";
+const appManagementScope = "application:application:patch";
 const validAppId = value => /^cli_[a-zA-Z0-9]{8,80}$/.test(value || "");
 const validAppSecret = value => /^[a-zA-Z0-9_-]{12,200}$/.test(value || "");
 const validOpenId = value => /^ou_[a-zA-Z0-9_-]{1,100}$/.test(value || "");
+const validChatId = value => /^oc_[a-zA-Z0-9_-]{1,100}$/.test(value || "");
 const registerFeishuApp = async options => (await import("@larksuiteoapi/node-sdk")).registerApp(options);
 const registrationErrors = {
   access_denied: "扫码授权已取消。重新打开开关可再试。",
@@ -93,7 +100,7 @@ export function privateMessage(event) {
   const { sender, message } = event || {};
   const owner = sender?.sender_id?.open_id;
   if (sender?.sender_type !== "user" || message?.chat_type !== "p2p" || !["text", "image", "post"].includes(message.message_type)) return null;
-  if (!validOpenId(owner) || !/^oc_[a-zA-Z0-9_-]{1,100}$/.test(message.chat_id || "") ||
+  if (!validOpenId(owner) || !validChatId(message.chat_id) ||
       !/^om_[a-zA-Z0-9_-]{1,100}$/.test(message.message_id || "")) return null;
   const timestamp = Number(message.create_time);
   if (!Number.isFinite(timestamp) || timestamp < Date.now() - lifetime) return null;
@@ -243,8 +250,8 @@ export class FeishuConnection {
         appPreset: { name: "Autoloop 任务卡片", desc: "在飞书私聊发布 Autoloop 任务并接收进度、审核卡片和结果。" },
         addons: {
           preset: false,
-          scopes: { tenant: ["im:message.p2p_msg:readonly", "im:message:send_as_bot", "im:message:readonly", "im:resource"] },
-          events: { items: { tenant: ["im.message.receive_v1"] } },
+          scopes: { tenant: ["im:message.p2p_msg:readonly", "im:message:send_as_bot", "im:message:readonly", "im:resource", appManagementScope] },
+          events: { items: { tenant: ["im.message.receive_v1", botMenuEvent] } },
           callbacks: { items: ["card.action.trigger"] },
         },
         onQRCodeReady: info => {
@@ -268,7 +275,7 @@ export class FeishuConnection {
       const { client_id: appId, client_secret: secret, user_info: user } = credentials;
       attempt.view = { phase: "connecting" };
       const settings = {
-        ...this.settings, appId, appSecret: this.encrypt(secret), registeredByQr: true,
+        ...this.settings, appId, appSecret: this.encrypt(secret), registeredByQr: true, menuSetup: "configure",
         registeredOwner: validOpenId(user?.open_id) ? user.open_id : undefined,
       };
       await this.save({ ...settings, enabled: false });
@@ -304,7 +311,7 @@ export class FeishuConnection {
       this.cancelRegistration();
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, registeredByQr: undefined, registeredOwner: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, retryCards: null, continuationChoice: null }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, registeredByQr: undefined, registeredOwner: undefined, menuSetup: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, retryCards: null, continuationChoice: null }),
       };
       if (input.personalApp === true && !settings.registeredByQr && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
@@ -354,6 +361,7 @@ export class FeishuConnection {
       if (!Object.hasOwn(rules.sources, feishuSource)) {
         await this.desk.mutate(revision, draft => { draft.sources[feishuSource] = { name: "飞书" }; });
       }
+      settings = await this.finishMenuSetup(transport, settings);
       const sourceKey = this.decrypt(settings.sourceKey);
       await this.save(settings);
       this.close();
@@ -373,6 +381,22 @@ export class FeishuConnection {
       transport.close();
       throw error;
     }
+  }
+
+  async finishMenuSetup(transport, settings) {
+    if (settings.menuSetup === "configure") {
+      try { await transport.configureMenus(botMenus); }
+      catch (error) { throw new Error(`飞书原生菜单配置失败。 ${error.message}`); }
+      settings = { ...settings, menuSetup: "publish" };
+      await this.save({ ...settings, enabled: false });
+    }
+    if (settings.menuSetup === "publish") {
+      try { await transport.publishMenus(); }
+      catch (error) { throw new Error(`飞书原生菜单发布失败。 ${error.message}`); }
+      settings = { ...settings, menuSetup: undefined };
+      await this.save({ ...settings, enabled: false });
+    }
+    return settings;
   }
 
   close() {
@@ -681,20 +705,33 @@ export class FeishuConnection {
 
   async receiveBotMenu(payload, generation) {
     const event = payload?.event || payload;
-    const { owner, chat, appId } = this.settings;
-    if (!this.transport || this.generation !== generation || !owner || !chat ||
-        event?.operator?.operator_id?.open_id !== owner ||
+    const { owner, chat, appId, registeredByQr, registeredOwner } = this.settings;
+    const allowed = chat ? owner : registeredByQr && registeredOwner;
+    if (!this.transport || this.generation !== generation || !validOpenId(allowed) ||
+        event?.operator?.operator_id?.open_id !== allowed ||
         (payload?.header?.app_id || event.app_id || appId) !== appId) return;
     const eventId = payload?.header?.event_id || event.event_id;
     if (event.event_key === progressMenuKey) await this.openProgressView({ menuEventId: eventId });
     if (event.event_key === taskMenuKey) await this.sendTaskForm({ menuEventId: eventId });
   }
 
+  async sendMenuCard(transport, card, uuid) {
+    const { chat, registeredByQr, registeredOwner } = this.settings;
+    if (chat) return transport.sendCard(chat, card, uuid);
+    if (!registeredByQr || !validOpenId(registeredOwner)) throw new Error("飞书私聊尚未验证。");
+    const sent = await transport.sendCardToUser(registeredOwner, card, uuid);
+    if (!validChatId(sent?.chat_id) || !isFeishuMessageId(sent?.message_id))
+      throw new Error("飞书未返回私聊编号。");
+    await this.save({ ...this.settings, owner: registeredOwner, chat: sent.chat_id });
+    return sent;
+  }
+
   async sendTaskForm({ replyId, menuEventId }) {
     const { transport } = this;
     const { appId, chat, taskMenuEvents = [] } = this.settings;
-    const eventKey = menuEventId ? stableId(`task-menu:${appId}:${chat}:${menuEventId}`) : null;
-    if (eventKey && taskMenuEvents.includes(eventKey)) return;
+    const eventKey = menuEventId ? stableId(`task-menu:${appId}:${menuEventId}`) : null;
+    const previousKey = menuEventId && chat && stableId(`task-menu:${appId}:${chat}:${menuEventId}`);
+    if (eventKey && (taskMenuEvents.includes(eventKey) || taskMenuEvents.includes(previousKey))) return;
     try {
       const [workspaces, platform] = await Promise.all([this.desk.feishuWorkspaces(), this.desk.platform.read()]);
       if (transport !== this.transport) return;
@@ -704,7 +741,7 @@ export class FeishuConnection {
       const form = taskCard(workspaces, Date.now(), workflows);
       if (replyId) await transport.reply(replyId, "", stableId(`task-card:${replyId}`), form);
       else {
-        const sent = await transport.sendCard(chat, form, eventKey || randomUUID());
+        const sent = await this.sendMenuCard(transport, form, eventKey || randomUUID());
         if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务卡片编号");
         if (eventKey) await this.save({ ...this.settings, taskMenuEvents: [...taskMenuEvents, eventKey].slice(-100) });
       }
@@ -749,7 +786,7 @@ export class FeishuConnection {
       const graphs = await this.progressFrames(transport, view).catch(() => [{ graphNote: "流程图暂时无法读取。" }]);
       const card = taskProgressCard(graphs);
       const uuid = trigger ? stableId(`progress:${trigger}`) : randomUUID();
-      const sent = replyId ? await transport.reply(replyId, "", uuid, card) : await transport.sendCard(this.settings.chat, card, uuid);
+      const sent = replyId ? await transport.reply(replyId, "", uuid, card) : await this.sendMenuCard(transport, card, uuid);
       if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回流程图卡片编号");
       await this.save({ ...this.settings, progressView: { ...view, graphs, id: sent.message_id, at: Date.now() } });
       this.problem = "";

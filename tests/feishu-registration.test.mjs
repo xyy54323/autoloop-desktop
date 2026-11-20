@@ -24,13 +24,14 @@ async function setup(t) {
   const desk = {
     home,
     feishuWorkspaces: async () => [],
+    platform: { read: async () => ({ workflows: [] }), snapshot: async () => ({ runs: [] }) },
     request: async () => {},
     createFeishuSourceKey: async () => "fixture_source_key",
     configuration: async () => ({ rules: { sources }, revision: 1 }),
     mutate: async (_revision, update) => update({ sources }),
   };
   const registration = {};
-  const transport = { attempts: [] };
+  const transport = { attempts: [], menuSettings: [], publishAttempts: 0, privateCards: [], chatCards: [] };
   const options = {
     desk, secureStorage,
     registerApp: input => new Promise((resolve, reject) => {
@@ -43,6 +44,19 @@ async function setup(t) {
       transport.attempts.push([input.appId, input.appSecret]);
       return {
         verify: async () => { if (transport.verifyError) throw new Error(transport.verifyError); },
+        configureMenus: async menus => { transport.menuSettings.push(menus); },
+        publishMenus: async () => {
+          transport.publishAttempts++;
+          if (transport.publishError) throw new Error(transport.publishError);
+        },
+        sendCardToUser: async (openId, card, uuid) => {
+          transport.privateCards.push({ openId, card, uuid });
+          return { chat_id: "oc_scanner", message_id: "om_first_menu" };
+        },
+        sendCard: async (chat, card, uuid) => {
+          transport.chatCards.push({ chat, card, uuid });
+          return { message_id: "om_second_menu" };
+        },
         start: () => input.onState("connected"),
         close: () => {},
       };
@@ -81,13 +95,16 @@ test("Feishu QR creates an app with bot permissions and processes only the scann
   assert.match(scan.registration.image, /^data:image\/png;base64,iVBORw/);
   assert(!JSON.stringify(scan).includes(authorizationUrl));
   assert.equal(registration.input.createOnly, true);
-  assert.deepEqual(registration.input.addons.events.items.tenant, ["im.message.receive_v1"]);
+  assert.deepEqual(registration.input.addons.events.items.tenant, ["im.message.receive_v1", "application.bot.menu_v6"]);
+  assert(registration.input.addons.scopes.tenant.includes("application:application:patch"));
   assert.deepEqual(registration.input.addons.callbacks.items, ["card.action.trigger"]);
   registration.resolve(credentials);
   const connected = await waitForStatus(connection, status => status.phase === "connected");
   assert.equal(connected.registration, null);
   assert.equal(connected.hasSecret, true);
   assert.equal(connected.needsQrVerification, false);
+  assert.deepEqual(transport.menuSettings[0].map(menu => menu.name), ["任务进度", "任务发布"]);
+  assert.equal(transport.publishAttempts, 1);
   assert(!JSON.stringify(connected).includes(credentials.client_secret));
   assert.deepEqual(transport.attempts, [[credentials.client_id, credentials.client_secret]]);
   assert.equal(await connection.registeredBotUrl(), `https://applink.feishu.cn/client/bot/open?appId=${credentials.client_id}`);
@@ -107,6 +124,7 @@ test("Feishu QR creates an app with bot permissions and processes only the scann
   const original = "请在本机检查项目文件";
   await restarted.receive(privateEvent("ou_scanner", "sender", original), restarted.generation);
   assert.equal((await restarted.status()).bound, true);
+  assert.equal(transport.publishAttempts, 1);
   assert.equal(restarted.settings.deliveries[0].text, original);
   assert.equal(restarted.settings.deliveries[0].direct, true);
 });
@@ -162,4 +180,45 @@ test("if Feishu omits the scanner identity, a private message needs explicit ver
   assert.equal(verified.bound, true);
   assert.equal(verified.needsQrVerification, false);
   assert.equal(verified.code, "");
+});
+
+test("a menu publication failure retries the publish step with the same scanned app", async t => {
+  const { connection, registration, transport } = await setup(t);
+  transport.publishError = "应用正在审核";
+  await connection.startRegistration();
+  registration.resolve(credentials);
+  const failed = await waitForStatus(connection, status => status.phase === "failed");
+  assert.match(failed.problem, /原生菜单发布失败/);
+  assert.equal(failed.hasSecret, true);
+  assert.equal(JSON.parse(await readFile(connection.file, "utf8")).menuSetup, "publish");
+  transport.publishError = null;
+  assert.equal((await connection.connect()).phase, "connected");
+  assert.equal(transport.menuSettings.length, 1);
+  assert.equal(transport.publishAttempts, 2);
+});
+
+test("the scanner can click the first native menu without sending a private message first", async t => {
+  const { connection, registration, transport } = await setup(t);
+  await connection.startRegistration();
+  registration.resolve(credentials);
+  await waitForStatus(connection, status => status.phase === "connected");
+  const menu = (sender, key, id) => ({
+    header: { app_id: credentials.client_id, event_id: id },
+    event: { event_key: key, operator: { operator_id: { open_id: sender } } },
+  });
+  const publish = "autoloop_task_create";
+  const progress = "autoloop_task_progress";
+  await connection.receiveBotMenu(menu("ou_stranger", publish, "wrong_sender"), connection.generation);
+  assert.equal(transport.privateCards.length, 0);
+  const click = menu("ou_scanner", publish, "first_click");
+  await connection.receiveBotMenu(click, connection.generation);
+  assert.equal(transport.privateCards.length, 1);
+  assert.equal(transport.privateCards[0].openId, "ou_scanner");
+  assert.equal((await connection.status()).bound, true);
+  assert.equal(connection.settings.chat, "oc_scanner");
+  await connection.receiveBotMenu(click, connection.generation);
+  assert.equal(transport.chatCards.length, 0);
+  await connection.receiveBotMenu(menu("ou_scanner", progress, "second_click"), connection.generation);
+  assert.equal(transport.chatCards.length, 1);
+  assert.equal(transport.chatCards[0].chat, "oc_scanner");
 });

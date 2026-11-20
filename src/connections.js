@@ -1,7 +1,7 @@
 import { setPageContent } from "./page.js";
 
 const phases = { disconnected: "未连接", connecting: "连接中", connected: "已连接", failed: "连接失败" };
-const registrationPhases = { requesting: "正在获取二维码…", scan: "等待扫码确认", connecting: "正在连接新应用…" };
+const registrationPhases = { requesting: "正在获取二维码…", scan: "等待扫码确认", connecting: "正在配置菜单并连接…" };
 
 export function mountConnections({ call, icon, toast, refresh }) {
   setPageContent(`<article class="document platform-document">
