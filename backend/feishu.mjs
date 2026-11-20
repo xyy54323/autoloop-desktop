@@ -28,6 +28,7 @@ const cardToast = (type, content) => ({ toast: { type, content } });
 const taskTooLong = "这条任务超出派发长度上限，请缩短后重发。";
 const taskTimeout = "任务尚未返回结果，请在 Autoloop 查阅运行记录。";
 const progressMenuKey = "autoloop_task_progress";
+const taskMenuKey = "autoloop_task_create";
 const stableId = value => createHash("sha256").update(value).digest("hex").slice(0, 40);
 const trackedTask = item => Boolean((item.direct || item.trackProgress) && item.workspace && !item.response && !item.permissionChoice);
 const imageReadError = error => ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_IMAGE", "DSH_IMAGE_MODEL"].includes(error.code)
@@ -340,17 +341,7 @@ export class FeishuConnection {
       return;
     }
     if (text === "发任务") {
-      const [workspaces, platform] = await Promise.all([this.desk.feishuWorkspaces(), this.desk.platform.read()]);
-      const workflows = platform.workflows.filter(isWorkflowEnabled).map(({ published }) => ({
-        id: published.id, name: published.name, defaultWorkspaceId: defaultFeishuWorkspace(workspaces, published.cwd)?.id,
-      }));
-      const uuid = createHash("sha256").update(`task-card:${id}`).digest("hex").slice(0, 40);
-      try {
-        const card = workspaces.length ? taskCard(workspaces, Date.now(), workflows) : null;
-        await this.transport.reply(id, "请先发送「设置工作区 名称 本机目录」。", uuid, card);
-      } catch (error) {
-        this.problem = error.code === "FEISHU_ACCESS_POLICY" ? error.message : "飞书任务卡片发送失败，请检查机器人发送消息权限后重试。";
-      }
+      await this.sendTaskForm({ replyId: id });
       return;
     }
     if (this.settings.deliveries.some(item => item.id === id)) return;
@@ -464,7 +455,7 @@ export class FeishuConnection {
         if (stop) return this.acceptStop(event, generation, appId, () => expired);
         if (kind === "retry_workflow") return this.acceptRetry(event, generation, appId);
         if (kind === "confirm_task_permission") return this.acceptTaskPermission(event, generation, appId, () => expired);
-        return this.acceptCard(event, generation, () => expired);
+        return this.acceptCard(event, generation, appId, () => expired);
       });
       return await Promise.race([deadline, action.catch(() => cardToast("error", approval ?
         "无法确认审核是否提交，请重试或查看 Autoloop 的「待确认」。" : continuation ?
@@ -557,10 +548,35 @@ export class FeishuConnection {
     const event = payload?.event || payload;
     const { owner, chat, appId } = this.settings;
     if (!this.transport || this.generation !== generation || !owner || !chat ||
-        event?.event_key !== progressMenuKey || event.operator?.operator_id?.open_id !== owner ||
+        event?.operator?.operator_id?.open_id !== owner ||
         (payload?.header?.app_id || event.app_id || appId) !== appId) return;
     const eventId = payload?.header?.event_id || event.event_id;
-    await this.openProgressView({ menuEventId: eventId });
+    if (event.event_key === progressMenuKey) await this.openProgressView({ menuEventId: eventId });
+    if (event.event_key === taskMenuKey) await this.sendTaskForm({ menuEventId: eventId });
+  }
+
+  async sendTaskForm({ replyId, menuEventId }) {
+    const { transport } = this;
+    const { appId, chat, taskMenuEvents = [] } = this.settings;
+    const eventKey = menuEventId ? stableId(`task-menu:${appId}:${chat}:${menuEventId}`) : null;
+    if (eventKey && taskMenuEvents.includes(eventKey)) return;
+    try {
+      const [workspaces, platform] = await Promise.all([this.desk.feishuWorkspaces(), this.desk.platform.read()]);
+      if (transport !== this.transport) return;
+      const workflows = platform.workflows.filter(isWorkflowEnabled).map(({ published }) => ({
+        id: published.id, name: published.name, defaultWorkspaceId: defaultFeishuWorkspace(workspaces, published.cwd)?.id,
+      }));
+      const form = taskCard(workspaces, Date.now(), workflows);
+      if (replyId) await transport.reply(replyId, "", stableId(`task-card:${replyId}`), form);
+      else {
+        const sent = await transport.sendCard(chat, form, eventKey || randomUUID());
+        if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务卡片编号");
+        if (eventKey) await this.save({ ...this.settings, taskMenuEvents: [...taskMenuEvents, eventKey].slice(-100) });
+      }
+      this.problem = "";
+    } catch (error) {
+      this.problem = error.code === "FEISHU_ACCESS_POLICY" ? error.message : "飞书任务卡片发送失败，请检查机器人发送消息权限后重试。";
+    }
   }
 
   async progressFrames(transport, view, knownRuns) {
@@ -655,11 +671,11 @@ export class FeishuConnection {
     return cardToast("success", "审核已提交。");
   }
 
-  async acceptCard(event, generation, expired) {
+  async acceptCard(event, generation, appId, expired) {
     const { context, action } = event || {};
     const { action: kind, issuedAt } = action?.value || {};
     const id = context?.open_message_id;
-    if (!this.privateCardAction(event, generation))
+    if (!this.privateCardAction(event, generation) || (appId && appId !== this.settings.appId))
       return cardToast("error", "请在已绑定的机器人私聊提交任务。");
     if (!Number.isSafeInteger(issuedAt) || issuedAt > Date.now() || Date.now() - issuedAt >= lifetime)
       return cardToast("error", "任务卡片已过期，请重新发送「发任务」。");

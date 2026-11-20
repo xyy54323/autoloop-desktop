@@ -126,6 +126,7 @@ try {
   const fixtureImage = Buffer.from("89504e470d0a1a0a", "hex");
   const fixtureGraph = Buffer.concat([fixtureImage, Buffer.from("workflow graph")]);
   let client; const replies = [], updates = [], recognized = [], screenshots = [], approvals = [], results = [], renderedGraphs = [];
+  const taskForms = [];
   const elements = card => card?.elements || card?.body?.elements || [];
   const currentCard = delivery => ({ ...delivery, card: updates.findLast(item => item.messageId === delivery.messageId)?.card || delivery.card });
   const cardForRun = (id, status, originals = results) => originals.filter(item => item.card).map(currentCard).find(item =>
@@ -139,6 +140,11 @@ try {
       close() {},
       sendCard: async (chat, card, uuid) => {
         assert.equal(chat, "oc_example");
+        if (card.header?.title.content === "发布任务") {
+          const messageId = `om_form_${taskForms.length + 1}`;
+          taskForms.push({ card, messageId });
+          return { message_id: messageId };
+        }
         if (card.header?.title.content !== "工作流待审核") {
           const messageId = `om_result_${results.length + 1}`;
           results.push({ card, messageId, uuid });
@@ -205,12 +211,20 @@ try {
     message: { chat_type: options.chatType || "p2p", chat_id: options.chat || "oc_example", message_type: options.type || "text",
       message_id: `om_${id}`, parent_id: options.parent, content: JSON.stringify(options.content || { text }), create_time: String(options.timestamp ?? Date.now()) },
   });
+  const taskMenu = (id, owner = "ou_example", application = client.appId) => ({
+    header: { app_id: application, event_id: id },
+    event: { event_key: "autoloop_task_create", operator: { operator_id: { open_id: owner } } },
+  });
   await client.onMessage(notification("unbound", "连接前的消息"));
+  await client.onBotMenu(taskMenu("unbound-menu"));
+  assert.equal(taskForms.length, 0);
   const { code } = await feishu.pair();
   await client.onMessage(notification("groupPair", code, { chatType: "group" }));
   assert.equal((await feishu.status()).bound, false);
   await client.onMessage(notification("pair", code));
   assert.equal((await feishu.status()).bound, true);
+  await client.onBotMenu(taskMenu("no-workspaces"));
+  assert.match(elements(taskForms.at(-1).card)[0].text.content, /请先发送「设置工作区/);
   await client.onMessage(notification("outsider", "其他人的消息", { owner: "ou_outsider" }));
   await client.onMessage(notification("bot", "机器人消息", { senderType: "app" }));
   await client.onMessage(notification("otherChat", "未知私聊", { chat: "oc_outsider" }));
@@ -637,23 +651,68 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
 
   await client.onMessage(notification("newTaskForm", "发任务"));
   const formDelivery = await until(async () => replies.find(item => item.id === "om_newTaskForm" && item.card), Boolean, "当前私聊收到新任务表单");
-  const formElements = formDelivery.card.body.elements[0].elements;
+  const formFields = delivery => elements(delivery.card).find(element => element.name === "task_form").elements;
+  const formElements = formFields(formDelivery);
   assert.deepEqual(formElements.find(item => item.name === "workspace_access").options.map(item => item.value), ["edit", "full"]);
   assert(formElements.find(item => item.name === "workflow").options.some(option => option.value === cardFlow.id));
   assert(formElements.find(item => item.name === "workspace").options.some(option => option.value === "workflow_default"));
   const formText = "表单用默认工作区";
-  const submitForm = {
+  const submitForm = (delivery, { task, workflow, workspace, access }) => ({
     app_id: feishu.settings.appId, operator: { open_id: "ou_example" },
-    context: { open_chat_id: "oc_example", open_message_id: formDelivery.messageId },
-    action: { tag: "button", value: formElements.find(item => item.name === "submit_task").behaviors[0].value,
-      form_value: { task: formText, workflow: cardFlow.id, workspace: "workflow_default", workspace_access: "edit" } },
-  };
-  assert.equal((await client.onCardAction(submitForm)).toast.type, "success");
+    context: { open_chat_id: "oc_example", open_message_id: delivery.messageId },
+    action: { tag: "button", value: formFields(delivery).find(item => item.name === "submit_task").behaviors[0].value,
+      form_value: { task, workflow, workspace, workspace_access: access } },
+  });
+  assert.equal((await client.onCardAction(submitForm(formDelivery,
+    { task: formText, workflow: cardFlow.id, workspace: "workflow_default", access: "edit" }))).toast.type, "success");
   const formResult = await until(async () => results.map(currentCard).find(item =>
     item.card.header?.title.content === "已完成" &&
       elements(item.card).some(element => element.tag === "markdown" && element.content.endsWith(formText))),
   Boolean, "发布卡沿用所选工作流的默认工作区");
   assert.match(elements(formResult.card)[0].text.content, /工作区 · 选中的工作区/);
+
+  const menuFlow = createWorkflow("", "code");
+  menuFlow.name = "飞书菜单派发";
+  menuFlow.nodes[0].code = 'from pathlib import Path\nreturn {"output": Path.cwd().name + "｜" + state["input"]}';
+  await desk.saveWorkflow({ workflow: menuFlow, publish: true });
+  const other = workspaces.find(workspace => workspace.cwd === home);
+  const formsBeforeMenu = taskForms.length;
+  await client.onBotMenu(taskMenu("foreign-user", "ou_outsider"));
+  await client.onBotMenu(taskMenu("foreign-app", "ou_example", "cli_other"));
+  assert.equal(taskForms.length, formsBeforeMenu);
+  for (const [index, workspace, access] of [[1, chosen, "full"], [2, other, "edit"], [3, other, "edit"]]) {
+    if (index === 3) {
+      menuFlow.cwd = workPath;
+      await desk.saveWorkflow({ workflow: menuFlow, publish: true });
+    }
+    const menu = taskMenu(`create-task-${index}`);
+    const menuCallback = index === 2 ? { ...menu.header, ...menu.event } : menu;
+    await client.onBotMenu(menuCallback);
+    await client.onBotMenu(menuCallback);
+    assert.equal(taskForms.length, formsBeforeMenu + index);
+    const delivery = taskForms.at(-1);
+    const fields = formFields(delivery);
+    assert(fields.find(item => item.name === "workflow").options.some(option => option.value === menuFlow.id));
+    assert(fields.find(item => item.name === "workspace").options.some(option => option.value === workspace.id));
+    assert(!JSON.stringify(delivery.card).includes(workPath), "private paths must not be sent to Feishu");
+    const task = `菜单派发验收 ${index}`;
+    const submit = (workspaceId, permission = access) =>
+      submitForm(delivery, { task, workflow: menuFlow.id, workspace: workspaceId, access: permission });
+    if (index === 1) {
+      assert.equal((await client.onCardAction(submit("workflow_default"))).toast.type, "error");
+      assert.equal((await client.onCardAction(submit(workspace.id, "invalid"))).toast.type, "error");
+      assert.equal((await client.onCardAction({ ...submit(workspace.id), app_id: "cli_other" })).toast.type, "error");
+      assert.equal((await client.onCardAction({ ...submit(workspace.id), operator: { open_id: "ou_outsider" } })).toast.type, "error");
+    }
+    const clicks = await Promise.all([client.onCardAction(submit(workspace.id)), client.onCardAction(submit(workspace.id))]);
+    assert.deepEqual(clicks.map(click => click.toast.type).sort(), ["info", "success"]);
+    const expected = `${path.basename(workspace.cwd)}｜${task}`;
+    const actual = await until(async () => (await desk.platform.snapshot({ all: true })).runs.find(run =>
+      run.workflowId === menuFlow.id && run.state === "done" && run.summary?.split("\n", 1)[0] === expected), Boolean, task);
+    assert.equal((await desk.platform.runRecord(actual.id)).workspaceAccess, access);
+  }
+  assert.equal((await desk.platform.snapshot({ all: true })).runs.filter(run => run.workflowId === menuFlow.id).length, 3);
+  console.log("PASS Feishu task menu shares the form with the chat command; explicit workspaces and permissions reach the native runtime, with duplicate events and submissions handled");
 
   feishu.close();
   feishu = new FeishuConnection(feishuOptions);
@@ -661,6 +720,8 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal((await feishu.status()).privateAccess, true);
   assert.equal((await feishu.status()).bound, true);
   assert.equal((await client.onCardAction(firstSubmit)).toast.type, "info");
+  await client.onBotMenu(taskMenu("create-task-1"));
+  assert.equal(taskForms.length, formsBeforeMenu + 3, "a replayed menu event stays deduplicated after reconnecting");
   console.log("PASS private Feishu chat → workspace clarification and setup → worker and LangGraph → in-place status card update");
   console.log("PASS Feishu image recognition, selected window and primary screen replies, and result card images");
 

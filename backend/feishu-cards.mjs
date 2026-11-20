@@ -16,6 +16,8 @@ const card = (title, color, elements) => ({
 });
 
 export function taskCard(workspaces, issuedAt = Date.now(), workflows = []) {
+  if (!workspaces.length)
+    return card("发布任务", "blue", [paragraph("请先发送「设置工作区 名称 本机目录」，或在 Autoloop 的「消息接入 → 飞书」添加工作区。")]);
   const workspace = workspaces.length === 1 ? workspaces[0] : null;
   const allowDefaultWorkspace = workflows.some(workflow => workflow.defaultWorkspaceId);
   const workspaceChoice = workspace
