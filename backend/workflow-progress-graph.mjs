@@ -1,6 +1,6 @@
 import { runVisuals } from "../shared/run-visuals.mjs";
 import { NODE_TYPES, OPERATORS } from "../shared/workflows.mjs";
-import { workflowEdgeCurve } from "../shared/workflow-edge.mjs";
+import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
 
 const palette = {
   pending: ["#ffffff", "#b7c1cc", "#536477"],
@@ -69,19 +69,19 @@ export function workflowProgressGraph(run, agents = []) {
 }
 
 export function workflowGraphSvg({ nodes, edges }) {
-  const hasFeedback = edges.some(edge => edge.feedback);
-  const left = Math.min(...nodes.map(node => node.x)) - 32;
-  const top = Math.min(...nodes.map(node => node.y)) - (hasFeedback ? 54 : 38);
-  const right = Math.max(...nodes.map(node => node.x + node.width)) + 32;
-  const bottom = Math.max(...nodes.map(node => node.y + node.height)) + (hasFeedback ? 54 : 32);
+  const routes = routeWorkflowEdges(nodes, edges);
+  const left = Math.min(...nodes.map(node => node.x), ...routes.map(route => route.left)) - 32;
+  const top = Math.min(...nodes.map(node => node.y), ...routes.map(route => route.top)) - 38;
+  const right = Math.max(...nodes.map(node => node.x + node.width), ...routes.map(route => route.right)) + 32;
+  const bottom = Math.max(...nodes.map(node => node.y + node.height), ...routes.map(route => route.bottom)) + 32;
   const scale = Math.min(1.5, 1500 / (right - left), 1100 / (bottom - top));
   const width = Math.ceil((right - left) * scale);
   const height = Math.ceil((bottom - top) * scale);
   const arrows = Object.entries(palette).slice(0, 3).map(([status, [, stroke]]) =>
     `<marker id="arrow-${status}" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1l7 3.5-7 3.5" fill="none" stroke="${stroke}"/></marker>`).join("");
-  const lines = edges.map(({ source, target, status, label, feedback }) => {
-    const { d, labelX, labelY } = workflowEdgeCurve(source, target, feedback);
-    return `<path d="${d}" fill="none" stroke="${palette[status][1]}" stroke-width="${status === "pending" ? 1.6 : 2.5}" marker-end="url(#arrow-${status})"/>` +
+  const lines = edges.map(({ status, label }, index) => {
+    const { d, labelX, labelY } = routes[index];
+    return `<path d="${d}" fill="none" stroke="${palette[status][1]}" stroke-width="${status === "pending" ? 1.6 : 2.5}" stroke-linejoin="round" marker-end="url(#arrow-${status})"/>` +
       (label ? `<text x="${labelX}" y="${labelY}" text-anchor="middle" font-size="14" fill="${palette[status][2]}" paint-order="stroke" stroke="#f7f9fb" stroke-width="4">${xml(label)}</text>` : "");
   }).join("");
   const boxes = nodes.map(node => {

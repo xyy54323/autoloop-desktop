@@ -6,7 +6,8 @@ import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { autoSaveEnabled } from "./preferences.js";
 import { setPageContent } from "./page.js";
 import { bindWheelZoom } from "./canvas-zoom.js";
-import { workflowEdgeCurve } from "../shared/workflow-edge.mjs";
+import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
+import { layoutWorkflow } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { confirmAction } from "./dialog.js";
@@ -678,7 +679,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     renderWatch();
     $("#add-node").onclick = addNode;
     $("#add-edge").onclick = () => { selectedNodes.clear(); selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); };
-    $("#auto-layout").onclick = () => { const levels = new Map([["__start__", 0]]); const queue = ["__start__"]; for (const source of queue) for (const edge of workflow.edges.filter(edge => edge.source === source)) if (!levels.has(edge.target)) { levels.set(edge.target, (levels.get(source) || 0) + 1); queue.push(edge.target); } const rows = new Map(); for (const item of positions()) { const level = levels.get(item.id) ?? 1, row = rows.get(level) || 0; rows.set(level, row + 1); setPosition(item.id, 35 + level * 245, 90 + row * 135); } change(); };
+    $("#auto-layout").onclick = () => {
+      for (const [id, { x, y }] of layoutWorkflow(workflow)) setPosition(id, x, y);
+      change();
+    };
     const stepZoom = direction => {
       const next = Math.min(1.5, Math.max(.5, zoom + direction * .1));
       if (next === zoom) return;
@@ -705,8 +709,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         }
         if (!selectedNodes.has(id)) selectedNodes = new Set([id]);
         const all = positions();
+        const origin = $("#workflow-graph").viewBox.baseVal;
         clearTimeout(saveTimer);
-        drag = { id, start: at, clientX: event.clientX, clientY: event.clientY, moved: false, before: structuredClone(workflow), all, nodes: all.filter(item => selectedNodes.has(item.id)) };
+        drag = { id, start: at, clientX: event.clientX, clientY: event.clientY, moved: false, before: structuredClone(workflow), all,
+          nodes: all.filter(item => selectedNodes.has(item.id)), left: origin.x, top: origin.y };
         drawGraph();
       } else {
         marquee = { start: at, end: at, base: event.ctrlKey ? new Set(selectedNodes) : new Set(), previous: new Set(selectedNodes) };
@@ -759,13 +765,35 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function setPosition(id, x, y) { if (id.startsWith("__")) { workflow.positions ||= {}; workflow.positions[id === "__start__" ? "start" : "end"] = { x, y }; } else Object.assign(workflow.nodes.find(node => node.id === id), { x, y }); }
   function drawGraph() {
     const svg = $("#workflow-graph"), graph = graphWorkflow(); if (!svg) return; if (!graph) { svg.innerHTML = ""; svg._markup = ""; return; }
-    const nodes = positions(), width = Math.max(900, ...nodes.map(node => node.x + node.width + 60)), height = Math.max(500, ...nodes.map(node => node.y + node.height + 80));
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`); svg.style.width = `${width * zoom}px`; svg.style.height = `${height * zoom}px`; svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
+    const nodes = positions();
+    const byId = new Map(nodes.map(node => [node.id, node]));
+    const edges = graph.edges.flatMap(edge => {
+      const source = byId.get(edge.source), target = byId.get(edge.target);
+      return source && target ? [{ ...edge, source, target }] : [];
+    });
+    const routes = routeWorkflowEdges(nodes, edges);
+    const left = drag?.left ?? Math.min(0, ...routes.map(route => route.left - 12));
+    const top = drag?.top ?? Math.min(0, ...routes.map(route => route.top - 12));
+    const width = Math.max(900, ...nodes.map(node => node.x + node.width + 60), ...routes.map(route => route.right + 40)) - left;
+    const height = Math.max(500, ...nodes.map(node => node.y + node.height + 80), ...routes.map(route => route.bottom + 50)) - top;
+    svg.setAttribute("viewBox", `${left} ${top} ${width} ${height}`); svg.style.width = `${width * zoom}px`; svg.style.height = `${height * zoom}px`; svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
     const visual = monitoring ? runVisuals(runDetail) : { nodes: new Map(), edges: new Set() };
     const states = new Map([...visual.nodes].map(([id, value]) => [id, value.status]));
     if (monitoring && visual.edges.size) states.set("__start__", "completed");
     if (monitoring && runDetail?.status === "done") states.set("__end__", "completed");
-    const markup = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${graph.edges.map(edge => { const source = nodes.find(node => node.id === edge.source), target = nodes.find(node => node.id === edge.target); if (!source || !target) return ""; const label = edge.label || (edge.condition ? `${edge.condition.field} ${OPERATORS[edge.condition.op] || ""} ${edge.condition.op === "truthy" ? "" : JSON.stringify(edge.condition.value)}` : graph.edges.some(other => other.source === edge.source && other.condition) ? "否则" : ""); const { d, labelX, labelY } = workflowEdgeCurve(source, target, edge.feedback); return `<g class="graph-edge ${drawer?.edge?.id === edge.id ? "selected" : ""} ${visual.edges.has(`${edge.source}:${edge.target}`) ? (states.get(edge.target) === "running" ? "running" : "traversed") : ""}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" marker-end="url(#flow-arrow)"/>${label ? `<text x="${labelX}" y="${labelY}" text-anchor="middle">${e(label)}</text>` : ""}</g>`; }).join("")}${linking ? `<path class="edge-draft" d="M${nodes.find(node => node.id === linking.source).x + nodes.find(node => node.id === linking.source).width},${nodes.find(node => node.id === linking.source).y + nodes.find(node => node.id === linking.source).height / 2} L${linking.point.x},${linking.point.y}"/>` : ""}${nodes.map(node => `<g class="graph-node ${node.system ? "system" : ""} ${(monitoring ? selected === node.id : selectedNodes.has(node.id)) ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(node.name.length > 14 ? node.name.slice(0, 13) + "…" : node.name)}</text>${node.system ? "" : `<text class="node-type" x="16" y="58">${e(NODE_TYPES[node.type])}${node.type === "agent" ? ` · ${e(data.agents.find(agent => agent.id === node.agentId)?.name || "未选择")}` : ""}</text>`}${node.id !== "__start__" ? `<circle class="node-handle" data-in="${e(node.id)}" cx="0" cy="${node.height / 2}" r="6"/>` : ""}${node.id !== "__end__" ? `<circle class="node-handle" data-out="${e(node.id)}" cx="${node.width}" cy="${node.height / 2}" r="6"/>` : ""}</g>`).join("")}`;
+    const conditionalSources = new Set(edges.filter(edge => edge.condition).map(edge => edge.source.id));
+    const edgeMarkup = edges.map((edge, index) => {
+      const { source, target } = edge;
+      const condition = edge.condition;
+      const label = edge.label || (condition
+        ? `${condition.field} ${OPERATORS[condition.op] || ""} ${condition.op === "truthy" ? "" : JSON.stringify(condition.value)}`
+        : conditionalSources.has(source.id) ? "否则" : "");
+      const { d, labelX, labelY } = routes[index];
+      const selectedClass = drawer?.edge?.id === edge.id ? "selected" : "";
+      const stateClass = visual.edges.has(`${source.id}:${target.id}`) ? (states.get(target.id) === "running" ? "running" : "traversed") : "";
+      return `<g class="graph-edge ${selectedClass} ${stateClass}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" stroke-linejoin="round" marker-end="url(#flow-arrow)"/>${label ? `<text x="${labelX}" y="${labelY}" text-anchor="middle">${e(label)}</text>` : ""}</g>`;
+    }).join("");
+    const markup = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${edgeMarkup}${linking ? `<path class="edge-draft" d="M${nodes.find(node => node.id === linking.source).x + nodes.find(node => node.id === linking.source).width},${nodes.find(node => node.id === linking.source).y + nodes.find(node => node.id === linking.source).height / 2} L${linking.point.x},${linking.point.y}"/>` : ""}${nodes.map(node => `<g class="graph-node ${node.system ? "system" : ""} ${(monitoring ? selected === node.id : selectedNodes.has(node.id)) ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(node.name.length > 14 ? node.name.slice(0, 13) + "…" : node.name)}</text>${node.system ? "" : `<text class="node-type" x="16" y="58">${e(NODE_TYPES[node.type])}${node.type === "agent" ? ` · ${e(data.agents.find(agent => agent.id === node.agentId)?.name || "未选择")}` : ""}</text>`}${node.id !== "__start__" ? `<circle class="node-handle" data-in="${e(node.id)}" cx="0" cy="${node.height / 2}" r="6"/>` : ""}${node.id !== "__end__" ? `<circle class="node-handle" data-out="${e(node.id)}" cx="${node.width}" cy="${node.height / 2}" r="6"/>` : ""}</g>`).join("")}`;
     const box = marquee && selectionBox();
     const fullMarkup = markup + (box ? `<rect class="graph-selection-box" x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}"/>` : "");
     if (svg._markup !== fullMarkup) { svg.innerHTML = fullMarkup; svg._markup = fullMarkup; }
