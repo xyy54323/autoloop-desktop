@@ -36,6 +36,45 @@ function polyline(points, bend, center) {
   return geometry(d, points, bend, center);
 }
 
+function bezier(from, segments, bend, center, labelGap = 10) {
+  const coordinates = point => `${point.x},${point.y}`;
+  const d = `M${coordinates(from)} ${segments.map(segment => `C${segment.map(coordinates).join(" ")}`).join(" ")}`;
+  const points = [from];
+  let start = from;
+  for (const [first, second, end] of segments) {
+    for (let index = 1; index < 12; index++) {
+      const t = index / 12, s = 1 - t;
+      const at = axis => start[axis] * s ** 3 + 3 * first[axis] * s ** 2 * t +
+        3 * second[axis] * s * t ** 2 + end[axis] * t ** 3;
+      points.push({ x: at("x"), y: at("y") });
+    }
+    points.push(end);
+    start = end;
+  }
+  return geometry(d, points, bend, center, labelGap);
+}
+
+function horizontalCurve(from, to, direction = 1) {
+  const reach = Math.min(40, Math.max(8, Math.abs(to.x - from.x) / 2)) * direction;
+  return [{ x: from.x + reach, y: from.y }, { x: to.x - reach, y: to.y }, to];
+}
+
+function returnCurve(from, to, bend, center, source, target) {
+  const right = Math.max(from.x, to.x, bend.x) + 2 * elbow;
+  const left = Math.min(from.x, to.x, bend.x) - 2 * elbow;
+  const lane = from.y < to.y
+    ? Math.min(bend.y, source.y - elbow, target.y - elbow)
+    : Math.max(bend.y, source.y + source.height + elbow, target.y + target.height + elbow);
+  const exit = { x: right - elbow, y: lane };
+  const entrance = { x: left + elbow, y: lane };
+  return bezier(from, [
+    [{ x: right, y: from.y }, { x: right, y: lane }, exit],
+    horizontalCurve(exit, bend, -1),
+    horizontalCurve(bend, entrance, -1),
+    [{ x: left, y: lane }, { x: left, y: to.y }, to],
+  ], bend, center);
+}
+
 const validOffset = point => Number.isFinite(point?.x) && Number.isFinite(point?.y);
 const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 
@@ -99,18 +138,12 @@ export function routeWorkflowEdges(nodes, edges) {
 
     if (validOffset(bendOffset)) {
       const bend = { x: mid.x + bendOffset.x, y: mid.y + bendOffset.y };
-      const lead = Math.min(elbow, Math.max(8, Math.abs(dx) / 3));
-      return polyline([from, { x: from.x + lead, y: from.y }, bend, { x: to.x - lead, y: to.y }, to], bend, mid);
+      if (feedback || dx < 0) return returnCurve(from, to, bend, mid, source, target);
+      return bezier(from, [horizontalCurve(from, bend), horizontalCurve(bend, to)], bend, mid);
     }
     if (!feedback && dx >= 0) {
       if (!obstacles.some(box => intersects(box, from, to))) {
-        const d = `M${from.x},${from.y} C${mid.x},${from.y} ${mid.x},${to.y} ${to.x},${to.y}`;
-        const points = Array.from({ length: 13 }, (_, index) => {
-          const t = index / 12, s = 1 - t;
-          return { x: from.x * s ** 3 + 3 * mid.x * s * t + to.x * t ** 3,
-            y: from.y + (to.y - from.y) * t * t * (3 - 2 * t) };
-        });
-        return geometry(d, points, mid, mid, 13);
+        return bezier(from, [[{ x: mid.x, y: from.y }, { x: mid.x, y: to.y }, to]], mid, mid, 13);
       }
       if (dx > elbow * 2) {
         for (const x of [mid.x, from.x + elbow, to.x - elbow]) {

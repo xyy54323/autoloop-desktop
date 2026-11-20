@@ -1978,6 +1978,8 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.deepEqual(await endpoints(), beforePorts);
   const draggedLine = await summaryLine.getAttribute("d");
   assert.notEqual(draggedLine, originalLine);
+  assert.equal((draggedLine.match(/ C/g) || []).length, 2);
+  assert.doesNotMatch(draggedLine, / L/);
   await page.keyboard.press("Control+z");
   assert.equal(await summaryLine.getAttribute("d"), originalLine);
   assert.equal(await summaryLabel.getAttribute("y"), labelMoved);

@@ -106,7 +106,20 @@ test("paper processing labels clear adjacent branches and retain independently m
   edges[1].bendOffset = { x: 12, y: 25 };
   const lineMoved = routeWorkflowEdges(nodes, edges)[1];
   assert.notEqual(lineMoved.d, routes[1].d);
+  assert.equal((lineMoved.d.match(/ C/g) || []).length, 2);
+  assert.doesNotMatch(lineMoved.d, / L/);
+  assert(lineMoved.points.some(point => point.x === lineMoved.bend.x && point.y === lineMoved.bend.y));
   assert.deepEqual(lineMoved.points[0], routes[1].points[0]);
   assert.deepEqual(lineMoved.points.at(-1), routes[1].points.at(-1));
   assert.equal(lineMoved.labelY - lineMoved.labelAnchor.y, 44);
+
+  edges[2].bendOffset = { x: -60, y: -110 };
+  const loop = routeWorkflowEdges(nodes, edges)[2];
+  assert.match(loop.d, / C/);
+  assert.doesNotMatch(loop.d, / L/);
+  assert(loop.points.some(point => point.x === loop.bend.x && point.y === loop.bend.y));
+  assert.deepEqual(loop.points[0], routes[2].points[0]);
+  assert.deepEqual(loop.points.at(-1), routes[2].points.at(-1));
+  assert(loop.points[1].x > loop.points[0].x);
+  assert(loop.points.at(-2).x < loop.points.at(-1).x);
 });
