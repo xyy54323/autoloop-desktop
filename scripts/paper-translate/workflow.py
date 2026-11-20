@@ -6,10 +6,13 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+from contextvars import copy_context
+from hmac import compare_digest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from secrets import token_urlsafe
+from threading import Thread
 from urllib.parse import urlencode, urlsplit
 from urllib.request import url2pathname
 
@@ -88,24 +91,73 @@ def attachment_path(zotero, paper, attachments, translations):
     return Path(url2pathname(url.path))
 
 
-def translate_pdf(source, folder, command, job, missing, pages=None):
+@contextmanager
+def segment_endpoint(translate, folder):
+    token = token_urlsafe(32)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            if self.path != "/translate" or not compare_digest(self.headers.get("Authorization", ""), f"Bearer {token}"):
+                self.send_error(403)
+                return
+            length = self.headers.get("Content-Length", "")
+            if not length.isascii() or not length.isdigit() or len(length) > 5:
+                self.send_error(400)
+                return
+            length = int(length)
+            if not 0 < length <= 96000:
+                self.send_error(400)
+                return
+            try:
+                raw = self.rfile.read(length).decode("utf-8")
+                if len(raw) > 24000:
+                    raise ValueError("论文片段超过单次输入限制。")
+                text = translate(raw).encode("utf-8")
+            except Exception:
+                self.send_error(502)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield {
+                "url": f"http://127.0.0.1:{server.server_port}/translate",
+                "token": token, "failures": str(folder / "harness.failed"),
+            }
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def translate_pdf(source, folder, command, node_executable, bridge, translate, missing):
     copied = folder / "original.pdf"
-    shutil.copyfile(source, copied)
-    launcher = shlex.join([Path(job["node"]).as_posix(), Path(job["bridge"]).as_posix()])
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "AUTOLOOP_PAPER_HARNESS_JOB": json.dumps(job)}
-    env.pop("ELECTRON_RUN_AS_NODE", None)
+    if not copied.exists():
+        shutil.copyfile(source, copied)
+    launcher = shlex.join([Path(node_executable).as_posix(), Path(bridge).as_posix()])
     flags = [f"--no-{kind}" for kind in ("mono", "dual") if kind not in missing]
-    if pages:
-        flags.extend(["--pages", pages, "--only-include-translated-page"])
-    result = subprocess.run(
-        [*command, str(copied), "--clitranslator", "--clitranslator-command", launcher,
-         "--clitranslator-timeout", "180", "--lang-in", "en", "--lang-out", "zh-CN",
-         "--watermark-output-mode", "no_watermark", "--qps", "1", "--pool-max-workers", "1",
-         "--output", str(folder), *flags],
-        cwd=folder, env=env, capture_output=True, encoding="utf-8", errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if Path(job["failures"]).exists():
+    with segment_endpoint(translate, folder) as job:
+        Path(job["failures"]).unlink(missing_ok=True)
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1",
+               "AUTOLOOP_PAPER_SEGMENT": json.dumps(job)}
+        env.pop("ELECTRON_RUN_AS_NODE", None)
+        result = subprocess.run(
+            [*command, str(copied), "--clitranslator", "--clitranslator-command", launcher,
+             "--clitranslator-timeout", "180", "--lang-in", "en", "--lang-out", "zh-CN",
+             "--watermark-output-mode", "no_watermark", "--qps", "1", "--pool-max-workers", "1",
+             "--output", str(folder), *flags],
+            cwd=folder, env=env, capture_output=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    if (folder / "harness.failed").exists():
         raise RuntimeError("DeepSeek Harness 有片段翻译失败。")
     if result.returncode:
         raise RuntimeError("PDF2zh 执行失败，请检查翻译组件和版面模型资源。")
@@ -113,9 +165,11 @@ def translate_pdf(source, folder, command, job, missing, pages=None):
     for file in folder.glob("*.pdf"):
         for mode in missing:
             if re.search(rf"[.-]{mode}[.-]", file.name):
-                data = file.read_bytes()
-                if data.startswith(b"%PDF-") and b"%%EOF" in data[-2048:]:
-                    files[mode] = data
+                with file.open("rb") as stream:
+                    if stream.read(5) == b"%PDF-":
+                        stream.seek(max(0, file.stat().st_size - 2048))
+                        if b"%%EOF" in stream.read():
+                            files[mode] = str(file)
     return files
 
 
@@ -124,61 +178,80 @@ def translated_modes(attachments, translations):
     return {mode for mode, title in translations.items() if title in done}
 
 
-def translate_paper(zotero, common, paper, request, command, agent, bridge):
+def translate_slot(state, context, common, folder, command, bridge, index):
+    if index >= len(state["papers"]):
+        return {}
+    paper = state["papers"][index]
     key = paper["key"]
+    result = {"files": {}, "error": ""}
+    try:
+        zotero = common["Zotero"](folder)
+        versions = common["TRANSLATIONS"]
+        attachments = pdf_children(zotero, key)
+        missing = versions.keys() - translated_modes(attachments, versions)
+        if missing:
+            source = attachment_path(zotero, paper, attachments, versions)
+            scratch = Path(context.request["runDirectory"]) / f"paper-{key}"
+            scratch.mkdir(exist_ok=True)
+            node = context.nodes[context.current_node.get()]
+            callback_context = copy_context()
+
+            def fragment(text):
+                outcome = callback_context.run(
+                    context.agent, node["agentId"], node["prompt"],
+                    "paper_segment", {"segment": text}, ["segment"],
+                    context_key="", cwd=str(scratch), timeout=2,
+                )
+                return outcome["paper_segment"]
+
+            result["files"] = translate_pdf(source, scratch, command, context.request["node"], bridge, fragment, missing)
+    except (ValueError, RuntimeError) as error:
+        result["error"] = str(error)
+    except OSError:
+        result["error"] = "读取原文或保存译稿失败"
+    return {"paper_results": {key: result}}
+
+
+def archive_paper(zotero, common, key, results):
     versions = common["TRANSLATIONS"]
-    attachments = pdf_children(zotero, key)
-    missing = versions.keys() - translated_modes(attachments, versions)
-    results = {}
-    if missing:
-        source = attachment_path(zotero, paper, attachments, versions)
-        with TemporaryDirectory(prefix=f"paper-{key}-", dir=request["runDirectory"]) as temporary:
-            folder = Path(temporary)
-            job = {
-                "agent": agent, "core": request["core"], "node": request["node"], "bridge": bridge,
-                "runtime": str(Path(sys.argv[0]).with_name("agent-call.mjs").resolve()),
-                "cwd": str(folder), "failures": str(folder / "harness.failed"),
-            }
-            results = translate_pdf(source, folder, command, job, missing)
     with zotero.write_lock():
         attachments = pdf_children(zotero, key)
         done = translated_modes(attachments, versions)
+        was_complete = versions.keys() <= done
         for mode, title in versions.items():
             if mode not in done and mode in results:
                 pending = [child for child in attachments if child["data"]["title"] == title]
-                zotero.pdf_attachment(key, title, f"{title}.pdf", results[mode], pending)
+                zotero.pdf_attachment(key, title, f"{title}.pdf", Path(results[mode]).read_bytes(), pending)
                 done.add(mode)
         if not versions.keys() <= done:
             names = "、".join(title for mode, title in versions.items() if mode not in done)
             raise RuntimeError(f"缺少{names}，可重跑补齐。")
         common["classify_processed"](zotero, zotero.get(f"items/{key}"))
-    return "已翻译" if missing else "已有双版本"
+    if results:
+        scratch = Path(next(iter(results.values()))).parent
+        for file in [*(Path(file) for file in results.values()), scratch / "original.pdf"]:
+            with suppress(OSError):
+                file.unlink(missing_ok=True)
+    return "已有双版本" if was_complete else "已翻译"
 
 
-def batch(state, request, common, folder, command, bridge):
+def archive(state, common, folder):
     papers = state["papers"]
     lookup_errors = state["lookup_errors"]
-    agent = next((
-        dict(item, access="read", timeout=2) for item in request["agents"]
-        if item["id"] == "dsh" and item.get("enabled") and item.get("launch")
-    ), None)
-    if not agent:
-        raise ValueError("请先在 Autoloop 的 Agent 设置中接入 DeepSeek Harness。")
+    results = []
     if papers:
-        # Retrieve each document's files independently. Zotero writes share the lock in the download workflow.
-        def run(paper):
+        zotero = common["Zotero"](folder)
+        for paper in papers:
+            result = state["paper_results"].get(paper["key"], {"files": {}, "error": "未收到译稿"})
+            if result["error"]:
+                results.append((False, result["error"]))
+                continue
             try:
-                zotero = common["Zotero"](folder)
-                return True, translate_paper(zotero, common, paper, request, command, agent, bridge)
+                results.append((True, archive_paper(zotero, common, paper["key"], result["files"])))
             except (ValueError, RuntimeError) as error:
-                return False, str(error)
+                results.append((False, str(error)))
             except OSError:
-                return False, "读取原文或保存 Zotero 附件失败"
-
-        with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
-            results = list(pool.map(run, papers))
-    else:
-        results = []
+                results.append((False, "保存 Zotero 附件失败"))
     passed = sum(success for success, _ in results)
     failures = len(lookup_errors) + len(results) - passed
     summary = [f"论文翻译完成 {passed} 篇，待处理 {failures} 篇。", ""]

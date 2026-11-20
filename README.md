@@ -41,7 +41,7 @@ Agent 状态分三层：「已发现」代表存在配置、安装目录、桌�
 
 在 Autoloop 接入 DeepSeek Harness 后，运行 `node scripts/paper-translate/install.mjs`。在「工作流 → 论文翻译 → 运行测试」中每行输入一个 DOI 或 Zotero 条目链接，一次输入 1–5 篇。一个工作流运行中最多 5 篇并行。遇到同 DOI 的多个条目或多个原文附件时，使用对应的 Zotero 条目或 PDF 附件链接。
 
-工作流用 PDFMathTranslate-next 排版并通过 DeepSeek Harness 翻译，译文使用 Autoloop 中给 Harness 选的模型。中文版和中英对照版作为附件保存到同一篇论文。两份译稿均入库后，论文从项目的「未处理」转入「已处理」。每篇单独记录结果，重跑时补齐缺的译稿。
+流程图中有五个并列的 DeepSeek Harness Agent 节点，每个节点翻译一篇。输入少于五篇时，空位直接跳过。PDFMathTranslate-next 负责排版和拆分片段，每个片段走所在节点的 Agent 调用和用量记录。中文版和中英对照版作为附件保存到同一篇论文。两份译稿均入库后，论文从项目的「未处理」转入「已处理」。每篇单独记录结果，重跑时补齐缺的译稿。
 
 原有直接调用 Harness 的任务仍可使用。工作流任务每次触发开启一次新的流程执行，人工确认后从该次执行的 checkpoint 恢复。
 

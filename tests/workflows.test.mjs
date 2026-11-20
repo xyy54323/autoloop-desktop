@@ -18,6 +18,7 @@ import { followupSource, followupType } from "../shared/task-identity.mjs";
 import { followupFile, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
+import { translationWorkflow } from "../scripts/paper-translate/install.mjs";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
@@ -165,6 +166,41 @@ console.log(JSON.stringify({type:'final',text:'测试处理结果',reason:{kind:
   };
   return { home, workflow, agent, settings, save, options, events, invoke };
 }
+test("paper translation runs five visible Agent branches and joins their results once", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const recipe = path.join(f.home, "translation.py");
+  await writeFile(recipe, `from pathlib import Path
+import time
+def resolve(state, common, folder):
+    return {"papers": [{"key": str(index)} for index in range(5)]}
+def translate_slot(state, context, common, folder, command, bridge, index):
+    directory = Path(context.request["runDirectory"])
+    (directory / f"slot-{index}.ready").touch()
+    deadline = time.monotonic() + 5
+    while len(list(directory.glob("slot-*.ready"))) < 5:
+        if time.monotonic() > deadline:
+            raise RuntimeError("All five branches must be live")
+        time.sleep(.04)
+    node = context.nodes[context.current_node.get()]
+    update = context.agent(node["agentId"], node["prompt"], "paper_segment", {"segment": str(index)}, ["segment"], context_key="")
+    return {"paper_results": {str(index): update["paper_segment"]}}
+def archive(state, common, folder):
+    assert len(state["paper_results"]) == 5
+    assert set(state["paper_results"].values()) == {"测试处理结果"}
+    return {"output": "5 papers"}
+`, "utf8");
+  const workflow = translationWorkflow({ script: recipe, zotero: recipe, bridge: "", command: [] });
+  assert.deepEqual(validateWorkflow(workflow, [f.agent]), []);
+  f.settings.workflows = [{ id: workflow.id, draft: workflow, published: workflow }];
+  await f.save();
+  const result = await f.invoke({ workflow: workflow.id });
+  assert.equal(result.text, "5 papers");
+  const agentIds = workflow.nodes.filter(node => node.type === "agent").map(node => node.id).sort();
+  assert.equal(agentIds.length, 5);
+  assert.deepEqual(f.events.filter(event => event.type === "usage").map(event => event.node).sort(), agentIds);
+  assert.equal(f.events.filter(event => event.type === "node_start" && event.node === "archive").length, 1);
+});
+
 test("workflow validation checks data, references, complete paths and branch fallback", () => {
   const flow = createWorkflow("", "code");
   assert.deepEqual(validateWorkflow(flow), []);

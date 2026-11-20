@@ -156,15 +156,17 @@ class WorkflowContext:
             pass
         return None
 
-    def agent(self, agent_id, template, output_field, state, inputs, context_key=None):
+    def agent(self, agent_id, template, output_field, state, inputs, context_key=None, cwd=None, timeout=None):
         agent = next((item for item in self.request["agents"] if item["id"] == agent_id and item.get("enabled")), None)
         if not agent:
             raise ValueError(f"Agent {agent_id} 未接入")
         node_id = self.current_node.get()
         node = self.nodes[node_id]
         agent = self.agent_with_workspace_access(node, agent)
+        if timeout is not None:
+            agent = {**agent, "timeout": timeout}
         prompt = self.agent_prompt(node, template, state, inputs)
-        cwd = self.request["cwd"]
+        cwd = cwd or self.request["cwd"]
         directory = Path(self.request["runDirectory"])
         if context_key is None:
             # Saved graphs generated before the node setting still use their original retry cache.
@@ -189,13 +191,12 @@ class WorkflowContext:
             job.update({"tools": tools, "nodeId": node_id, "runId": directory.name, "home": str(directory.parents[2])})
             job["cacheFile"] += f".step-{get_config()['metadata']['langgraph_step']}"
             entry = "workflow-agent.mjs"
-        result = subprocess.run([self.request["node"], str(Path(__file__).with_name(entry))], input=json.dumps(job, ensure_ascii=False), encoding="utf-8", capture_output=True, cwd=self.request["cwd"], env=environment, **kwargs)
+        result = subprocess.run([self.request["node"], str(Path(__file__).with_name(entry))], input=json.dumps(job, ensure_ascii=False), encoding="utf-8", capture_output=True, cwd=cwd, env=environment, **kwargs)
         if result.returncode:
             raise RuntimeError(result.stderr.strip()[-3000:] or "Agent 调用失败")
         response = json.loads(result.stdout)
         # Keep protocol events on the original stream even while node prints are redirected.
-        with contextlib.redirect_stdout(sys.__stdout__):
-            emit({"type": "usage", "usage": response.get("usage", {})})
+        emit({"type": "usage", "node": node_id, "usage": response.get("usage", {})})
         update = {output_field: self.convert(output_field, response["text"])}
         if "messages" in self.fields and self.fields["messages"].get("reducer") == "append" and output_field != "messages":
             message = {"agent": agent_id, "output": response["text"]}

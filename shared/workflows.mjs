@@ -81,6 +81,8 @@ export function validateWorkflow(workflow, agents = []) {
     nodes.set(node.id, node);
     if (!NODE_TYPES[node.type]) errors.push(`未知节点类型：${node.type}`);
     if (node.type === "agent") {
+      if (node.agentProcedure !== undefined && (typeof node.agentProcedure !== "string" || !node.agentProcedure.trim()))
+        errors.push(`节点「${node.name}」的 Agent 执行代码无效`);
       if (node.tools !== undefined && !validToolList(node.tools)) errors.push(`节点「${node.name}」的工具配置无效`);
       if (node.workspaceAccess !== undefined && node.workspaceAccess !== "read" && !workspaceAccess(node.workspaceAccess))
         errors.push(`节点「${node.name}」的工作区权限无效`);
@@ -131,7 +133,7 @@ export function validateWorkflow(workflow, agents = []) {
 const literal = value => `json.loads(${JSON.stringify(JSON.stringify(value))})`;
 export function nodeCode(node) {
   let body;
-  if (node.type === "agent") body = `return context.agent(${JSON.stringify(node.agentId ?? "")}, ${JSON.stringify(node.prompt ?? "")}, ${JSON.stringify(node.outputField ?? "output")}, state, ${literal(node.inputFields ?? [])}, context_key=${JSON.stringify(node.contextKey ?? "")})`;
+  if (node.type === "agent") body = node.agentProcedure?.trim() || `return context.agent(${JSON.stringify(node.agentId ?? "")}, ${JSON.stringify(node.prompt ?? "")}, ${JSON.stringify(node.outputField ?? "output")}, state, ${literal(node.inputFields ?? [])}, context_key=${JSON.stringify(node.contextKey ?? "")})`;
   else if (node.type === "approval") body = `return context.approval(${JSON.stringify(node.id)}, ${JSON.stringify(node.question ?? "")}, ${literal(node.options ?? [])}, ${JSON.stringify(node.outputField ?? "approved")}, state)`;
   else if (node.type === "set") body = `return ${literal(node.updates ?? {})}`;
   else if (node.type === "condition") body = "return {}  # 根据条件连线选择下一步";
