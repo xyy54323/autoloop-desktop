@@ -74,7 +74,15 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Command, Executable: String;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     StopPackagedScheduler();
+    Executable := ExpandConstant('{app}\Autoloop.exe');
+    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'AutoloopDesk', Command) and
+      (CompareText(Command, '"' + Executable + '" --autoloop-background') = 0) then
+      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'AutoloopDesk');
+  end;
 end;

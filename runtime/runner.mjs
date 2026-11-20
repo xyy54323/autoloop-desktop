@@ -1,4 +1,4 @@
-import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
+import { isWorkflowEnabled, unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { readFile, writeFile, appendFile, mkdir, unlink, cp, stat } from "node:fs/promises";
@@ -38,7 +38,7 @@ export async function runFlow(options, hooks = {}) {
   const finish = async text => { run.finalText = text; await save(); const result = { type: "final", text, usage: { ...usage } }; emit(result); return result; };
   emit({ type: "session", sessionId: session });
   try {
-    if (["done", "cancelled"].includes(run?.status) || run?.status === "failed" && run.manualRetry) {
+    if (["done", "cancelled"].includes(run?.status) || run?.status === "failed" && (run.manualRetry || run.permanentFailure)) {
       const cached = { type: "final", text: run.finalText || run.summary || "工作流已完成", usage: {}, cached: true };
       emit(cached);
       return cached;
@@ -148,6 +148,12 @@ export async function runFlow(options, hooks = {}) {
         }
       }
       run.workflow = withApprovalComments(run.catalog.find(workflow => workflow.id === run.workflowId));
+      if (!run.workflow && run.followupId) {
+        run.status = "failed";
+        run.error = run.summary = unavailableFollowupWorkflow;
+        run.permanentFailure = true;
+        return finish(run.summary);
+      }
       if (!run.workflow) throw new Error("工作流不存在或未启用");
       const errors = validateWorkflow(run.workflow, run.agents);
       if (errors.length) throw new Error(errors.join("；"));
@@ -255,7 +261,7 @@ export async function runFlow(options, hooks = {}) {
       run.status = "waiting"; run.interrupt = finalEvent.interrupt; run.summary = "等待人工确认"; await save();
       const question = run.interrupt;
       return finish(receipt(run.summary, {
-        title: question.title, text: question.text || "请选择此步骤的处理方式。", options: question.options,
+        title: question.title, text: question.text?.slice(0, 4000) || "请选择此步骤的处理方式。", options: question.options,
         ...workflowApprovalIdentity(session, question.id),
       }));
     }

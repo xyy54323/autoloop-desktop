@@ -16,12 +16,14 @@ import { detectAgents, AGENT_CATALOG, inspectProgram } from "./external-agents.m
 import { agentStatus, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
+import { backupConfiguration } from "./config-backups.mjs";
 const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = value => createHash("sha256").update(value).digest("hex");
 const validId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(id);
 
 export class Platform {
+  runSummaries = new Map();
   constructor(desk, python) { this.desk = desk; this.directory = path.join(desk.home, "desk"); this.file = path.join(this.directory, "platform.json"); this.pending = Promise.resolve(); this.python = process.env.AUTOLOOP_DESK_PYTHON || python || (existsSync("F:/env/agent-autoloop/Scripts/python.exe") ? "F:/env/agent-autoloop/Scripts/python.exe" : "python"); }
   async read() {
     let raw;
@@ -52,7 +54,7 @@ export class Platform {
       await writeFile(temporary, content, { flag: "wx", mode: 0o600 });
       try {
         if ((await this.read()).revision !== expected) throw new Error("设置被其他窗口修改，请刷新后重试");
-        if (existsSync(this.file)) { await mkdir(path.join(this.directory, "backups"), { recursive: true }); await writeFile(path.join(this.directory, "backups", `platform-${Date.now()}-${randomUUID().slice(0, 6)}.json`), await readFile(this.file), { mode: 0o600 }); }
+        if (existsSync(this.file)) await backupConfiguration(path.join(this.directory, "backups"), await readFile(this.file));
         await replaceFile(temporary, this.file, { beforeReplace: async () => { if ((await this.read()).revision !== expected) throw new Error("设置被其他窗口修改，请刷新后重试"); } });
       } finally { await unlink(temporary).catch(() => {}); }
       return this.snapshot();
@@ -64,9 +66,20 @@ export class Platform {
     const directory = path.join(this.directory, "runs");
     const stopped = new Map((state?.runs || []).filter(run => run.state === "cancelled").map(run => [run.id, run]));
     const runs = [];
-    for (const id of (await readdir(directory).catch(() => [])).filter(validId)) {
+    const ids = new Set((await readdir(directory).catch(() => [])).filter(validId));
+    for (const id of this.runSummaries.keys()) {
+      if (!ids.has(id)) this.runSummaries.delete(id);
+    }
+    for (const id of ids) {
       try {
         const file = path.join(directory, id, "run.json");
+        const { ino, size, mtimeNs, ctimeNs } = await stat(file, { bigint: true });
+        const stamp = `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+        const cached = this.runSummaries.get(id);
+        if (cached?.stamp === stamp && !(stopped.has(cached.row.autoloopRun) && ["running", "routing"].includes(cached.row.state))) {
+          runs.push(cached.row);
+          continue;
+        }
         const raw = await readFile(file, "utf8");
         let run = JSON.parse(raw);
         const actual = stopped.get(run.autoloopRun);
@@ -96,9 +109,14 @@ export class Platform {
           }
           return { source, sourceName, type, subject, message: typeof message === "string" ? Array.from(message.trim()).slice(0, 200).join("") : "" };
         });
-        runs.push({ id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun, originAutoloopRun: run.originAutoloopRun, dispatch: dispatchOf(run), hasWorkflow: Boolean(run.workflow), events, taskId: taskOf(run), taskName: run.taskName, workspaceId: run.workspaceId, test: Boolean(run.testId),
-          ...(retryCheckpoint(run) && { canRetry: true }) });
-      } catch { /* A run directory may be created before its first atomic record. */ }
+        const row = { id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun, originAutoloopRun: run.originAutoloopRun, dispatch: dispatchOf(run), hasWorkflow: Boolean(run.workflow), events, taskId: taskOf(run), taskName: run.taskName, workspaceId: run.workspaceId, test: Boolean(run.testId),
+          ...(retryCheckpoint(run) && { canRetry: true }) };
+        this.runSummaries.set(id, { stamp, row });
+        runs.push(row);
+      } catch {
+        // A run directory may be created before its first atomic record.
+        this.runSummaries.delete(id);
+      }
     }
     return { ...data, agents: data.agents.map(agent => ({ ...agent, ...agentStatus(agent) })), runs: runs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, all ? undefined : 100) };
   }

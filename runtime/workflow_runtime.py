@@ -205,7 +205,7 @@ class WorkflowContext:
         return update
 
     def approval(self, node_id, question, options, output_field, state):
-        decision = interrupt({"node": node_id, "title": self.render(question, state)[:200], "text": str(state.get("output", ""))[:4000] or "请选择此步骤的处理方式。", "options": options})
+        decision = interrupt({"node": node_id, "title": self.render(question, state)[:200], "text": str(state.get("output", "")) or "请选择此步骤的处理方式。", "textComplete": True, "options": options})
         comment = decision.get("text") if isinstance(decision, dict) else None
         if self.fields[output_field]["type"] == "boolean":
             decision = decision.get("choice") == 0 if isinstance(decision, dict) else bool(decision)

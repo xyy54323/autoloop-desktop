@@ -7,6 +7,7 @@ import { followupId, followupSource, followupType, taskNumber, taskOf } from "..
 import { followupFile, readFollowup, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { retryCheckpoint, workflowRunId } from "../shared/workflow-retry.mjs";
+import { isWorkflowEnabled, unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 
 const nativeActive = new Set(["queued", "claimed", "unknown"]);
 const nativeFinished = new Set(["done", "nothing", "failed", "cancelled"]);
@@ -94,8 +95,10 @@ export class TaskFollowups {
         if (existing.taskId !== taskId || existing.text !== text) throw new Error("续接请求编号已被其他指令使用");
         return { taskId, queued: true };
       }
-      const { runs } = await this.desk.platform.snapshot({ all: true });
+      const { runs, workflows } = await this.desk.platform.snapshot({ all: true });
       const draft = await this.describe(taskId, runs);
+      if (!workflows.some(entry => entry.id === draft.workflowId && isWorkflowEnabled(entry)))
+        throw new Error(unavailableFollowupWorkflow);
       await mkdir(this.root, { recursive: true });
       this.lastQueuedAt = Math.max(Date.now(), this.lastQueuedAt + 1);
       await this.save({ id, taskId, text, ...draft, workspaceAccess: access ?? draft.workspaceAccess, replyTo, at: this.lastQueuedAt });

@@ -25,6 +25,8 @@ import { followupSource, followupRule } from "../shared/task-identity.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { readAgentModels } from "./agent-models.mjs";
 import { History } from "./history.mjs";
+import { pendingWorkflowApproval, workflowApprovalText } from "./workflow-approval.mjs";
+import { backupConfiguration } from "./config-backups.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 
 const exec = promisify(execFile);
@@ -159,6 +161,12 @@ export class DeskService {
       connectionError =
         error.cause?.code === "ECONNREFUSED" ? "调度服务未启动" : error.message;
     }
+    if (state?.cards?.length) {
+      const cards = await Promise.all(state.cards.map(async card => ({
+        ...card, text: workflowApprovalText(await pendingWorkflowApproval(this.platform, card), card.text),
+      })));
+      state = { ...state, cards };
+    }
     const platform = await this.platform.snapshot({ all: true, state });
     const history = await this.history.read();
     let visible = this.history.present(state, platform, history);
@@ -212,16 +220,7 @@ export class DeskService {
         // Recheck after validation so a slower validator cannot overwrite an external edit.
         if ((await this.configuration()).revision !== revision)
           throw new Error("配置已被修改，请刷新后重试。");
-        const backups = path.join(this.home, "backups", "desk");
-        await mkdir(backups, { recursive: true });
-        await writeFile(
-          path.join(
-            backups,
-            `rules-${Date.now()}-${randomUUID().slice(0, 6)}.json`,
-          ),
-          current.raw,
-          { mode: 0o600 },
-        );
+        await backupConfiguration(path.join(this.home, "backups", "desk"), current.raw);
         await replaceFile(draft, path.join(this.home, "rules.json"), { beforeReplace: async () => { if ((await this.configuration()).revision !== revision) throw new Error("配置已被修改，请刷新后重试。"); } });
       } finally {
         await unlink(draft).catch(() => {});

@@ -255,7 +255,7 @@ try {
   assert.deepEqual(buttons(sentApproval).map(item => item.text.content), ["回复", "停止"]);
   assert(buttons(sentApproval).every(button => button.form_action_type === "submit"));
   assert.equal(sentApproval.card.body.elements[2].elements[0].required, false);
-  assert.equal(sentApproval.card.body.elements[1].text.content, "消息接入验收通过");
+  assert.equal(sentApproval.card.body.elements.find(element => element.tag === "markdown").content, "消息接入验收通过");
   const tap = (sent, choice, overrides = {}) => ({
     event: {
       operator: { open_id: overrides.owner || "ou_example" },
@@ -299,7 +299,7 @@ try {
 
   const desktopRun = await desk.runWorkflow({ id: approvalFlow.id, cwd: home, input: "桌面手动启动的审核" });
   const localApproval = await until(async () => approvals[1], Boolean, "桌面启动的工作流向飞书发出审核");
-  assert.equal(localApproval.card.body.elements[1].text.content, "桌面手动启动的审核");
+  assert.equal(localApproval.card.body.elements.find(element => element.tag === "markdown").content, "桌面手动启动的审核");
   const localLive = await until(async () => cardForRun(desktopRun.run), Boolean, "桌面任务审核期间同步实时进度");
   assert(elements(localLive.card).some(element => element.alt?.content === "工作流进度图"));
   assert.notEqual(localLive.card.header?.title.content, "已完成");
