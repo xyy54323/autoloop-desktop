@@ -5,7 +5,7 @@ import path from "node:path";
 const root = path.resolve(import.meta.dirname, "..");
 const output = path.join(root, "artifacts", "installer");
 const git = process.env.AUTOLOOP_PACKAGE_GIT || "F:/APP/Git/cmd/git.exe";
-const core = process.env.AUTOLOOP_PACKAGE_CORE || path.resolve(root, "../agent-autoloop");
+const externalCore = process.env.AUTOLOOP_PACKAGE_CORE;
 const python = process.env.AUTOLOOP_PACKAGE_PYTHON || "F:/env/python";
 const uv = process.env.AUTOLOOP_PACKAGE_UV || "F:/tool/uv/uv.exe";
 const iscc = process.env.AUTOLOOP_PACKAGE_ISCC || "F:/tool/innosetup/app/ISCC.exe";
@@ -49,8 +49,8 @@ await copyFile(process.execPath, path.join(nodeOut, "node.exe"));
 await copyFile(path.join(path.dirname(process.execPath), "LICENSE"), path.join(nodeOut, "LICENSE"));
 
 const coreArchive = path.join(stage, "core.tar");
-await run(git, ["archive", "--format=tar", `--output=${coreArchive}`, coreCommit,
-  "bin", "cli", "host", "kernel", "plugins", "protocol", "worker", "package.json", "LICENSE"], core);
+await run(git, ["archive", "--format=tar", `--output=${coreArchive}`, externalCore ? coreCommit : "HEAD:core",
+  "bin", "cli", "host", "kernel", "plugins", "protocol", "worker", "package.json", "LICENSE"], externalCore || root);
 await run("tar.exe", ["-xf", coreArchive, "-C", coreOut]);
 await writeFile(path.join(coreOut, "autoloop-commit.txt"), coreCommit);
 

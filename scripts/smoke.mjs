@@ -1,7 +1,7 @@
 import { _electron as electron } from "playwright";
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, writeFile, readFile, rm, unlink } from "node:fs/promises";
-import { tmpdir, homedir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -15,7 +15,7 @@ const require = createRequire(import.meta.url);
 const home = await mkdtemp(path.join(tmpdir(), "autoloop-desk-ui-"));
 await mkdir("artifacts", { recursive: true });
 const core =
-  process.env.AUTOLOOP_DESK_CORE ?? path.join(homedir(), ".agent-autoloop/app");
+  process.env.AUTOLOOP_DESK_CORE ?? path.resolve(import.meta.dirname, "../core");
 const ruleFile = path.join(home, "rules.json");
 const demoPrompt =
   "# 每日整理\n\n阅读工作目录中的 Markdown 笔记，整理今天的工作摘要。\n\n## 输出要求\n\n- 按主题归类，保留原始文件链接。\n- 提炼待办事项与需要确认的问题。\n- 输出中文，保持简洁。";

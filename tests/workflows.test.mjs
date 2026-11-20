@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from "node:fs/promis
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { createWorkflow, validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
 import { runFlow } from "../runtime/runner.mjs";
 import { executeAgent } from "../runtime/agent-call.mjs";
@@ -20,7 +20,7 @@ import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
-const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
+const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
 const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
 const runtimeAvailable = existsSync(python);
 test("continuations reject unavailable workflows and settle requests queued before removal", async t => {

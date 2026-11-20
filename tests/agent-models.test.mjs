@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir, homedir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { readAgentModels } from "../backend/agent-models.mjs";
@@ -88,7 +88,7 @@ test("Harness selected model is applied through an isolated patch and removed af
 });
 
 test("installed Claude and Codex adapters pass selected models as CLI arguments", async () => {
-  const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
+  const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
   for (const id of ["claude", "codex"]) {
     const adapter = (await import(pathToFileURL(path.join(core, "plugins", id, "agent.ts")).href)).default;
     const args = adapter.command({ program: "test", prompt: "test", cwd: "C:/test", access: "read", model: "custom/chosen", session: "test-session" });
