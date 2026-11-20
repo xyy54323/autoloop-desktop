@@ -17,6 +17,7 @@ import { progressCommand } from "./tool-progress.mjs";
 import { renderWorkflowGraph, workflowProgressGraph } from "./workflow-progress-graph.mjs";
 import { scanDesktopResults, taskRunResult } from "./feishu-run-results.mjs";
 import { taskIntent, taskNumber, taskOf } from "../shared/task-identity.mjs";
+import { feishuWorkspaceAccess, workspaceAccess, workspaceAccessLabels } from "../shared/workspace-access.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
 const cardUpdateLifetime = 14 * lifetime;
@@ -312,7 +313,8 @@ export class FeishuConnection {
       await this.openProgressView({ replyId: id, ...progress, replyTo: message.parent });
       return;
     }
-    const intent = taskIntent(text);
+    const accessRequest = feishuWorkspaceAccess(original);
+    const intent = taskIntent(accessRequest.instructions);
     let quotedTask = this.settings.taskCards?.[message.parent];
     if (!intent?.newTask && !quotedTask && isFeishuMessageId(message.parent)) {
       const previous = this.settings.deliveries.find(item => item.cardId === message.parent && item.cardRunId);
@@ -322,7 +324,7 @@ export class FeishuConnection {
       }
     }
     if (!intent?.newTask && (intent || quotedTask)) {
-      await this.receiveContinuation(message, intent, quotedTask);
+      await this.receiveContinuation({ ...message, text: accessRequest.instructions }, intent, quotedTask);
       return;
     }
     if (!privateAccessSince && text === "发任务") {
@@ -362,8 +364,9 @@ export class FeishuConnection {
     deliveries.push({
       id, text: original, uuid: randomUUID(), at: now,
       ...(!intent?.newTask && isFeishuMessageId(message.parent) && { replyTo: message.parent }),
-      ...((privateAccessSince > 0 || images.length || wantsCapture || intent?.newTask) && { direct: true }),
+      ...((privateAccessSince > 0 || images.length || wantsCapture || intent?.newTask || accessRequest.access) && { direct: true }),
       ...(intent?.newTask && { fresh: true }),
+      ...(accessRequest.access && { workspaceAccess: accessRequest.access }),
       ...(images.length && { images }), ...(wantsCapture && { wantsCapture: true }),
     });
     await this.save({ ...this.settings, deliveries, lastImages });
@@ -563,7 +566,7 @@ export class FeishuConnection {
       return cardToast("error", "请在已绑定的机器人私聊提交任务。");
     if (!Number.isSafeInteger(issuedAt) || issuedAt > Date.now() || Date.now() - issuedAt >= lifetime)
       return cardToast("error", "任务卡片已过期，请重新发送「发任务」。");
-    if (kind === "select_workspace" && action.tag === "select_static") return {};
+    if (["select_workspace", "select_workspace_access"].includes(kind) && action.tag === "select_static") return {};
     if (kind !== "submit_task") return cardToast("error", "请点击「提交任务」。");
     if (this.settings.deliveries.some(item => item.id === id)) return cardToast("info", "这张卡片已提交。");
     const workspaceId = action.value.workspaceId ?? action.form_value?.workspace;
@@ -572,6 +575,12 @@ export class FeishuConnection {
       return cardToast("error", "请选择工作区并填写任务内容。");
     const workspace = (await this.desk.feishuWorkspaces()).find(item => item.id === workspaceId);
     if (!workspace) return cardToast("error", "工作区已移除，请重新发送「发任务」。");
+    const selectedAccess = action.form_value?.workspace_access;
+    if (selectedAccess != null && !workspaceAccess(selectedAccess))
+      return cardToast("error", "请选择有效的工作区权限。");
+    const access = selectedAccess ?? workspace.workspaceAccess ?? "edit";
+    const dispatchDetail = feishuDispatchDetail(undefined, text, { workspaceAccess: access });
+    if (dispatchDetail === null) return cardToast("error", taskTooLong);
     const platform = await this.desk.platform.read();
     if (!platform.workflows.some(isWorkflowEnabled)) return cardToast("error", "请先在 Autoloop 启用工作流。");
     if (platform.router.mode !== "agent" || !platform.agents.some(agent => agent.id === platform.router.agentId && isConnectedAgent(agent)))
@@ -580,7 +589,7 @@ export class FeishuConnection {
     const deliveries = recentDeliveries(this.settings.deliveries, now);
     if (deliveries.filter(item => !item.doneAt).length >= 50) return cardToast("error", "待处理任务已满，请稍后再试。");
     if (expired()) return cardToast("error", "调度繁忙，请重试。");
-    deliveries.push({ id, text, uuid: randomUUID(), at: now, workspace });
+    deliveries.push({ id, text, uuid: randomUUID(), at: now, workspace, workspaceAccess: access, dispatchDetail });
     await this.save({ ...this.settings, deliveries });
     this.pollSoon();
     return cardToast("success", "任务已提交，完成后会在这里收到结果。");
@@ -610,13 +619,18 @@ export class FeishuConnection {
         const deliveries = structuredClone(this.settings.deliveries);
         const current = deliveries.find(message => message.id === item.id);
         if (!current || current.planned) return;
-        const dispatchDetail = plan.choice?.type === "task" ? feishuDispatchDetail(plan.workflow.id, plan.text, plan.context) : undefined;
-        if (dispatchDetail === null) plan.response = taskTooLong;
-        else if (plan.choice) {
+        if (plan.choice) {
           const resolved = await resolveFeishuWorkspace(this.desk, plan);
           if (resolved.response) plan.response = resolved.response;
           else if (plan.choice.type === "workspace") plan.response = `已设置工作区「${resolved.workspace.name}」。`;
-          else Object.assign(current, { workspace: resolved.workspace, workflow: plan.workflow, task: plan.text, dispatchDetail });
+          else {
+            const access = current.workspaceAccess || resolved.workspace.workspaceAccess || "edit";
+            const dispatchDetail = feishuDispatchDetail(plan.workflow.id, plan.text, { ...plan.context, workspaceAccess: access });
+            if (dispatchDetail === null) plan.response = taskTooLong;
+            else Object.assign(current, {
+              workspace: resolved.workspace, workflow: plan.workflow, task: plan.text, workspaceAccess: access, dispatchDetail,
+            });
+          }
         }
         current.planned = true;
         current.plannedAt = Date.now();
@@ -624,7 +638,7 @@ export class FeishuConnection {
         if (plan.imageKey) current.imageKey = plan.imageKey;
         const response = plan.response || (plan.imageKey ? "已发送截图。" :
           plan.progressRequest ? "已打开实时流程图。" :
-            `已派发 ${current.task}，工作区 ${current.workspace.name}，工作流 ${current.workflow.name}。`);
+            `已派发 ${current.task}，工作区 ${current.workspace.name}，工作流 ${current.workflow.name}，权限 ${workspaceAccessLabels[current.workspaceAccess]}。`);
         if (plan.progressRequest) current.progressRequest = plan.progressRequest;
         await this.save({ ...this.settings, deliveries, conversation: [
           ...conversation, { role: "user", messageId: item.id, text: item.text }, { role: "assistant", text: response },
@@ -802,9 +816,8 @@ export class FeishuConnection {
     for (const item of batch) {
       if (transport !== this.transport) return;
       try {
-        const detail = !item.eventId && item.workflow
-          ? item.dispatchDetail ?? feishuDispatchDetail(item.workflow.id, item.task)
-          : item.text;
+        const detail = item.eventId ? undefined : item.dispatchDetail ??
+          (item.workflow ? feishuDispatchDetail(item.workflow.id, item.task) : item.text);
         if (detail === null) item.response = taskTooLong;
         if (item.progressRequest) {
           if (await this.openProgressView({ replyId: item.id, ...item.progressRequest })) {

@@ -2,6 +2,7 @@ import { autoSaveEnabled, setAutoSave } from "./preferences.js";
 import { setPageContent } from "./page.js";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { taskNumber, taskOf } from "../shared/task-identity.mjs";
+import { workspaceAccessLabels } from "../shared/workspace-access.mjs";
 import { EditorState } from "@codemirror/state";
 import {
   EditorView,
@@ -251,6 +252,7 @@ function captureTaskInput() {
     agent: $("#task-agent")?.value || currentTask()?.to || db.agents[0]?.id,
     workflowId: $("#task-workflow")?.value || undefined,
     cwd: $("#task-cwd").value,
+    workspaceAccess: $("#task-workflow")?.value ? $("#task-workspace-access").value || undefined : undefined,
     prompt: editor.state.doc.toString(),
     schedule: $("#task-custom-cron").checked
       ? "cron"
@@ -355,6 +357,7 @@ function recoverCommittedDrafts() {
       record.kind === "task"
         ? target.name === input.name.trim() &&
           (input.workflowId ? target.workflowId === input.workflowId : target.to === input.agent) &&
+          (input.workspaceAccess === undefined || target.workspaceAccess === input.workspaceAccess) &&
           target.cwd === input.cwd.trim() &&
           target.prompt === input.prompt.trim() &&
           Boolean(target.resume) === Boolean(input.resume) &&
@@ -782,6 +785,7 @@ function renderTask() {
     <div class="metadata">
       <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}<option value="auto">按调度设置选择</option>${(db.platform?.workflows || []).filter(isWorkflowEnabled).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
       <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
+      <div class="meta-row" id="task-workspace-access-row"><label class="meta-label" for="task-workspace-access">工作区权限</label><div class="meta-control"><select id="task-workspace-access">${task && !task.workspaceAccess ? '<option value="">沿用 Agent 设置</option>' : ""}${Object.entries(workspaceAccessLabels).map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select><span class="small-note" id="task-workspace-access-note" hidden>可访问本机账号可访问的其他目录</span></div></div>
       <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}触发方式</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="触发方式"><option value="manual">手动运行</option><option value="event">收到事件时</option><optgroup label="定时运行"><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></optgroup></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
       <div id="task-event-fields" hidden>
         <div class="meta-row"><label class="meta-label" for="task-event-source">事件来源</label><div class="meta-control"><select id="task-event-source">${eventSources.map(source => `<option value="${escape(source.id)}">${escape(source.name)}</option>`).join("")}</select></div></div>
@@ -804,6 +808,7 @@ function renderTask() {
   $("#task-monthday").value = schedule.monthday;
   $("#task-minute").value = schedule.minute;
   $("#task-workflow").value = fields?.workflowId ?? task?.workflowId ?? (task ? "" : "auto");
+  $("#task-workspace-access").value = fields?.workspaceAccess ?? task?.workspaceAccess ?? (task ? "" : "edit");
   const updateSchedule = () => {
     const advanced = $("#task-custom-cron").checked;
     const mode = advanced ? "cron" : $("#task-schedule").value;
@@ -832,6 +837,8 @@ function renderTask() {
   const updateAccess = () => {
     $("#access-note").textContent = $("#task-workflow").value === "auto" ? "自动或人工分配，见 Agent → 调度设置" : "";
     $("#task-resume").closest("label").hidden = Boolean($("#task-workflow").value);
+    $("#task-workspace-access-row").hidden = !$("#task-workflow").value;
+    $("#task-workspace-access-note").hidden = $("#task-workspace-access").value !== "full";
   };
   updateSchedule();
   updateAccess();

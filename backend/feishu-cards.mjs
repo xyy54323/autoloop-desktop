@@ -1,4 +1,5 @@
 import { approvalCommentLimit } from "../shared/approval-card.mjs";
+import { workspaceAccessLabels } from "../shared/workspace-access.mjs";
 
 const plain = content => ({ tag: "plain_text", content });
 const paragraph = content => ({ tag: "div", text: plain(content) });
@@ -25,6 +26,12 @@ export function taskCard(workspaces, issuedAt = Date.now()) {
   return card("发布任务", "blue", [{
     tag: "form", name: "task_form", elements: [
       choice,
+      {
+        tag: "select_static", name: "workspace_access", width: "fill",
+        placeholder: plain("工作区权限"), initial_index: workspace?.workspaceAccess === "full" ? 2 : 1,
+        options: Object.entries(workspaceAccessLabels).map(([value, label]) => ({ value, text: plain(label) })),
+        behaviors: [{ type: "callback", value: { action: "select_workspace_access", issuedAt } }],
+      },
       { tag: "input", name: "task", input_type: "multiline_text", required: true,
         max_length: 1500, width: "fill", placeholder: plain("写下任务和希望得到的结果") },
       { tag: "button", name: "submit_task", form_action_type: "submit", type: "primary",

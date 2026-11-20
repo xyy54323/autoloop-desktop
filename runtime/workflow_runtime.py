@@ -148,6 +148,9 @@ class WorkflowContext:
         agent = next((item for item in self.request["agents"] if item["id"] == agent_id and item.get("enabled")), None)
         if not agent:
             raise ValueError(f"Agent {agent_id} 未接入")
+        access = self.request.get("workspaceAccess")
+        if access in ("edit", "full"):
+            agent = {**agent, "access": access}
         node_id = self.current_node.get()
         node = self.nodes[node_id]
         prompt = self.agent_prompt(node, template, state, inputs)

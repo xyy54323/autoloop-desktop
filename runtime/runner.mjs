@@ -12,6 +12,7 @@ import { externalEvents } from "../shared/task-events.mjs";
 import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { workflowFollowup, workspaceIdentity } from "./task-followup.mjs";
+import { workspaceAccess } from "../shared/workspace-access.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -49,6 +50,8 @@ export async function runFlow(options, hooks = {}) {
       const events = externalEvents(context.events);
       run.originAutoloopRun = run.autoloopRun;
       const followup = await workflowFollowup(options.home, run.cwd, events);
+      const access = workspaceAccess(followup ? followup.workspaceAccess : options["workspace-access"]);
+      if (access && !test) run.workspaceAccess = access;
       if (events.length && !followup) run.events = events;
       if (!run.testId && run.originAutoloopRun) {
         run.taskId = followup?.taskId ?? run.originAutoloopRun;
@@ -73,11 +76,16 @@ export async function runFlow(options, hooks = {}) {
         const detail = cardRequest.detail;
         if (detail.startsWith(feishuDispatchPrefix) && run.workflowId === "auto") {
           const dispatch = JSON.parse(detail.slice(feishuDispatchPrefix.length));
-          if (!run.catalog.some(workflow => workflow.id === dispatch.workflowId) || typeof dispatch.text !== "string")
+          if (typeof dispatch.text !== "string" ||
+              (dispatch.workflowId !== undefined && !run.catalog.some(workflow => workflow.id === dispatch.workflowId)))
             throw new Error("飞书任务指定的工作流已不可用");
-          run.workflowId = dispatch.workflowId;
+          if (dispatch.workflowId !== undefined) {
+            run.workflowId = dispatch.workflowId;
+            selectedByFeishu = true;
+          }
+          const selectedAccess = workspaceAccess(dispatch.workspaceAccess);
+          if (selectedAccess && !test) run.workspaceAccess = selectedAccess;
           cardRequest.detail = dispatch.text;
-          selectedByFeishu = true;
         }
         run.input = cardRequest.detail;
       }
@@ -152,6 +160,7 @@ export async function runFlow(options, hooks = {}) {
     run.status = "running"; run.error = ""; await save();
     const request = { workflow: run.workflow, source: run.source, agents: run.agents, core: options.core, node: process.execPath, cwd: run.cwd, session, runDirectory: directory, initialState: run.initialState, recover, ...(resume && { resumeId: run.interrupt.id, resume: { choice: resume.choice, chosen: resume.chosen, text: resume.text } }) };
     request.approvalCommentsField = approvalCommentsName(run.workflow);
+    if (run.workspaceAccess) request.workspaceAccess = run.workspaceAccess;
     if (run.taskContext && !run.testId) {
       request.contextScope = run.taskContext;
       request.contextDirectory = path.join(options.home, "desk", "agent-sessions");

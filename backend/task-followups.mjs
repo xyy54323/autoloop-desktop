@@ -5,6 +5,7 @@ import { replaceFile } from "../shared/atomic-file.mjs";
 import { matchesEventType } from "../shared/task-events.mjs";
 import { followupId, followupSource, followupType, taskNumber, taskOf } from "../shared/task-identity.mjs";
 import { followupFile, readFollowup, workspaceIdentity } from "../runtime/task-followup.mjs";
+import { workspaceAccess } from "../shared/workspace-access.mjs";
 
 const nativeActive = new Set(["queued", "claimed", "unknown"]);
 const nativeFinished = new Set(["done", "nothing", "failed", "cancelled"]);
@@ -68,6 +69,7 @@ export class TaskFollowups {
       workspaceId, cwd: record.cwd, workflowId: record.workflow.id,
       taskName: record.taskName || current.taskName || current.name,
       contextId: record.taskContext || current.id, previousRunId: current.id, initialState,
+      workspaceAccess: workspaceAccess(record.workspaceAccess),
       taskEvent: record.taskEvent || record.events?.[0] && {
         source: record.events[0].source, type: record.events[0].type,
       },

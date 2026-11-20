@@ -22,6 +22,7 @@ import { feishuEvent, feishuSource, feishuWorkspace, feishuWorkspaceEvent, feish
 import { Platform } from "./platform.mjs";
 import { TaskFollowups } from "./task-followups.mjs";
 import { followupSource, followupRule } from "../shared/task-identity.mjs";
+import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { readAgentModels } from "./agent-models.mjs";
 import { History } from "./history.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
@@ -132,7 +133,7 @@ export class DeskService {
     const { rules, revision } = await this.configuration();
     if (input.kind === "task") {
       const rule = rules.rules.find(rule => rule.name === input.name);
-      return { revision, target: rule ? { ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) } : null };
+      return { revision, target: rule ? this.taskSettings(rule, rules.agents) : null };
     }
     if (input.kind === "agent") {
       const agent = rules.agents[input.id];
@@ -171,7 +172,7 @@ export class DeskService {
     }
     return {
       revision,
-      tasks: rules.rules.filter(rule => !this.platform.isTestRule(rule, rules.agents) && !feishuWorkspace(rule) && !followupRule(rule)).map(rule => ({ ...rule, workflowId: this.platform.workflowOf(rule, rules.agents) })),
+      tasks: rules.rules.filter(rule => !this.platform.isTestRule(rule, rules.agents) && !feishuWorkspace(rule) && !followupRule(rule)).map(rule => this.taskSettings(rule, rules.agents)),
       agents: Object.entries(rules.agents).map(([id, agent]) => ({
         id,
         name: agent.name,
@@ -190,6 +191,11 @@ export class DeskService {
       connectionError,
       platform: visible.platform,
     };
+  }
+
+  taskSettings(rule, agents) {
+    const access = this.platform.workspaceAccessOf(rule, agents);
+    return { ...rule, workflowId: this.platform.workflowOf(rule, agents), ...(access && { workspaceAccess: access }) };
   }
 
   mutate(revision, change) {
@@ -251,6 +257,8 @@ export class DeskService {
       )
         throw new Error("工作目录不存在，请选择已有文件夹。");
       const prompt = text(input.prompt, "任务内容");
+      if (input.workspaceAccess !== undefined && !workspaceAccess(input.workspaceAccess))
+        throw new Error("请选择有效的工作区权限。");
       let to = input.agent;
       if (input.workflowId) {
         const platform = await this.platform.read();
@@ -264,7 +272,8 @@ export class DeskService {
         to = `desk-task-${hash(workspace || name).slice(0, 16)}`;
         const initialState = input.initialState || (existing && this.platform.workflowOf(existing, rules.agents) === input.workflowId ? this.platform.stateOf(existing, rules.agents) : {});
         if (!input.initialState) delete initialState.input;
-        rules.agents[to] = this.platform.bridgeAgent(input.workflowId, worker, prompt, initialState, input.testId);
+        const access = input.workspaceAccess ?? this.platform.workspaceAccessOf(existing, rules.agents);
+        rules.agents[to] = this.platform.bridgeAgent(input.workflowId, worker, prompt, initialState, input.testId, access);
       }
       let when;
       const previousTrigger = eventTrigger(existing?.when);
@@ -311,7 +320,12 @@ export class DeskService {
 
   async feishuWorkspaces() {
     const { rules } = await this.configuration();
-    return rules.rules.map(feishuWorkspace).filter(Boolean);
+    return rules.rules.flatMap(rule => {
+      const workspace = feishuWorkspace(rule);
+      if (!workspace) return [];
+      const access = this.platform.workspaceAccessOf(rule, rules.agents);
+      return [{ ...workspace, ...(access && { workspaceAccess: access }) }];
+    });
   }
 
   async saveFeishuWorkspace(input) {
@@ -326,7 +340,7 @@ export class DeskService {
     await this.saveTask({
       revision, originalName: existing?.ruleName, name: feishuWorkspaceTitle + name, cwd: input.cwd,
       prompt: "处理用户从飞书发来的任务。", workflowId: "auto", schedule: "event",
-      eventSource: feishuSource,
+      eventSource: feishuSource, workspaceAccess: input.workspaceAccess,
     }, { workspace: existing?.id || randomUUID() });
     return this.feishuWorkspaces();
   }

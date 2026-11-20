@@ -3,6 +3,7 @@ import { knownTool, validToolList } from "../shared/tools.mjs";
 import { dispatchOf } from "../shared/overview.mjs";
 import { feishuSource, feishuDispatchPrefix } from "../shared/feishu.mjs";
 import { taskOf } from "../shared/task-identity.mjs";
+import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { readFile, writeFile, mkdir, unlink, readdir, stat, open } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -209,6 +210,11 @@ export class Platform {
   isTestRule(rule, agents) { const agent = agents[rule.to]; return agent?.use === "desk-flow" && Boolean(agent.command?.includes("--workflow") && agent.command?.includes("--test-id")); }
   workflowOf(rule, agents) { const command = agents[rule.to]?.command || []; const position = command.indexOf("--workflow"); return position < 0 ? null : command[position + 1]; }
   stateOf(rule, agents) { const command = agents[rule?.to]?.command || []; const index = command.indexOf("--state"); try { return index < 0 ? {} : JSON.parse(command[index + 1]); } catch { return {}; } }
+  workspaceAccessOf(rule, agents) {
+    const agent = agents[rule?.to];
+    const index = agent?.use === "desk-flow" ? agent.command?.indexOf("--workspace-access") : -1;
+    return index >= 0 ? workspaceAccess(agent.command[index + 1]) : undefined;
+  }
   async markStopped(autoloopRun) {
     for (const run of (await this.snapshot()).runs.filter(run => run.autoloopRun === autoloopRun && ["running", "routing"].includes(run.state))) {
       const file = path.join(this.directory, "runs", run.id, "run.json");
@@ -221,7 +227,13 @@ export class Platform {
     const source = `export default { command: turn => [...turn.command, "--context", turn.contextFile, "--session", turn.resume ?? turn.session, "--cwd", turn.cwd, "--prompt", turn.prompt], read(stdout, code, stderr) { let session, final; for(const line of stdout.split("\\n")){ try { const event=JSON.parse(line); if(event.type==="session") session=event.sessionId; if(event.type==="final") final=event; } catch {} } const known = session ? {session, started:true} : {}; if(final) return {...known, finished:true, ...(final.error ? {error:final.error} : {text:final.text}), ...(final.usage ? {usage:final.usage} : {})}; if(code!==null) return {...known,error:stderr.trim().slice(-3000)||"工作流执行未返回结果"}; return known; } };\n`;
     await writeFile(path.join(dir, "agent.ts"), source, "utf8");
   }
-  bridgeAgent(workflowId, worker, instruction, initialState = {}, testId = null) { return { name: workflowId === "auto" ? "工作流调度器" : "LangGraph 工作流", use: "desk-flow", worker, access: "read", timeout: 180, command: [this.desk.node, path.join(project, "runtime/runner.mjs"), "--home", this.desk.home, "--core", this.desk.root, "--python", this.python, "--workflow", workflowId, "--input", instruction, "--state", JSON.stringify(initialState), ...(testId ? ["--test-id", testId] : [])] }; }
+  bridgeAgent(workflowId, worker, instruction, initialState = {}, testId = null, access) {
+    const command = [this.desk.node, path.join(project, "runtime/runner.mjs"), "--home", this.desk.home,
+      "--core", this.desk.root, "--python", this.python, "--workflow", workflowId, "--input", instruction,
+      "--state", JSON.stringify(initialState), ...(testId ? ["--test-id", testId] : []),
+      ...(access ? ["--workspace-access", access] : [])];
+    return { name: workflowId === "auto" ? "工作流调度器" : "LangGraph 工作流", use: "desk-flow", worker, access: "read", timeout: 180, command };
+  }
   async relocateBridge() {
     const { rules, revision } = await this.desk.configuration();
     const prefix = this.bridgeAgent("auto", "", "").command.slice(0, 8);

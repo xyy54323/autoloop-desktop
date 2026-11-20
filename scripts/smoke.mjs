@@ -404,6 +404,8 @@ try {
   console.log("PASS empty editor cursor height, Chinese input and line breaks");
   await page.locator("#task-name").fill("界面验收");
   await page.locator("#task-cwd").fill(home);
+  assert.equal(await page.locator("#task-workspace-access").inputValue(), "edit");
+  await page.locator("#task-workspace-access").selectOption("full");
   await page.locator("#task-schedule").selectOption("daily");
   await page.locator("#task-time").fill("10:30");
   await page.locator(".cm-content").fill("阅读目录中的笔记，整理摘要。");
@@ -415,6 +417,9 @@ try {
       document.querySelector("#dirty-indicator")?.hidden,
   );
   let saved = JSON.parse(await readFile(ruleFile));
+  const savedAgent = saved.agents[saved.rules.find(rule => rule.name === "界面验收").to];
+  assert.equal(savedAgent.command[savedAgent.command.indexOf("--workspace-access") + 1], "full");
+  assert.equal(await page.locator("#task-workspace-access").inputValue(), "full");
   assert.equal(
     saved.rules.find((rule) => rule.name === "界面验收").when.cron,
     "30 10 * * *",

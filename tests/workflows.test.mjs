@@ -317,8 +317,9 @@ test("formal tasks in the same workflow and directory have isolated conversation
     const args = process.argv.slice(2);
     const marker = args.indexOf('--session-id');
     const resume = marker < 0 ? null : args[marker + 1];
+    const access = args[args.indexOf('--permission-mode') + 1];
     const session = resume || randomUUID();
-    appendFileSync('retained-calls.jsonl', JSON.stringify({ resume, session }) + '\\n');
+    appendFileSync('retained-calls.jsonl', JSON.stringify({ resume, session, access }) + '\\n');
     console.log(JSON.stringify({ type: 'session', sessionId: session }));
     console.log(JSON.stringify({ type: 'final', text: '测试处理结果', reason: { kind: 'completed' } }));
   `);
@@ -329,16 +330,16 @@ test("formal tasks in the same workflow and directory have isolated conversation
     else process.env.AGENT_AUTOLOOP_RUN = previous;
   });
   process.env.AGENT_AUTOLOOP_RUN = "20";
-  await f.invoke({ session: "task-a", input: "任务甲原话" });
+  await f.invoke({ session: "task-a", input: "任务甲原话", "workspace-access": "full" });
   process.env.AGENT_AUTOLOOP_RUN = "21";
-  await f.invoke({ session: "task-b", input: "任务乙原话" });
+  await f.invoke({ session: "task-b", input: "任务乙原话", "workspace-access": "edit" });
 
   const id = "abcde".repeat(8);
   const workspaceId = await workspaceIdentity(f.home);
   await mkdir(path.join(f.home, "desk", "task-followups"));
   await writeFile(followupFile(f.home, id), JSON.stringify({
     id, taskId: 20, text: "任务甲补充", workflowId: f.workflow.id,
-    workspaceId, contextId: "task-a", initialState: {},
+    workspaceId, contextId: "task-a", initialState: {}, workspaceAccess: "full",
   }));
   const context = path.join(f.home, "followup.json");
   await writeFile(context, JSON.stringify({
@@ -354,11 +355,14 @@ test("formal tasks in the same workflow and directory have isolated conversation
   assert.doesNotMatch(JSON.stringify(b.state.messages), /任务甲原话/);
   assert.equal(continuation.taskId, a.taskId);
   assert.equal(continuation.originAutoloopRun, 22);
+  assert.equal(continuation.workspaceAccess, "full");
   assert.match(JSON.stringify(continuation.state.messages), /任务甲原话[\s\S]*任务甲补充/);
   assert.doesNotMatch(JSON.stringify(continuation.state.messages), /任务乙原话/);
   const calls = (await readFile(path.join(f.home, "retained-calls.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(calls.map(call => call.resume), [null, null, calls[0].session]);
   assert.notEqual(calls[0].session, calls[1].session);
+  assert.deepEqual(calls.map(call => call.access), ["danger-full-access", "workspace-write", "danger-full-access"]);
+  assert.equal(f.settings.agents[0].access, "read");
 });
 
 test("workflow context is shared by opted-in nodes, persists after approval and stays isolated from other workflows and draft runs", { skip: !runtimeAvailable }, async t => {

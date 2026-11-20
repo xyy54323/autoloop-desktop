@@ -331,7 +331,7 @@ const task = { type: "task", text: "未经用户授权的改写", workflow_id: $
 const reply = { type: "reply", text: message === "你好" ? "你好，我是调度 Agent。" : "请选择工作区。" };
 const setting = { type: "workspace", workspace_name: "笔记", workspace_path: ${JSON.stringify(newPath)} };
 const choice = message.startsWith("设置") ? setting
-  : message === "选中的工作区" && original ? { ...task, source_message: original.number }
+  : message.endsWith("选中的工作区") && original ? { ...task, source_message: original.number }
   : message.includes("请求原文已丢失") ? { ...task, source_message: 99 }
   : message.includes("直接派发原文") ? task : reply;
 console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text: JSON.stringify(choice) }));
@@ -366,7 +366,8 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const originalTask = '  执行手机任务验收 🚀\r\n  保留「原话」和 "引号"。\n  ';
   await client.onMessage(notification("task", originalTask));
   await until(async () => replies.some(item => item.id === "om_task" && item.text === "请选择工作区。"), Boolean, "询问工作区");
-  const selection = notification("selection", "选中的工作区");
+  const selectedWorkspace = "工作区权限：完全权限\n选中的工作区";
+  const selection = notification("selection", selectedWorkspace);
   await client.onMessage(selection);
   await client.onMessage(selection);
   const finishedCard = await until(async () => updates.find(item => item.card.header?.title.content === "已完成"), Boolean, "同一张卡片更新结果");
@@ -381,12 +382,13 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal(finishedCard.card.elements.find(element => element.alt?.content === "结果图片 1").img_key, "img_uploaded");
   assert.equal(finishedCard.card.elements.find(element => element.alt?.content === "工作流进度图").img_key, "img_workflow_graph");
   const directRun = (await desk.snapshot()).state.runs.find(run => run.rule === chosen.ruleName);
-  assert.equal(directRun.events[0].summary, "选中的工作区");
+  assert.equal(directRun.events[0].summary, selectedWorkspace);
   const firstRouted = await until(() => desk.platform.snapshot(), state => state.runs.some(run => run.autoloopRun === directRun.id && run.state === "done"), "查工作流原始输入");
   const firstRecord = await desk.platform.runRecord(firstRouted.runs.find(run => run.autoloopRun === directRun.id).id);
   assert.equal(firstRecord.input, originalTask);
   assert.equal(firstRecord.state.events[0].detail, originalTask);
-  assert.equal(firstRecord.state.events[0].userRequest, "选中的工作区");
+  assert.equal(firstRecord.state.events[0].userRequest, selectedWorkspace);
+  assert.equal(firstRecord.workspaceAccess, "full");
   await until(() => feishu.status(), status => status.pending === 0, "飞书结果已保存");
   assert(!replies.some(item => ["om_otherOwner", "om_otherDirectChat"].includes(item.id)));
 
@@ -500,6 +502,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const continuedRecord = await desk.platform.runRecord(continuedFlow.id);
   assert.equal(continuedRecord.workspaceId, firstRecord.workspaceId);
   assert.equal(continuedRecord.taskContext, firstRecord.taskContext);
+  assert.equal(continuedRecord.workspaceAccess, "full");
   assert.equal(continuedRecord.workflow.id, cardFlow.id);
   assert.equal(continuedRecord.summary, "选中的 工作区｜电脑接着补充飞书任务");
   await until(async () => results.find(item => item.card.body.elements[0].text.content.endsWith(`运行编号 · #${continuedFlow.originAutoloopRun}`)),
@@ -513,6 +516,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const freshRecord = await desk.platform.runRecord(freshFlow.id);
   assert.notEqual(freshRecord.taskContext, firstRecord.taskContext);
   assert.equal(freshRecord.taskId, freshRecord.originAutoloopRun);
+  assert.equal(freshRecord.workspaceAccess, "edit");
   await client.onMessage(notification("ambiguous", "继续 再核对一遍"));
   assert.match(replies.find(item => item.id === "om_ambiguous").text, /请选择要继续的任务/);
   await until(() => feishu.status(), status => status.pending === 0, "等待新任务结果卡完成同步");

@@ -6,9 +6,10 @@ export const feishuWorkspaceEvent = id => `workspace.${id}`;
 export const feishuDispatchPrefix = "autoloop:feishu-dispatch\n";
 export const feishuEventDetailLimit = 4000;
 
-export function feishuDispatchDetail(workflowId, text, { userRequest, imageNotes } = {}) {
+export function feishuDispatchDetail(workflowId, text, { userRequest, imageNotes, workspaceAccess } = {}) {
   const detail = feishuDispatchPrefix + JSON.stringify({
     workflowId, text, ...(userRequest && { userRequest }), ...(imageNotes && { imageNotes }),
+    ...(workspaceAccess && { workspaceAccess }),
   });
   return Array.from(detail).length <= feishuEventDetailLimit ? detail : null;
 }
