@@ -335,7 +335,7 @@ test("module synchronization updates repeated and nested calls and recovers from
   assert.notEqual(updated.published.publishedAt, active.published.publishedAt);
   assert.deepEqual(inSnapshot(recovered, outer).published.modules.papers, updated.published);
 });
-test("paper processing transfers exact attachment links in groups of five and skips empty batches", { skip: !runtimeAvailable }, async t => {
+test("paper processing reuses one translation node until every five-paper batch is handled", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const download = createWorkflow("", "code");
   download.name = "论文下载";
@@ -355,16 +355,24 @@ test("paper processing transfers exact attachment links in groups of five and sk
   const draft = paperProcessingWorkflow(download, translation);
   const published = resolveWorkflowModules(draft, sources);
   assert.deepEqual(validateWorkflow(published, f.settings.agents), []);
+  assert.deepEqual(published.nodes.filter(node => node.moduleId === translation.id).map(node => node.id), ["translate"]);
   f.settings.workflows = [{ id: draft.id, draft, published }];
   await f.save();
-  for (const [count, batches] of [[0, 0], [5, 1], [8, 2]]) {
+  for (const [count, sizes] of [[0, []], [8, [5, 3]], [20, [5, 5, 5, 5]], [23, [5, 5, 5, 5, 3]]]) {
     const session = `papers-${count}`;
+    const start = f.events.length;
     const out = await f.invoke({ workflow: draft.id, session, input: String(count) });
     assert.ok(!out.error, out.error);
     const record = await new DeskService({ home: f.home }).platform.runRecord(session);
     assert.equal(record.status, "done");
-    assert.equal(Object.keys(record.nodes).filter(id => /^translate_(first|second)$/.test(id)).length, batches);
-    assert.equal((out.text.match(/zotero:\/\/select\/library\/items\/PDF\d+/g) || []).length, count);
+    const batches = f.events.slice(start).filter(event => event.type === "node_start" && event.node === "translate/process")
+      .map(event => event.input.input.split("\n"));
+    assert.deepEqual(batches.map(batch => batch.length), sizes);
+    const refs = Array.from({ length: count }, (_, index) => `zotero://select/library/items/PDF${String(index).padStart(5, "0")}`);
+    assert.deepEqual(batches.flat(), refs);
+    assert.deepEqual(out.text.match(/zotero:\/\/select\/library\/items\/PDF\d+/g) || [], refs);
+    assert.equal(record.state.processed_count, count);
+    assert.equal(record.state.translation_summaries.length, sizes.length);
     if (!count) assert.match(out.text, /没有可翻译/);
   }
 });

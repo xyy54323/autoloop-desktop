@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { DeskService } from "../../backend/service.mjs";
 import { createWorkflow } from "../../shared/workflows.mjs";
+import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
 import { installZoteroTool, upgradePaperDownloadOutput } from "../paper-download/install.mjs";
 
 const name = "论文处理";
@@ -12,12 +13,15 @@ export function paperProcessingWorkflow(download, translate) {
   workflow.name = name;
   workflow.description = "按研究方向检索并下载论文到 Zotero，再为保存了原文的论文生成中文版和中英对照版。";
   workflow.cwd = download.cwd || translate.cwd || "";
+  workflow.recursionLimit = 500;
   workflow.fields[0].description = "研究方向、研究问题或项目简介";
   workflow.fields.push(
     { name: "project", type: "string", default: "", input: true, reducer: "replace", description: "Zotero 项目名称" },
     { name: "downloaded_refs", type: "list", default: [], reducer: "replace", description: "可翻译的 Zotero 原文附件" },
-    ...["download_summary", "first_batch", "second_batch", "first_summary", "second_summary"]
+    ...["download_summary", "batch_input", "batch_summary"]
       .map(name => ({ name, type: "string", default: "", reducer: "replace" })),
+    { name: "processed_count", type: "number", default: 0, reducer: "replace", description: "已处理的原文数量" },
+    { name: "translation_summaries", type: "list", default: [], reducer: "append", description: "各批翻译结果" },
   );
   workflow.modulePorts = { inputs: ["input", "project"], outputs: ["output"] };
   const call = (id, label, source, inputs, outputs, x) => ({
@@ -26,33 +30,34 @@ export function paperProcessingWorkflow(download, translate) {
   });
   workflow.nodes = [
     call("download", "论文下载", download, { input: "input", project: "project" }, { output: "download_summary", downloaded_refs: "downloaded_refs" }, 300),
-    { id: "batch", name: "按原文链接分批", type: "python", x: 555, y: 110, code: [
+    { id: "batch", name: "取下一批论文", type: "python", x: 555, y: 110, code: [
       'refs = list(dict.fromkeys(state["downloaded_refs"]))',
-      'if len(refs) > 10:',
-      '    raise ValueError("论文下载返回超过 10 篇原文，请核对筛选节点。")',
-      'return {"first_batch": "\\n".join(refs[:5]), "second_batch": "\\n".join(refs[5:])}',
+      'previous = state["batch_input"].splitlines()',
+      'offset = state["processed_count"] + len(previous)',
+      'return {',
+      '    "processed_count": offset,',
+      '    "batch_input": "\\n".join(refs[offset:offset + 5]),',
+      '    "translation_summaries": [state["batch_summary"]] if previous else [],',
+      '}',
     ].join("\n") },
-    call("translate_first", "论文翻译 · 第一批", translate, { input: "first_batch" }, { output: "first_summary" }, 810),
-    call("translate_second", "论文翻译 · 第二批", translate, { input: "second_batch" }, { output: "second_summary" }, 1065),
-    { id: "summarize", name: "汇总处理结果", type: "python", x: 1320, y: 110, code: [
+    { ...call("translate", "论文翻译", translate, { input: "batch_input" }, { output: "batch_summary" }, 810), y: 275 },
+    { id: "summarize", name: "汇总处理结果", type: "python", x: 810, y: 110, code: [
       'sections = [state["download_summary"]]',
-      'if state["first_summary"]:',
-      '    sections.append("### 论文翻译 · 第一批\\n" + state["first_summary"])',
-      'if state["second_summary"]:',
-      '    sections.append("### 论文翻译 · 第二批\\n" + state["second_summary"])',
-      'if not state["first_batch"]:',
+      'for number, summary in enumerate(state["translation_summaries"], start=1):',
+      '    if summary:',
+      '        sections.append(f"### 论文翻译 · 第 {number} 批\\n{summary}")',
+      'if not state["processed_count"]:',
       '    sections.append("本次没有可翻译的原文 PDF。")',
       'return {"output": "\\n\\n".join(filter(None, sections))}',
     ].join("\n") },
   ];
   workflow.edges = [
     ["__start__", "download"], ["download", "batch"],
-    ["batch", "translate_first", "first_batch"], ["batch", "summarize"],
-    ["translate_first", "translate_second", "second_batch"], ["translate_first", "summarize"],
-    ["translate_second", "summarize"], ["summarize", "__end__"],
-  ].map(([source, target, field], id) => ({
-    id: String(id), source, target, ...(field && { condition: { field, op: "truthy" } }),
-  }));
+    ["batch", "translate", { condition: { field: "batch_input", op: "truthy" }, label: "还有论文" }],
+    ["batch", "summarize", { label: "处理完毕" }],
+    ["translate", "batch", { feedback: true, label: "取下一批" }],
+    ["summarize", "__end__"],
+  ].map(([source, target, options], id) => ({ id: String(id), source, target, ...options }));
   return workflow;
 }
 
@@ -62,10 +67,34 @@ function publishedEntry(entries, name) {
   return entry;
 }
 
-function assertPublishedDraft(entry) {
-  const { publishedAt, modules, ...definition } = entry.published;
-  if (!isDeepStrictEqual(entry.draft, definition))
+function assertPublishedDraft(entry, entries) {
+  const { publishedAt, ...definition } = entry.published;
+  if (!isDeepStrictEqual(resolveWorkflowModules(entry.draft, entries), definition))
     throw new Error(`「${entry.draft.name}」含未发布的修改，请先在桌面核对。`);
+}
+
+function upgradePaperProcessing(previous, download, translate) {
+  const { nodes } = previous;
+  const downloadNode = nodes.find(node => node.id === "download" && node.type === "module" && node.moduleId === download.id);
+  const legacyTranslations = ["translate_first", "translate_second"].every(id =>
+    nodes.some(node => node.id === id && node.type === "module" && node.moduleId === translate.id));
+  const knownNodes = ["download", "batch", "translate_first", "translate_second", "summarize"];
+  if (!downloadNode || !legacyTranslations || nodes.length !== knownNodes.length ||
+      !knownNodes.every(id => nodes.some(node => node.id === id))) {
+    throw new Error("「论文处理」节点已自定义，请先在桌面核对。");
+  }
+  const next = paperProcessingWorkflow(download, translate);
+  const legacyFields = new Set(["first_batch", "second_batch", "first_summary", "second_summary"]);
+  const keptFields = previous.fields.filter(field => !legacyFields.has(field.name));
+  const keptNames = new Set(keptFields.map(field => field.name));
+  next.nodes[0] = downloadNode;
+  return {
+    ...previous,
+    fields: [...keptFields, ...next.fields.filter(field => !keptNames.has(field.name))],
+    nodes: next.nodes,
+    edges: next.edges,
+    recursionLimit: next.recursionLimit,
+  };
 }
 
 async function publishPorts(desk, entry, workflow, inputs, outputs, revision) {
@@ -81,21 +110,27 @@ async function publishPorts(desk, entry, workflow, inputs, outputs, revision) {
 export async function installPaperProcessing(desk = new DeskService({ home: process.env.AUTOLOOP_DESK_HOME })) {
   let settings = await desk.platform.read();
   const existing = settings.workflows.find(entry => entry.draft.name === name);
-  if (existing) {
-    if (existing.published?.nodes.some(node => node.type === "module" && node.id === "download"))
-      return { id: existing.id, name, enabled: existing.enabled, existing: true };
-    throw new Error("已有同名工作流，请核对后再安装。");
-  }
   const download = publishedEntry(settings.workflows, "论文下载");
   const translate = publishedEntry(settings.workflows, "论文翻译");
-  assertPublishedDraft(download);
-  assertPublishedDraft(translate);
+  if (existing) {
+    if (!existing.published) throw new Error("已有同名未发布工作流，请核对后再安装。");
+    assertPublishedDraft(existing, settings.workflows);
+    if (existing.draft.nodes.some(node => node.id === "translate" && node.type === "module" && node.moduleId === translate.id))
+      return { id: existing.id, name, enabled: existing.enabled, existing: true };
+    const workflow = upgradePaperProcessing(existing.draft, download.published, translate.published);
+    const saved = await desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
+    if (existing.enabled === false)
+      await desk.setWorkflowEnabled({ revision: saved.revision, id: workflow.id, enabled: false });
+    return { id: workflow.id, name, enabled: existing.enabled !== false, updated: true };
+  }
+  assertPublishedDraft(download, settings.workflows);
+  assertPublishedDraft(translate, settings.workflows);
 
   const upgraded = upgradePaperDownloadOutput(download.draft, await installZoteroTool(desk));
   await publishPorts(desk, download, upgraded, ["input", "project"], ["output", "downloaded_refs"], settings.revision);
   settings = await desk.platform.read();
   const latestTranslation = publishedEntry(settings.workflows, "论文翻译");
-  assertPublishedDraft(latestTranslation);
+  assertPublishedDraft(latestTranslation, settings.workflows);
   await publishPorts(desk, latestTranslation, structuredClone(latestTranslation.draft), ["input"], ["output"], settings.revision);
 
   settings = await desk.platform.read();
