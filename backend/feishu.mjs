@@ -5,7 +5,7 @@ import { replaceFile } from "../shared/atomic-file.mjs";
 import { feishuDispatchDetail, feishuEvent, feishuEventDetailLimit, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
-import { cardInputLimit, resultCard, statusCard, taskCard, taskProgressCard } from "./feishu-cards.mjs";
+import { cardInputLimit, resultCard, statusCard, taskCard, taskPermissionCard, taskProgressCard } from "./feishu-cards.mjs";
 import { chooseFeishuAction, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
 import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
 import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
@@ -28,7 +28,7 @@ const taskTooLong = "这条任务超出派发长度上限，请缩短后重发�
 const taskTimeout = "任务尚未返回结果，请在 Autoloop 查阅运行记录。";
 const progressMenuKey = "autoloop_task_progress";
 const stableId = value => createHash("sha256").update(value).digest("hex").slice(0, 40);
-const trackedTask = item => Boolean(item.direct && item.workflow && item.workspace && !item.response);
+const trackedTask = item => Boolean(item.direct && item.workflow && item.workspace && !item.response && !item.permissionChoice);
 const imageReadError = error => ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_IMAGE", "DSH_IMAGE_MODEL"].includes(error.code)
   ? error.message : "图片暂时无法读取或识别，请重发图片。";
 
@@ -445,6 +445,7 @@ export class FeishuConnection {
       const action = approval ? this.acceptApproval(event, generation, () => expired) : this.queue(async () => {
         if (expired) return cardToast("error", "调度繁忙，请重试。");
         if (continuation) return this.acceptContinuationForm(event, generation, appId, () => expired);
+        if (kind === "confirm_task_permission") return this.acceptTaskPermission(event, generation, appId, () => expired);
         return this.acceptCard(event, generation, () => expired);
       });
       return await Promise.race([deadline, action.catch(() => cardToast("error", approval ?
@@ -630,6 +631,33 @@ export class FeishuConnection {
     return cardToast("success", "任务已提交，完成后会在这里收到结果。");
   }
 
+  async acceptTaskPermission(event, generation, appId, expired) {
+    if (!this.privateCardAction(event, generation) || (appId && appId !== this.settings.appId))
+      return cardToast("error", "请在当前机器人的私聊中选择权限。");
+    const { requestId, access: selection } = event.action.value;
+    const access = workspaceAccess(selection);
+    if (event.action.tag !== "button" || !access) return cardToast("error", "请选择有效的工作区权限。");
+    const deliveries = structuredClone(this.settings.deliveries);
+    const item = deliveries.find(item => item.id === requestId);
+    if (!item?.permissionChoice || item.doneAt || item.eventId ||
+        item.permissionChoice.messageId !== event.context.open_message_id || Date.now() - item.plannedAt >= lifetime)
+      return cardToast("info", "这项权限选择已提交或已失效。");
+    const [workspaces, platform] = await Promise.all([this.desk.feishuWorkspaces(), this.desk.platform.read()]);
+    const workspace = workspaces.find(entry => entry.id === item.workspace.id);
+    if (!workspace || workspace.cwd !== item.workspace.cwd || workspace.ruleName !== item.workspace.ruleName ||
+        !platform.workflows.some(entry => isWorkflowEnabled(entry) && entry.published.id === item.workflow.id))
+      return cardToast("error", "工作区或工作流已变化，请重新发送任务。");
+    const dispatchDetail = feishuDispatchDetail(item.workflow.id, item.task, { ...item.permissionChoice.context, workspaceAccess: access });
+    if (dispatchDetail === null) return cardToast("error", taskTooLong);
+    if (expired() || !this.privateCardAction(event, generation)) return cardToast("info", "权限选择未确认，请重试。");
+    item.workspaceAccess = access;
+    item.dispatchDetail = dispatchDetail;
+    delete item.permissionChoice;
+    await this.save({ ...this.settings, deliveries });
+    this.pollSoon();
+    return cardToast("success", `已选择「${workspaceAccessLabels[access]}」，任务已提交。`);
+  }
+
   pollSoon() {
     if (this.phase !== "connected") return;
     this.planNextMessage();
@@ -659,11 +687,12 @@ export class FeishuConnection {
           if (resolved.response) plan.response = resolved.response;
           else if (plan.choice.type === "workspace") plan.response = `已设置工作区「${resolved.workspace.name}」。`;
           else {
-            const access = current.workspaceAccess || resolved.workspace.workspaceAccess || "edit";
-            const dispatchDetail = feishuDispatchDetail(plan.workflow.id, plan.text, { ...plan.context, workspaceAccess: access });
+            const access = current.workspaceAccess;
+            const dispatchDetail = feishuDispatchDetail(plan.workflow.id, plan.text, { ...plan.context, workspaceAccess: access ?? "edit" });
             if (dispatchDetail === null) plan.response = taskTooLong;
             else Object.assign(current, {
-              workspace: resolved.workspace, workflow: plan.workflow, task: plan.text, workspaceAccess: access, dispatchDetail,
+              workspace: resolved.workspace, workflow: plan.workflow, task: plan.text,
+              ...(access ? { dispatchDetail } : { permissionChoice: { context: plan.context } }),
             });
           }
         }
@@ -673,6 +702,7 @@ export class FeishuConnection {
         if (plan.imageKey) current.imageKey = plan.imageKey;
         const response = plan.response || (plan.imageKey ? "已发送截图。" :
           plan.progressRequest ? "已打开实时流程图。" :
+            current.permissionChoice ? "请选择工作区权限后再派发任务。" :
             `已派发 ${current.task}，工作区 ${current.workspace.name}，工作流 ${current.workflow.name}，权限 ${workspaceAccessLabels[current.workspaceAccess]}。`);
         if (plan.progressRequest) current.progressRequest = plan.progressRequest;
         await this.save({ ...this.settings, deliveries, conversation: [
@@ -835,7 +865,9 @@ export class FeishuConnection {
       }
     }
     const deliveries = structuredClone(this.settings.deliveries);
-    const pending = deliveries.filter(item => (!item.doneAt && (!item.direct || item.planned)) ||
+    const now = Date.now();
+    const pending = deliveries.filter(item => (!item.doneAt && (!item.direct || item.planned) &&
+      (!item.permissionChoice?.messageId || now - item.plannedAt >= lifetime)) ||
       (item.graphRetry?.at && item.graphRetry.at <= Date.now()));
     if (!pending.length) {
       await this.syncProgressView(transport);
@@ -851,6 +883,19 @@ export class FeishuConnection {
     for (const item of batch) {
       if (transport !== this.transport) return;
       try {
+        if (item.permissionChoice) {
+          if (now - item.plannedAt >= lifetime) item.doneAt = now;
+          else {
+            const card = taskPermissionCard({
+              requestId: item.id, task: item.task, workspace: item.workspace.name, workflow: item.workflow.name,
+            });
+            const sent = await transport.reply(item.id, "", stableId(`task-permission:${item.uuid}`), card);
+            if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回权限卡片编号");
+            item.permissionChoice.messageId = sent.message_id;
+          }
+          changed = true;
+          continue;
+        }
         const detail = item.eventId ? undefined : item.dispatchDetail ??
           (item.workflow ? feishuDispatchDetail(item.workflow.id, item.task) : item.text);
         if (detail === null) item.response = taskTooLong;

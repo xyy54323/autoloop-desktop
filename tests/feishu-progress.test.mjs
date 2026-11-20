@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { FeishuConnection } from "../backend/feishu.mjs";
+import { feishuDispatchPrefix } from "../shared/feishu.mjs";
 import { renderWorkflowGraph, workflowGraphSvg, workflowProgressGraph } from "../backend/workflow-progress-graph.mjs";
 
 const day = 24 * 60 * 60 * 1000;
@@ -33,6 +34,101 @@ const completed = {
   ...waiting, status: "done", nodes: { ...waiting.nodes, review: { status: "completed" }, finish: { status: "completed" } },
   edges: [...waiting.edges, edge("review", "finish"), edge("finish", "__end__")],
 };
+
+test("a chat task waits for its permission card and dispatches once after a bound user's choice", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-task-permission-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const workspace = { id: "workspace", name: "项目", cwd: home, ruleName: "飞书 · 项目" };
+  const workflow = { id: "development", name: "基础开发" };
+  const sent = [], events = [];
+  const transport = {
+    async reply(id, text, uuid, card) {
+      const messageId = `om_reply_${sent.length}`;
+      sent.push({ id, text, uuid, card, messageId });
+      return { message_id: messageId };
+    },
+  };
+  const desk = {
+    home,
+    feishuWorkspaces: async () => [workspace],
+    platform: { read: async () => ({ workflows: [{ published: workflow }] }) },
+    async request(route, body) {
+      if (route === "/v1/state") return { lines: [{ name: workspace.ruleName }], cards: [] };
+      if (route === "/v1/events") {
+        events.push(body);
+        return { event: events.length };
+      }
+      if (/^\/v1\/events\/\d+$/.test(route)) return { routed: [] };
+      throw new Error(`Unexpected request ${route}`);
+    },
+  };
+  const open = async () => {
+    const connection = new FeishuConnection({ desk });
+    await connection.loaded;
+    Object.assign(connection, { phase: "connected", transport });
+    connection.pollSoon = () => {};
+    connection.prepareMessage = async item => item.text === "你好"
+      ? { response: "你好" }
+      : { choice: { type: "task", workspace_id: workspace.id }, directories: [], workflow, text: item.text,
+          context: { imageNotes: "附件资料" } };
+    return connection;
+  };
+  const owner = "ou_owner", chat = "oc_chat", appId = "cli_permissions";
+  let connection = await open();
+  await connection.save({ deliveries: [], owner, chat, appId, privateAccessSince: 1 });
+  async function receive(id, text) {
+    await connection.receive({
+      sender: { sender_type: "user", sender_id: { open_id: owner } },
+      message: { chat_type: "p2p", chat_id: chat, message_type: "text", message_id: id,
+        create_time: Date.now(), content: JSON.stringify({ text }) },
+    }, connection.generation);
+    connection.planNextMessage();
+    for (let count = 0; connection.planning && count < 100; count++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(connection.planning, false);
+    await connection.queue(() => connection.poll());
+  }
+  const tap = (sentCard, access, operator = owner) => ({
+    app_id: appId, operator: { open_id: operator },
+    context: { open_chat_id: chat, open_message_id: sentCard.messageId },
+    action: { tag: "button", value: sentCard.card.body.elements.find(node =>
+      node.behaviors?.[0].value.access === access).behaviors[0].value },
+  });
+  await receive("om_greeting", "你好");
+  assert.equal(sent.at(-1).text, "你好");
+  await receive("om_request", "处理任务");
+  const permission = sent.at(-1);
+  assert.equal(permission.card.header.title.content, "选择工作区权限");
+  assert.deepEqual(permission.card.body.elements.filter(item => item.tag === "button").map(item => item.text.content),
+    ["工作区可写", "完全权限"]);
+  assert.equal(events.length, 0);
+
+  connection = await open();
+  await connection.queue(() => connection.poll());
+  assert.equal(sent.at(-1), permission);
+  const submit = event => connection.cardAction(event, connection.generation);
+  assert.equal((await submit(tap(permission, "full", "ou_other"))).toast.type, "error");
+  const responses = await Promise.all([submit(tap(permission, "full")), submit(tap(permission, "edit"))]);
+  assert.deepEqual(responses.map(item => item.toast.type), ["success", "info"]);
+  await connection.queue(() => connection.poll());
+  await connection.queue(() => connection.poll());
+  assert.equal(events.length, 1);
+  assert.deepEqual(JSON.parse(events[0].detail.slice(feishuDispatchPrefix.length)), {
+    workflowId: workflow.id, text: "处理任务", imageNotes: "附件资料", workspaceAccess: "full",
+  });
+
+  await receive("om_expiring", "过期任务");
+  const expiring = sent.at(-1);
+  connection.settings.deliveries.find(item => item.id === "om_expiring").plannedAt -= day;
+  assert.equal((await submit(tap(expiring, "edit"))).toast.type, "info");
+  await connection.queue(() => connection.poll());
+  assert.equal(events.length, 1);
+
+  await receive("om_explicit", "工作区权限：工作区可写\n显式指定权限");
+  assert.equal(events.length, 2);
+  assert.equal(JSON.parse(events[1].detail.slice(feishuDispatchPrefix.length)).workspaceAccess, "edit");
+  assert(!sent.some(item => item.id === "om_explicit" && item.card?.header.title.content === "选择工作区权限"));
+});
 
 test("workflow preview renders a PNG highlighting the live node and the branch actually taken", async () => {
   const graph = workflowProgressGraph(waiting, agents);

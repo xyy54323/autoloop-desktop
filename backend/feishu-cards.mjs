@@ -43,6 +43,17 @@ export function taskCard(workspaces, issuedAt = Date.now()) {
   }]);
 }
 
+export function taskPermissionCard({ requestId, task, workspace, workflow }) {
+  const summary = Array.from(task).slice(0, 180).join("");
+  return card("选择工作区权限", "blue", [
+    paragraph(`${summary}\n工作区 · ${workspace}\n工作流 · ${workflow}`),
+    ...Object.entries(workspaceAccessLabels).map(([access, label]) => ({
+      tag: "button", type: "default", text: plain(label),
+      behaviors: [{ type: "callback", value: { action: "confirm_task_permission", requestId, access } }],
+    })),
+  ]);
+}
+
 function continuationForm(legacy = false) {
   const submit = { action: "continue_task" };
   const selectAccess = { action: "select_continuation_access" };

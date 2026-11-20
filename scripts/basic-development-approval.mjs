@@ -72,7 +72,7 @@ export function addExecutionApproval(workflow) {
   return result;
 }
 
-export function prepareBasicDevelopment(workflow) {
+function prepareDirectApproval(workflow) {
   const choices = ["通过", "要求修改", "终止"];
   const reviewReturn = { ...edge("review", "process", "review_decision", "终止"), label: "交回 Codex", feedback: true };
   reviewReturn.condition.op = "ne";
@@ -135,6 +135,37 @@ export function prepareBasicDevelopment(workflow) {
   return updated;
 }
 
+export function prepareBasicDevelopment(workflow) {
+  const fromPlan = workflow.edges.filter(link => link.source === "approve_plan");
+  if (fromPlan.length === 1 && fromPlan[0].target === "process" && fromPlan[0].feedback && !fromPlan[0].condition &&
+      workflow.nodes.find(node => node.id === "review_check")?.code.includes("if state.get('plan_decision') == '拒绝':"))
+    return workflow;
+
+  const updated = withApprovalComments(structuredClone(prepareDirectApproval(workflow)));
+  const process = updated.nodes.find(node => node.id === "process" && node.type === "agent");
+  const check = updated.nodes.find(node => node.id === "review_check" && node.type === "python");
+  const planGuard = "not state.get('plan_decision')";
+  const reset = "return {**result, 'review_decision': '', 'plan_decision': ''}";
+  if (!process || !check?.code.includes(planGuard) || !check.code.trimEnd().endsWith(reset))
+    throw new Error("基础开发拒绝回流需要核对现有审核逻辑");
+
+  const comments = updated.fields.find(field => field.system === "approval-comments").name;
+  process.prompt += "\n如果方案选择是「拒绝」，原方案未获授权。收到 approve_plan 的修改意见时，仅修订方案，返回 needs_review: true 和 continue_after_approval: true，等待再次批准。没有修改意见时，确认方案已拒绝并收尾。";
+  check.code = check.code.replace(planGuard, "state.get('plan_decision') != '同意'").replace(reset, [
+    "if state.get('plan_decision') == '拒绝':",
+    `    if not state.get('${comments}', {}).get('approve_plan', '').strip():`,
+    "        result.update({'approval_mode': 'none', 'needs_review': False})",
+    "    elif result['approval_mode'] == 'none':",
+    "        result.update({'approval_mode': 'review', 'needs_review': True})",
+    reset,
+  ].join("\n"));
+  updated.edges = [
+    ...updated.edges.filter(link => link.source !== "approve_plan"),
+    { ...edge("approve_plan", "process"), label: "交回 Codex", feedback: true },
+  ];
+  return updated;
+}
+
 export async function updateBasicDevelopmentApproval(desk, { apply = false } = {}) {
   const { workflows, agents, revision } = await desk.platform.read();
   const matches = workflows.filter(entry => entry.published?.name === "基础开发");
@@ -144,10 +175,10 @@ export async function updateBasicDevelopmentApproval(desk, { apply = false } = {
   const workflow = prepareBasicDevelopment(draft);
   const errors = validateWorkflow(workflow, agents);
   if (errors.length) throw new Error(errors.join("\n"));
-  if (workflow === draft) return "基础开发已经支持方案执行、审核回流和 Agent 会话续接";
-  if (!apply) return "基础开发方案执行、审核回流和 Agent 会话续接通过配置校验";
+  if (workflow === draft) return "基础开发已启用方案同意和拒绝回流";
+  if (!apply) return "基础开发方案同意和拒绝回流通过配置校验";
   await desk.saveWorkflow({ revision, workflow, publish: true });
-  return "基础开发已启用方案执行、审核回流和 Agent 会话续接";
+  return "基础开发已启用方案同意和拒绝回流";
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

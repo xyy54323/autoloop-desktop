@@ -143,8 +143,8 @@ try {
         approvals.push({ card, messageId, uuid });
         return { message_id: messageId };
       },
-      reply: async (id, text, _uuid, card) => {
-        const messageId = `om_bot_${id}`;
+      reply: async (id, text, uuid, card) => {
+        const messageId = card ? `om_bot_${id}_${uuid.replaceAll("-", "")}` : `om_bot_${id}`;
         replies.push({ id, text, messageId, ...(card && { card }) });
         return { message_id: messageId };
       },
@@ -400,17 +400,31 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.match(replies.find(item => item.id === "om_tooLong").text, /超出派发长度上限/);
   assert.equal(replies.filter(item => item.card).length, 1, "unavailable and oversized originals must not be dispatched");
 
+  async function confirmPermission(id, access) {
+    const permission = await until(async () => replies.find(item =>
+      item.id === id && item.card?.header?.title.content === "选择工作区权限"), Boolean, "派发前收到权限选择卡");
+    const value = permission.card.body.elements.find(element => element.behaviors?.[0].value.access === access).behaviors[0].value;
+    const event = { app_id: privateApp, operator: { open_id: "ou_example" }, context: { open_chat_id: "oc_example", open_message_id: permission.messageId },
+      action: { tag: "button", value } };
+    const answers = await Promise.all([client.onCardAction(event), client.onCardAction(event)]);
+    assert.deepEqual(answers.map(answer => answer.toast.type).sort(), ["info", "success"]);
+    return permission;
+  }
+
   const exact = '  直接派发原文 🧪\r\n最后一行。  ';
   await client.onMessage(notification("exact", exact, { type: "post", content: {
     zh_cn: { content: [[{ tag: "text", text: exact }, { tag: "img", image_key: "img_exact" }]] },
   } }));
-  const exactSent = await until(async () => replies.find(item => item.id === "om_exact" && item.card), Boolean, "带图任务的原话派发");
+  const exactPermission = await confirmPermission("om_exact", "full");
+  const exactSent = await until(async () => replies.find(item => item.id === "om_exact" && item.card &&
+    item.messageId !== exactPermission.messageId), Boolean, "带图任务的原话派发");
   await until(async () => updates.find(item => item.messageId === exactSent.messageId && item.card.header?.title.content === "已完成"), Boolean, "带图任务完成");
   const exactFlow = await until(() => desk.platform.snapshot(), state => state.runs.some(run => run.state === "done" && run.events?.some(event => event.message === exact.trim())), "查带图任务");
   const exactRecord = await desk.platform.runRecord(exactFlow.runs.find(run => run.events?.some(event => event.message === exact.trim())).id);
   assert.equal(exactRecord.input, exact);
   assert.equal(exactRecord.state.events[0].detail, exact);
   assert.equal(exactRecord.state.events[0].imageNotes, "图片中有一个红色正方形");
+  assert.equal(exactRecord.workspaceAccess, "full");
   recognized.length = 0;
   console.log("PASS original text survives router rewrites, workspace clarification, image context and oversized input");
 
@@ -509,6 +523,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
     Boolean, "电脑续接后的结果发到飞书");
 
   await client.onMessage(notification("fresh", "新开一个工作流 直接派发原文", { parent: sent[0].messageId }));
+  await confirmPermission("om_fresh", "edit");
   const fresh = await until(() => desk.platform.snapshot(), snapshot => snapshot.runs.some(run =>
     run.workflowId === cardFlow.id && run.taskId !== firstRecord.taskId && run.state === "done" && run.workspaceId === firstRecord.workspaceId &&
     run.summary.includes("新开一个工作流")), "同工作区显式新建任务");

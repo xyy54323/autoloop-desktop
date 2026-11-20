@@ -235,12 +235,16 @@ test("development approvals execute plans and send revisions back to the origina
   await writeFile(f.settings.agents[0].launch.args[0], `
     const prompt = process.argv.at(-1);
     const executing = prompt.includes('方案选择：同意');
+    const refusing = prompt.includes('方案选择：拒绝');
+    const revisePlan = refusing && prompt.includes('缩小改动范围');
     const revising = prompt.includes('审核选择：要求修改') || prompt.includes('审核选择：通过') && prompt.includes('复核后补测试');
     const approved = prompt.includes('审核选择：通过') && !revising;
-    if (executing && (!prompt.includes('上一轮结果：改动范围') || !prompt.includes('审批补充'))) process.exit(1);
+    if (executing && (!/上一轮结果：(改动范围|缩小后的方案)/.test(prompt) || !prompt.includes('审批补充'))) process.exit(1);
+    if (refusing && !prompt.includes('上一轮结果：改动范围')) process.exit(1);
     if (revising && (!prompt.includes('复核后补测试') || !prompt.includes('上一轮结果：改动范围'))) process.exit(1);
-    if ((executing || revising || approved) && !process.argv.includes('--session-id')) process.exit(1);
-    const result = executing ? '已执行方案' : revising ? '已补测试' : approved ? '已执行方案，已确认通过' : '改动范围';
+    if ((executing || refusing || revising || approved) && !process.argv.includes('--session-id')) process.exit(1);
+    let result = executing ? '已执行方案' : revising ? '已补测试' : approved ? '已执行方案，已确认通过' : '改动范围';
+    if (refusing) result = revisePlan ? '缩小后的方案' : '执行方案已拒绝';
     const reply = { result, needs_review: true, continue_after_approval: !prompt.includes('只审核结果') };
     console.log(JSON.stringify({ type: 'session', sessionId: 'existing-development-session' }));
     console.log(JSON.stringify({ type: 'final', text: JSON.stringify(reply), reason: { kind: 'completed' } }));
@@ -264,7 +268,16 @@ test("development approvals execute plans and send revisions back to the origina
 
   await f.invoke({ session: "declined-plan" });
   assert.match((await respond("declined-plan", 1)).text, /执行方案已拒绝/);
-  assert.equal(processVisits(), 4);
+  assert.equal(processVisits(), 5);
+  assert.match((await f.invoke({ session: "declined-plan", context: answer })).text, /执行方案已拒绝/);
+  assert.equal(processVisits(), 5);
+  await f.invoke({ session: "revised-plan" });
+  assert.match((await respond("revised-plan", 1, "缩小改动范围")).text, new RegExp(planTitle));
+  assert.equal(processVisits(), 7);
+  assert.match((await f.invoke({ session: "revised-plan", context: answer })).text, new RegExp(planTitle));
+  assert.equal(processVisits(), 7);
+  assert.match((await respond("revised-plan", 0, "审批补充")).text, /结果是否通过？/);
+  assert.equal(processVisits(), 8);
   assert.match((await f.invoke({ session: "review-only", input: "只审核结果" })).text, /结果是否通过？/);
   const revision = await respond("review-only", 1, "复核后补测试");
   assert.match(revision.text, /已补测试/);
