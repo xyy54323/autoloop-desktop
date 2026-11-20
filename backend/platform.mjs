@@ -16,7 +16,7 @@ import { detectAgents, AGENT_CATALOG, inspectProgram } from "./external-agents.m
 import { agentStatus, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { validateWorkflow, generateWorkflowCode, withApprovalComments } from "../shared/workflows.mjs";
-import { workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
+import { workflowFolderMoveError, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
 import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { backupConfiguration } from "./config-backups.mjs";
 const exec = promisify(execFile);
@@ -266,6 +266,13 @@ export class Platform {
         return;
       }
       const folder = input.action !== "create" && folders.find(item => item.id === input.id);
+      if (input.action === "move-folder") {
+        const parentId = input.parentId || "";
+        const error = workflowFolderMoveError(folders, folder, parentId);
+        if (error) throw new Error(error);
+        folder.parentId = parentId;
+        return;
+      }
       if (input.action === "delete") {
         if (!folder) throw new Error("文件夹不存在");
         if (folders.some(item => item.parentId === folder.id) || data.workflows.some(item => item.folderId === folder.id))

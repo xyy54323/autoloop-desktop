@@ -6,10 +6,11 @@ import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { autoSaveEnabled } from "./preferences.js";
 import { setPageContent } from "./page.js";
 import { bindWheelZoom } from "./canvas-zoom.js";
+import { bindWorkflowSidebarDrag } from "./workflow-sidebar-drag.js";
 import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
-import { workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
+import { workflowFolderMoveError, workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
 import { moduleFields, resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { confirmAction } from "./dialog.js";
@@ -225,11 +226,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         .map(folder => branch(group, folder.id, folder.name, folder.id)).join("") +
         items.filter(item => workflowGroup(item.draft) === group && (item.folderId || "") === parentId)
           .filter(item => [item.draft.name, workflowGroups[group], workflowFolderPath(folders, item.folderId)].some(name => name.toLowerCase().includes(query)))
-          .map(item => `<div class="sidebar-flow-row ${selectedId === item.id ? "selected" : ""}" data-flow-row="${e(item.id)}"><button class="list-item ${selectedId === item.id ? "selected" : ""}" data-flow="${e(item.id)}">${icon("workflow")}<span class="item-title">${e(item.draft.name)}</span></button><button class="sidebar-more" data-flow-menu="${e(item.id)}" aria-label="${e(item.draft.name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" ${workflowActionBusy || deleting ? "disabled" : ""}>⋯</button></div>`).join("");
+          .map(item => `<div class="sidebar-flow-row ${selectedId === item.id ? "selected" : ""}" data-flow-row="${e(item.id)}"><button class="list-item ${selectedId === item.id ? "selected" : ""}" data-flow="${e(item.id)}" data-workflow-drag="workflow">${icon("workflow")}<span class="item-title">${e(item.draft.name)}</span></button><button class="sidebar-more" data-flow-menu="${e(item.id)}" aria-label="${e(item.draft.name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" ${workflowActionBusy || deleting ? "disabled" : ""}>⋯</button></div>`).join("");
       if (query && !contents && !label.toLowerCase().includes(query)) return "";
       const expand = Boolean(query) || !closedFolders.has(id);
       return `<section class="workflow-library-folder">
-        <div class="workflow-folder-row"><button class="list-item" data-folder-toggle="${e(id)}" aria-expanded="${expand}">${icon("chevron")}${icon("folder")}<span class="item-title">${e(label)}</span></button><button class="sidebar-more" data-folder-menu="${e(id)}" aria-label="${e(label)}的文件夹操作" aria-haspopup="menu" aria-expanded="false">⋯</button></div>
+        <div class="workflow-folder-row" data-drop-folder="${e(parentId)}" data-drop-group="${e(group)}"><button class="list-item" data-folder-toggle="${e(id)}" ${parentId ? 'data-workflow-drag="folder"' : ""} aria-expanded="${expand}">${icon("chevron")}${icon("folder")}<span class="item-title">${e(label)}</span></button><button class="sidebar-more" data-folder-menu="${e(id)}" aria-label="${e(label)}的文件夹操作" aria-haspopup="menu" aria-expanded="false">⋯</button></div>
         <div class="workflow-folder-items" ${expand ? "" : "hidden"}>${contents}</div>
       </section>`;
     }
@@ -280,12 +281,33 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const options = folders.filter(folder => folder.group === group).map(folder => `<option value="${e(folder.id)}" ${item.folderId === folder.id ? "selected" : ""}>${e(workflowFolderPath(folders, folder.id))}</option>`).join("");
     const folderId = await folderForm("移动工作流", "目标文件夹", `<select id="organize-value" autofocus><option value="">${workflowGroups[group]}</option>${options}</select>`);
     if (folderId === null) return;
-    await organize({ action: "move", id: item.id, folderId });
+    await moveLibraryItem({ kind: "workflow", id: item.id }, { group, folderId });
+  }
+  async function moveLibraryItem({ kind, id }, { group, folderId }) {
+    await organize(kind === "folder" ? { action: "move-folder", id, parentId: folderId } : { action: "move", id, folderId });
+    const folders = data.workflowFolders || [];
+    const visited = new Set();
     let folder = folders.find(entry => entry.id === folderId);
-    while (folder) { closedFolders.delete(folder.id); folder = folders.find(entry => entry.id === folder.parentId); }
+    while (folder && !visited.has(folder.id)) {
+      visited.add(folder.id);
+      closedFolders.delete(folder.id);
+      folder = folders.find(entry => entry.id === folder.parentId);
+    }
     closedFolders.delete(group);
+    refreshFolders();
+  }
+  function refreshFolders() {
     localStorage.setItem("autoloop.closed-workflow-folders", JSON.stringify([...closedFolders]));
     sidebar("workflows");
+  }
+  function canMoveLibraryItem({ kind, id }, { group, folderId }) {
+    if (kind === "folder") {
+      const folders = data.workflowFolders || [];
+      const folder = folders.find(entry => entry.id === id);
+      return folder?.group === group && folder.parentId !== folderId && !workflowFolderMoveError(folders, folder, folderId);
+    }
+    const item = data.workflows.find(entry => entry.id === id);
+    return item && workflowGroup(item.draft) === group && (item.folderId || "") !== folderId;
   }
   function sidebar(view) {
     if (getView() !== view || !knownViews.includes(view)) return false;
@@ -304,8 +326,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       list.querySelectorAll("[data-folder-toggle]").forEach(button => button.onclick = () => {
         const id = button.dataset.folderToggle;
         if (closedFolders.has(id)) closedFolders.delete(id); else closedFolders.add(id);
-        localStorage.setItem("autoloop.closed-workflow-folders", JSON.stringify([...closedFolders]));
-        sidebar("workflows");
+        refreshFolders();
         list.querySelector(`[data-folder-toggle="${CSS.escape(id)}"]`)?.focus();
       });
       list.querySelectorAll("[data-folder-menu]").forEach(button => button.onclick = () => showFolderMenu(button));
@@ -1186,6 +1207,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     } catch { /* The connection banner is maintained by the main workspace poll. */ }
   }
   setInterval(poll, 1800);
+  bindWorkflowSidebarDrag($("#item-list"), {
+    enabled: () => getView() === "workflows" && Boolean(data) && !loading && !deleting && !workflowActionBusy && !sidebarRename,
+    canDrop: canMoveLibraryItem,
+    expand: ({ group, folderId }) => {
+      if (closedFolders.delete(folderId || group)) refreshFolders();
+    },
+    drop: (source, target) => act(() => moveLibraryItem(source, target)),
+  });
   async function openRun(id, run) { loading = true; try { await load(); await selectWorkflow(id); if (run) await chooseRun(run); } finally { loading = false; sidebar("workflows"); } }
   return { mount, sidebar, flush, undo, preferencesChanged, openRun, add: () => act(addWorkflow), known: view => knownViews.includes(view), dispose: disposeEditor, search: () => sidebar(getView()) };
 }

@@ -1851,6 +1851,77 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator("#flow-issues").waitFor({ state: "hidden" });
   console.log("PASS published module mismatch warning and repairing a removed output mapping");
 
+  const addFolder = (name, parentId = "") => page.evaluate(async ({ name, parentId }) => {
+    const result = await window.desk.call("organizeWorkflows", { action: "create", group: "module", name, parentId });
+    return result.workflowFolders.find(folder => folder.name === name && folder.parentId === parentId).id;
+  }, { name, parentId });
+  const papers = await addFolder("论文");
+  const archive = await addFolder("归档");
+  const original = await addFolder("原文", papers);
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator('[data-view="workflows"]').click();
+  const sidebarScroll = page.locator(".sidebar-list-region");
+  const folderButton = id => page.locator(`[data-folder-toggle="${id}"]`);
+  const moduleButton = page.locator(`[data-flow="${moduleParent.id}"]`);
+  const dragTo = async (source, target) => {
+    const from = await source.boundingBox(), to = await target.boundingBox();
+    assert(from && to);
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 8 });
+  };
+  await moduleButton.waitFor();
+  await sidebarScroll.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await folderButton(papers).click();
+  assert.equal(await folderButton(papers).getAttribute("aria-expanded"), "false");
+  await dragTo(moduleButton, folderButton(papers));
+  const dragPreview = page.locator(".workflow-drag-preview");
+  await dragPreview.getByText(moduleParent.name, { exact: true }).waitFor();
+  assert.equal(await dragPreview.evaluate(element => getComputedStyle(element).pointerEvents), "none");
+  await page.locator(`[data-drop-folder="${papers}"].folder-drop-target`).waitFor();
+  await page.locator(`[data-folder-toggle="${papers}"][aria-expanded="true"]`).waitFor();
+  await page.mouse.up();
+  await dragPreview.waitFor({ state: "detached" });
+  await waitForAsync(async ({ id, folder }) => (await window.desk.call("getPlatform")).workflows.find(item => item.id === id).folderId === folder, { id: moduleParent.id, folder: papers });
+  await page.locator(`[data-drop-folder="${papers}"] + .workflow-folder-items [data-flow="${moduleParent.id}"]`).waitFor();
+
+  await dragTo(folderButton(papers), folderButton(original));
+  await page.locator(".workflow-dragging").waitFor();
+  assert.equal(await page.locator(`[data-drop-folder="${original}"].folder-drop-target`).count(), 0);
+  await page.mouse.up();
+  assert.equal(await folderButton(papers).getAttribute("aria-expanded"), "true");
+
+  await sidebarScroll.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await dragTo(folderButton(papers), folderButton(archive));
+  await dragPreview.getByText("论文", { exact: true }).waitFor();
+  await page.locator(`[data-drop-folder="${archive}"].folder-drop-target`).waitFor();
+  await page.mouse.up();
+  await page.locator(`[data-drop-folder="${archive}"] + .workflow-folder-items [data-flow="${moduleParent.id}"]`).waitFor();
+  await sidebarScroll.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await dragTo(folderButton(papers), folderButton("module"));
+  await page.locator('[data-drop-group="module"][data-drop-folder=""].folder-drop-target').waitFor();
+  await page.mouse.up();
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflowFolders.find(item => item.id === id).parentId === "", papers);
+
+  const scrollBefore = await sidebarScroll.evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    return element.scrollTop;
+  });
+  assert(scrollBefore > 0);
+  const paperBox = await folderButton(papers).boundingBox();
+  const sidebarTop = await page.locator(".sidebar-list-tools").evaluate(element => element.getBoundingClientRect().bottom);
+  assert(paperBox);
+  const pointerX = paperBox.x + paperBox.width / 2;
+  await page.mouse.move(pointerX, paperBox.y + paperBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(pointerX, sidebarTop + 4, { steps: 8 });
+  await page.waitForFunction(before => document.querySelector(".sidebar-list-region").scrollTop < before, scrollBefore);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await dragPreview.waitFor({ state: "detached" });
+  assert.equal(await sidebarScroll.evaluate(element => element.classList.contains("workflow-dragging")), false);
+  console.log("PASS workflow and folder drag with hover expansion, root drops, edge scrolling and cancellation");
+
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await page.waitForFunction(
