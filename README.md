@@ -49,7 +49,9 @@ Agent 状态分三层：「已发现」代表存在配置、安装目录、桌�
 
 ## 启动与依赖
 
-Windows 用户可双击 `Autoloop-Setup-版本-x64.exe`，在安装向导中选择目录。开始菜单提供 Autoloop 快捷方式，桌面图标可选。安装包自带调度核心、Node.js 和 LangGraph 环境，启动时沿用已有的本机数据，卸载后任务和配置仍在 `%USERPROFILE%\.agent-autoloop`。连接外部 Agent 时需要先安装并登录该 Agent。
+Windows 用户可双击 `Autoloop-Setup-版本-x64.exe`，在安装向导中选择当前账号可写、支持文件权限的目录。安装包自带调度核心、Node.js 和 LangGraph。安装版把配置、任务、运行记录、桌面草稿、缓存和日志保存在安装目录下的 `Data`，卸载会保留这个目录。连接外部 Agent 时需要先安装并登录该 Agent，任务的工作目录按各任务的设置选取。
+
+升级旧版或改选安装位置时，安装器会显示数据源和目标目录，请等正在执行的任务结束，并从托盘退出旧桌面。安装器复制并校验数据后再启动新版，源目录留作回退。如果曾为旧数据目录单独注册调度服务，迁移前先用原 CLI 的 `service remove` 停止服务并解除登录自启。无人值守部署可在已经确认迁移源和目标后添加 `/MIGRATE`。直接调用安装版内置 CLI 时，先将 `AGENT_AUTOLOOP_HOME` 指向对应安装目录下的 `Data`。
 
 构建 Windows 安装包用 `npm run package:win`，产物在 `artifacts/installer/`。构建需要 Node.js 24 x64、Git、嵌入式 Python 3.13 x64、uv 和 Inno Setup。默认从当前 Git 提交的 `core/` 打包调度核心，克隆桌面仓库即可取得这份源码。构建脚本中的工具路径可通过 `AUTOLOOP_PACKAGE_PYTHON`、`AUTOLOOP_PACKAGE_UV`、`AUTOLOOP_PACKAGE_ISCC`、`AUTOLOOP_PACKAGE_GIT` 指定。如需使用独立的核心检出，可以用 `AUTOLOOP_PACKAGE_CORE` 指向含固定上游提交的仓库。
 
@@ -92,7 +94,7 @@ npm start
 F:\tool\uv\uv.exe pip install --python F:\env\agent-autoloop\Scripts\python.exe -r runtime/requirements.txt
 ```
 
-其他安装位置可通过 `AUTOLOOP_DESK_PYTHON` 指定 Python 可执行文件。`AUTOLOOP_DESK_HOME` 指定本地数据目录，`AUTOLOOP_DESK_CORE` 指定 Autoloop 程序目录。程序默认使用 `%USERPROFILE%\.agent-autoloop`，只通过 Electron 主进程访问本机 API，不提供对外 Web 服务。
+其他 Python 安装位置可通过 `AUTOLOOP_DESK_PYTHON` 指定。开发构建默认使用 `%USERPROFILE%\.agent-autoloop`，可以用 `AUTOLOOP_DESK_HOME` 指定隔离的数据目录，并用 `AUTOLOOP_DESK_CORE` 指定核心源码。桌面程序只通过 Electron 主进程访问本机 API。
 
 Harness 的模型选择通过单次运行配置覆盖传入，结束后清理临时文件，不修改 Harness 的默认模型；Claude Code 和 Codex 使用各自的模型参数。
 

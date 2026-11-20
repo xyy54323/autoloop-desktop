@@ -19,7 +19,7 @@ async function availablePort() {
   return String(port);
 }
 
-export async function startInstalledRuntime(desk) {
+export async function startInstalledRuntime(desk, previousHome) {
   const cli = path.join(desk.root, "bin", "agent-autoloop.ts");
   const revision = path.join(desk.root, "autoloop-commit.txt");
   const env = { ...process.env, AGENT_AUTOLOOP_HOME: desk.home };
@@ -42,8 +42,18 @@ export async function startInstalledRuntime(desk) {
     config = JSON.parse(await readFile(configFile, "utf8"));
   }
   if (!loopback.test(config.hub?.listen || "")) return;
-  const ready = () => desk.request("/v1/state").then(() => true, () => false);
+  await desk.platform.relocateBridge(previousHome);
+  const responds = () => desk.request("/v1/state").then(() => true, () => false);
+  const ready = async () => {
+    try {
+      const pid = Number(await readFile(path.join(desk.home, "up.pid"), "utf8"));
+      if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+      process.kill(pid, 0);
+    } catch { return false; }
+    return responds();
+  };
   if (!await ready()) {
+    if (await responds()) throw new Error("该端口上仍在运行旧调度服务。请停止旧服务后重试。");
     const logs = path.join(desk.home, "logs");
     await mkdir(logs, { recursive: true, mode: 0o700 });
     const output = await open(path.join(logs, "desktop-scheduler.log"), "a", 0o600);
@@ -64,5 +74,4 @@ export async function startInstalledRuntime(desk) {
       await delay(250);
     }
   }
-  await desk.platform.relocateBridge();
 }

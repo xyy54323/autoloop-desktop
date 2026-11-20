@@ -11,6 +11,7 @@ const {
   Tray,
 } = require("electron");
 const path = require("node:path");
+const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
 
 app.setName("Autoloop");
@@ -22,8 +23,25 @@ let quitting = false;
 const backgroundFlag = "--autoloop-background";
 const html = path.join(__dirname, "../dist/index.html");
 const pageUrl = pathToFileURL(html).href;
-const home = process.env.AUTOLOOP_DESK_HOME;
-if (home) app.setPath("userData", path.join(home, "desktop-data"));
+const installed = app.isPackaged && process.platform === "win32";
+const home = installed ? path.join(path.dirname(process.execPath), "Data") : process.env.AUTOLOOP_DESK_HOME;
+let previousHome, startupError;
+try {
+  if (installed) {
+    const marker = JSON.parse(fs.readFileSync(path.join(home, ".autoloop-install-data"), "utf8"));
+    previousHome = marker.previousHome || undefined;
+    const temp = path.join(home, "temp");
+    fs.mkdirSync(temp, { recursive: true });
+    app.setPath("temp", temp);
+    process.env.TMP = process.env.TEMP = temp;
+  }
+  if (home) {
+    const profile = path.join(home, "desktop-data");
+    fs.mkdirSync(profile, { recursive: true });
+    app.setPath("userData", profile);
+    app.setPath("sessionData", profile);
+  }
+} catch (error) { startupError = error; }
 
 function showWindow() {
   if (!window || window.isDestroyed()) return;
@@ -44,7 +62,10 @@ function backgroundSettings({ openAtLogin } = {}) {
   return { supported: true, openAtLogin: login.openAtLogin && login.executableWillLaunchAtLogin };
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
+if (startupError) {
+  dialog.showErrorBox("Autoloop 启动失败", `无法使用安装目录下的数据。请重新运行安装程序。\n${startupError.message}`);
+  app.exit(1);
+} else if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", (_event, argv) => {
     if (!argv.includes(backgroundFlag)) showWindow();
@@ -66,7 +87,7 @@ else {
       });
       if (app.isPackaged) {
         const { startInstalledRuntime } = await import("../backend/installed-runtime.mjs");
-        await startInstalledRuntime(service);
+        await startInstalledRuntime(service, previousHome);
       } else {
         await service.platform.relocateBridge().catch(error => {
           if (error.code !== "ENOENT") console.error("无法更新本机工作流入口", error.message);

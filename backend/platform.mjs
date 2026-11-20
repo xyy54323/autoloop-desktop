@@ -382,13 +382,13 @@ export class Platform {
       ...(access ? ["--workspace-access", access] : [])];
     return { name: workflowId === "auto" ? "工作流调度器" : "LangGraph 工作流", use: "desk-flow", worker, access: "read", timeout: 180, command };
   }
-  async relocateBridge() {
+  async relocateBridge(previousHome = this.desk.home) {
     const { rules, revision } = await this.desk.configuration();
     const prefix = this.bridgeAgent("auto", "", "").command.slice(0, 8);
     const managed = Object.entries(rules.agents).filter(([id, agent]) => {
       const command = agent.command;
       return (id.startsWith("desk-task-") || id.startsWith("desk-followup-")) && agent.use === "desk-flow" &&
-        command?.[2] === "--home" && command[3] === this.desk.home &&
+        command?.[2] === "--home" && [this.desk.home, previousHome].includes(command[3]) &&
         command[4] === "--core" && command[6] === "--python" && command[8] === "--workflow" &&
         prefix.some((value, index) => value !== command[index]);
     });
