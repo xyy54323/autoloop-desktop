@@ -18,6 +18,8 @@ import { followupSource, followupType } from "../shared/task-identity.mjs";
 import { followupFile, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
+import { workflowGroup } from "../shared/workflow-library.mjs";
+import { workflowFailure } from "../shared/workflow-retry.mjs";
 import { translationWorkflow } from "../scripts/paper-translate/install.mjs";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -166,6 +168,76 @@ console.log(JSON.stringify({type:'final',text:'测试处理结果',reason:{kind:
   };
   return { home, workflow, agent, settings, save, options, events, invoke };
 }
+test("workflow modules preserve folders and published versions, isolate State and resume an internal failed step", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const desk = new DeskService({ home: f.home, root: core, node: process.execPath });
+  const previousRun = process.env.AGENT_AUTOLOOP_RUN;
+  t.after(() => {
+    if (previousRun === undefined) delete process.env.AGENT_AUTOLOOP_RUN;
+    else process.env.AGENT_AUTOLOOP_RUN = previousRun;
+  });
+  const field = name => ({ name, type: "string", default: "", reducer: "replace" });
+  const sequence = ids => ids.slice(1).map((target, index) => ({ id: String(index), source: ids[index], target }));
+  const source = createWorkflow("", "code");
+  source.name = "提取";
+  source.modulePorts = { inputs: ["input"], outputs: ["output"] };
+  source.fields.push(field("internal"));
+  source.nodes[0].code = 'return {"output": state["input"].strip() + "-第一版", "internal": "私有"}';
+  const review = createWorkflow("", "approval");
+  review.name = "人工检查";
+  review.modulePorts = { inputs: ["input"], outputs: ["output"] };
+  review.nodes[0] = { id: "process", name: "准备审核", type: "python", code: 'from pathlib import Path\np = Path("module-start.txt")\np.write_text((p.read_text() if p.exists() else "") + "x")\nreturn {"output": state["input"]}' };
+  review.nodes.push({ id: "finish", name: "模块内失败步骤", type: "python", code: 'from pathlib import Path\nif not Path("ready.txt").exists():\n    raise RuntimeError("模块内等待依赖")\nreturn {"output": state["output"] + " · " + state["approval_comments"]["approve"]}' });
+  review.edges = sequence(["__start__", "process", "approve", "finish", "__end__"]);
+
+  const first = (await desk.platform.saveWorkflow({ workflow: source, publish: true })).workflows.find(item => item.id === source.id).published;
+  const second = (await desk.platform.saveWorkflow({ workflow: review, publish: true })).workflows.find(item => item.id === review.id).published;
+  const grouped = await desk.organizeWorkflows({ action: "create", group: "basic", name: "论文" });
+  const folder = grouped.workflowFolders[0];
+  await desk.organizeWorkflows({ action: "move", id: source.id, folderId: folder.id });
+  await assert.rejects(desk.organizeWorkflows({ action: "delete", id: folder.id }), /移出/);
+  const parent = f.workflow;
+  parent.fields.push(field("prepared"));
+  const call = (id, child, input, output) => ({ id, name: child.name, type: "module", moduleId: child.id,
+    moduleVersion: child.publishedAt, inputs: { input }, outputs: { output } });
+  parent.nodes = [call("extract", first, "input", "prepared"), call("review", second, "prepared", "output")];
+  parent.edges = sequence(["__start__", "extract", "review", "__end__"]);
+  assert.equal(workflowGroup(source), "basic");
+  assert.equal(workflowGroup(parent), "module");
+  await desk.platform.saveWorkflow({ workflow: parent, publish: true });
+  source.nodes[0].code = 'return {"output": "新版"}';
+  const newer = await desk.platform.saveWorkflow({ workflow: source });
+  assert.equal(newer.workflows.find(item => item.id === source.id).folderId, folder.id);
+  assert.notEqual(newer.workflows.find(item => item.id === source.id).published.publishedAt, first.publishedAt);
+  await assert.rejects(desk.platform.deleteWorkflow({ id: source.id }), /模块引用/);
+  const parentAgain = (await desk.platform.saveWorkflow({ workflow: parent, publish: true })).workflows.find(item => item.id === parent.id).published;
+  assert.equal(parentAgain.modules.extract.publishedAt, first.publishedAt);
+
+  process.env.AGENT_AUTOLOOP_RUN = "80";
+  await f.invoke({ session: "module-attempt" });
+  const waiting = await desk.platform.runRecord("module-attempt");
+  assert.equal(waiting.status, "waiting");
+  assert.equal(waiting.interrupt.node, "review/approve");
+  assert.equal(waiting.state.prepared, "中文输入-第一版");
+  assert.equal(waiting.state.internal, undefined);
+  const answer = path.join(f.home, "module-answer.json");
+  await writeFile(answer, JSON.stringify({ answers: [{ about: workflowApprovalIdentity(waiting.id, waiting.interrupt.id).about, choice: 0, text: "审核意见" }] }));
+  await f.invoke({ session: "module-attempt", context: answer });
+  const failed = await desk.platform.runRecord("module-attempt");
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.nodes["review/finish"].status, "failed");
+  assert.deepEqual(workflowFailure(failed, true).nodes, ["模块内失败步骤"]);
+  assert.deepEqual(await desk.taskFollowups.enqueueRetry({ runId: failed.id }), { queued: true });
+  const [queued] = await readdir(path.join(f.home, "desk", "task-followups"));
+  const retry = await desk.taskFollowups.read(queued.slice(0, -5));
+  const context = path.join(f.home, "module-retry-context.json");
+  await writeFile(context, JSON.stringify({ events: [{ source: followupSource, type: followupType(retry.workspaceId), subject: retry.id, detail: retry.id }] }));
+  await writeFile(path.join(f.home, "ready.txt"), "ready");
+  process.env.AGENT_AUTOLOOP_RUN = "81";
+  const result = await f.invoke({ session: "module-retry", context });
+  assert.equal(result.text, "中文输入-第一版 · 审核意见", result.error);
+  assert.equal(await readFile(path.join(f.home, "module-start.txt"), "utf8"), "x");
+});
 test("paper translation runs five visible Agent branches and joins their results once", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const recipe = path.join(f.home, "translation.py");

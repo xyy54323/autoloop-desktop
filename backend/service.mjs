@@ -596,6 +596,7 @@ export class DeskService {
   saveRouter(input) { return this.platform.saveRouter(input); }
   saveTool(input) { return this.platform.saveTool(input); }
   renameWorkflow(input) { return this.platform.renameWorkflow(input); }
+  organizeWorkflows(input) { return this.platform.organizeWorkflows(input); }
   setWorkflowEnabled(input) { return this.platform.setWorkflowEnabled(input); }
   saveWorkflow(input) { return this.platform.saveWorkflow(input); }
   deleteWorkflow(input) { return this.platform.deleteWorkflow(input); }

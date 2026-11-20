@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { executeAgent } from "./agent-call.mjs";
 import { approvalCommentsName, validateWorkflow, generateWorkflowCode, withApprovalComments } from "../shared/workflows.mjs";
+import { usesWorkflowSharedContext } from "../shared/workflow-modules.mjs";
 import { externalEvents } from "../shared/task-events.mjs";
 import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
@@ -209,7 +210,7 @@ export async function runFlow(options, hooks = {}) {
     }
     if (run.filterAgentContext) {
       request.filterAgentContext = true;
-      if (run.workflow.nodes.some(node => node.type === "agent" && node.readSharedContext === true)) {
+      if (usesWorkflowSharedContext(run.workflow)) {
         request.sharedContext = {
           userMessage: run.input || run.initialState.input,
           file: run.testId ? null : path.join(options.home, "desk", "workflow-context.sqlite"),

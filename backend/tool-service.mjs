@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { toolEnabled } from "../shared/tools.mjs";
+import { workflowNodeAtPath } from "../shared/workflow-modules.mjs";
 import { screenshotCommand } from "./desktop-capture.mjs";
 import { progressLine } from "./tool-progress.mjs";
 
@@ -37,8 +38,8 @@ async function saveScreenshot(run, bytes) {
 export async function invokeNodeTool(desk, capture, { runId, nodeId, tool }) {
   const [settings, run] = await Promise.all([desk.platform.read(), desk.platform.runRecord(runId)]);
   if (!toolEnabled(settings, tool)) throw new Error("该工具已停用或不可用。");
-  const node = run.workflow?.nodes.find(entry => entry.id === nodeId && entry.type === "agent");
-  if (run.status !== "running" || !node?.tools?.includes(tool) || !run.activeNodes?.includes(nodeId))
+  const node = workflowNodeAtPath(run.workflow, nodeId);
+  if (run.status !== "running" || node?.type !== "agent" || !node.tools?.includes(tool) || !run.activeNodes?.includes(nodeId))
     throw new Error("当前节点没有这项工具的调用权限。");
   if (tool === "task_progress") return { text: progressLine({ run, number: run.originAutoloopRun ?? run.autoloopRun }) };
   const request = run.events?.find(event => typeof event.userRequest === "string")?.userRequest ?? run.input;

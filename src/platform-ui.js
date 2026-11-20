@@ -9,6 +9,8 @@ import { bindWheelZoom } from "./canvas-zoom.js";
 import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
+import { workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
+import { moduleFields, resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { confirmAction } from "./dialog.js";
 import { renderRunRow } from "./run-row.js";
@@ -32,9 +34,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let activeRun = null, runDetail = null, loading = false, readEpoch = 0, deleting = false;
   let monitorEpoch = 0;
   let monitoring = false, autoFollow = true, awaitedNative = null, watchLoading = false, checkpointData = { checkpoints: [] }, checkpointSelected = null, checkpointError = "";
+  let runModulePath = [];
   let workflowActionBusy = false;
   let pendingWorkflowToggle = null;
   let sidebarRename = null, renamePending = Promise.resolve(), sidebarSignature = "", sidebarNode = null;
+  let closedFolders = new Set();
+  try { closedFolders = new Set(JSON.parse(localStorage.getItem("autoloop.closed-workflow-folders") || "[]")); } catch {}
   const localKey = "autoloop.workflow-drafts.v2";
   let workflowDrafts = {};
   try {
@@ -74,6 +79,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   async function act(work) { try { return await work(); } catch (error) { status(error.message, true); toast(error.message, true); } }
   function disposeEditor() { codeEditor?.destroy(); codeEditor = null; }
   function entry() { return data?.workflows.find(item => item.id === selectedId); }
+  function resolvedDraft() {
+    const current = entry();
+    return resolveWorkflowModules(workflow, data?.workflows || [], { ...current?.published?.modules, ...current?.draftModules });
+  }
   async function load() { data = await call("getPlatform"); return data; }
   async function flush({ allowDraft = false, force = false } = {}) {
     if (sidebarRename) sidebarRename.commit();
@@ -196,6 +205,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if (dirty) { remember(); if (autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650); }
     editUndo.bind(workflow);
     monitorEpoch++;
+    runModulePath = [];
     selectedNodes.clear(); drag = null; marquee = null; linking = null;
     tab = "graph"; selected = null; drawer = null; activeRun = null; runDetail = null; monitoring = false; autoFollow = true; awaitedNative = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = "";
     renderWorkflow(); sidebar("workflows"); await syncRun();
@@ -208,6 +218,76 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     data = await call("saveWorkflow", { revision: data.revision, workflow: created });
     await selectWorkflow(created.id);
   }
+  function workflowTree(query) {
+    const folders = data?.workflowFolders || [];
+    const items = data?.workflows || [];
+    function branch(group, id, label, parentId) {
+      const contents = folders.filter(folder => folder.group === group && folder.parentId === parentId)
+        .map(folder => branch(group, folder.id, folder.name, folder.id)).join("") +
+        items.filter(item => workflowGroup(item.draft) === group && (item.folderId || "") === parentId)
+          .filter(item => [item.draft.name, workflowGroups[group], workflowFolderPath(folders, item.folderId)].some(name => name.toLowerCase().includes(query)))
+          .map(item => `<div class="sidebar-flow-row ${selectedId === item.id ? "selected" : ""}" data-flow-row="${e(item.id)}"><button class="list-item ${selectedId === item.id ? "selected" : ""}" data-flow="${e(item.id)}">${icon("workflow")}<span class="item-title">${e(item.draft.name)}</span></button><button class="sidebar-more" data-flow-menu="${e(item.id)}" aria-label="${e(item.draft.name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" ${workflowActionBusy || deleting ? "disabled" : ""}>⋯</button></div>`).join("");
+      if (query && !contents && !label.toLowerCase().includes(query)) return "";
+      const expand = Boolean(query) || !closedFolders.has(id);
+      return `<section class="workflow-library-folder">
+        <div class="workflow-folder-row"><button class="list-item" data-folder-toggle="${e(id)}" aria-expanded="${expand}">${icon("chevron")}${icon("folder")}<span class="item-title">${e(label)}</span></button><button class="sidebar-more" data-folder-menu="${e(id)}" aria-label="${e(label)}的文件夹操作" aria-haspopup="menu" aria-expanded="false">⋯</button></div>
+        <div class="workflow-folder-items" ${expand ? "" : "hidden"}>${contents}</div>
+      </section>`;
+    }
+    return Object.entries(workflowGroups).map(([group, label]) => branch(group, group, label, "")).join("") ||
+      '<div class="list-placeholder">没有匹配项</div>';
+  }
+  async function organize(input) {
+    await saving;
+    const fresh = await call("getPlatform");
+    data = await call("organizeWorkflows", { revision: fresh.revision, ...input });
+    sidebar("workflows");
+  }
+  function folderForm(title, label, field) {
+    return new Promise(resolve => {
+      const dialog = document.createElement("dialog");
+      dialog.className = "app-confirm";
+      dialog.setAttribute("aria-label", title);
+      dialog.innerHTML = `<form method="dialog"><div class="confirm-heading"><h2>${e(title)}</h2></div><div class="form-field"><label for="organize-value">${e(label)}</label>${field}</div><div class="confirm-actions"><button class="button" value="cancel" formnovalidate>取消</button><button class="button primary" value="save">保存</button></div></form>`;
+      dialog.addEventListener("close", () => {
+        const value = dialog.returnValue === "save" ? dialog.querySelector("#organize-value").value : null;
+        dialog.remove();
+        resolve(value);
+      }, { once: true });
+      document.body.append(dialog);
+      dialog.showModal();
+    });
+  }
+  async function editFolder(action, group, folder) {
+    const name = await folderForm(action === "rename" ? "重命名文件夹" : "新建文件夹", "文件夹名称",
+      `<input id="organize-value" maxlength="60" value="${e(action === "rename" ? folder.name : "")}" required autofocus>`);
+    if (name !== null) await organize({ action, group, ...(action === "rename" ? { id: folder.id } : { parentId: folder?.id }), name });
+  }
+  function showFolderMenu(button) {
+    const id = button.dataset.folderMenu;
+    const folder = data?.workflowFolders?.find(item => item.id === id);
+    const group = folder?.group || id;
+    openContextMenu({ anchor: () => $("#item-list").querySelector(`[data-folder-menu="${CSS.escape(id)}"]`), label: "文件夹操作", items: [
+      { id: "create-folder", label: "新建文件夹", action: () => editFolder("create", group, folder) },
+      ...(folder ? [
+        { id: "rename-folder", label: "重命名文件夹", action: () => editFolder("rename", group, folder) },
+        { id: "delete-folder", label: "删除空文件夹", danger: true, action: () => organize({ action: "delete", id }) },
+      ] : []),
+    ], onError: error => toast(error.message, true) });
+  }
+  async function moveWorkflow(item) {
+    const group = workflowGroup(item.draft);
+    const folders = data.workflowFolders || [];
+    const options = folders.filter(folder => folder.group === group).map(folder => `<option value="${e(folder.id)}" ${item.folderId === folder.id ? "selected" : ""}>${e(workflowFolderPath(folders, folder.id))}</option>`).join("");
+    const folderId = await folderForm("移动工作流", "目标文件夹", `<select id="organize-value" autofocus><option value="">${workflowGroups[group]}</option>${options}</select>`);
+    if (folderId === null) return;
+    await organize({ action: "move", id: item.id, folderId });
+    let folder = folders.find(entry => entry.id === folderId);
+    while (folder) { closedFolders.delete(folder.id); folder = folders.find(entry => entry.id === folder.parentId); }
+    closedFolders.delete(group);
+    localStorage.setItem("autoloop.closed-workflow-folders", JSON.stringify([...closedFolders]));
+    sidebar("workflows");
+  }
   function sidebar(view) {
     if (getView() !== view || !knownViews.includes(view)) return false;
     $("#list-label").textContent = view === "workflows" ? "工作流列表" : ["agents", "scheduler"].includes(view) ? "本机 Agent" : "";
@@ -218,10 +298,18 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if (view === "workflows") {
       const list = $("#item-list");
       if (sidebarRename && list.contains(sidebarRename.input)) return true;
-      const signature = JSON.stringify([selectedId, query, workflowActionBusy, deleting, (data?.workflows || []).map(item => [item.id, item.draft.name, isWorkflowEnabled(item)])]);
+      const signature = JSON.stringify([selectedId, query, workflowActionBusy, deleting, [...closedFolders], data?.workflowFolders, (data?.workflows || []).map(item => [item.id, item.draft.name, item.folderId, workflowGroup(item.draft), isWorkflowEnabled(item)])]);
       if (signature === sidebarSignature && list.firstChild === sidebarNode) return true;
-      list.innerHTML = (data?.workflows || []).filter(item => item.draft.name.toLowerCase().includes(query)).map(item => `<div class="sidebar-flow-row ${selectedId === item.id ? "selected" : ""}" data-flow-row="${e(item.id)}"><button class="list-item ${selectedId === item.id ? "selected" : ""}" data-flow="${e(item.id)}">${icon("workflow")}<span class="item-title">${e(item.draft.name)}</span></button><button class="sidebar-more" data-flow-menu="${e(item.id)}" aria-label="${e(item.draft.name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" ${workflowActionBusy || deleting ? "disabled" : ""}>⋯</button></div>`).join("") || '<div class="list-placeholder">尚未创建工作流</div>';
+      list.innerHTML = workflowTree(query);
       sidebarSignature = signature; sidebarNode = list.firstChild;
+      list.querySelectorAll("[data-folder-toggle]").forEach(button => button.onclick = () => {
+        const id = button.dataset.folderToggle;
+        if (closedFolders.has(id)) closedFolders.delete(id); else closedFolders.add(id);
+        localStorage.setItem("autoloop.closed-workflow-folders", JSON.stringify([...closedFolders]));
+        sidebar("workflows");
+        list.querySelector(`[data-folder-toggle="${CSS.escape(id)}"]`)?.focus();
+      });
+      list.querySelectorAll("[data-folder-menu]").forEach(button => button.onclick = () => showFolderMenu(button));
       list.querySelectorAll("[data-flow]").forEach(button => button.onclick = () => { closeContextMenu(); act(() => selectWorkflow(button.dataset.flow)); });
       list.querySelectorAll("[data-flow-menu]").forEach(button => button.onclick = () => showWorkflowMenu(button.dataset.flowMenu));
       list.querySelectorAll("[data-flow-row]").forEach(row => {
@@ -435,6 +523,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       items: [
         { id: "rename", label: "重命名", action: () => renameFromSidebar(id) },
         { id: "toggle", label: isWorkflowEnabled(item) ? "关闭" : "启用", action: () => switchWorkflow(id, !isWorkflowEnabled(item)) },
+        { id: "move-workflow", label: "移动到文件夹", action: () => moveWorkflow(item) },
         { id: "delete", label: "删除", danger: true, action: () => removeWorkflow(id) },
       ], onError: error => toast(error.message, true),
     });
@@ -489,8 +578,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function hasWorkflowChanges(item) {
     if (!item.published) return false;
-    const { publishedAt, ...published } = item.published;
-    return JSON.stringify(published) !== JSON.stringify(item.draft);
+    const { publishedAt, modules, ...published } = item.published;
+    return JSON.stringify(published) !== JSON.stringify(item.draft.modulePorts ? withApprovalComments(item.draft) : item.draft);
   }
   async function switchWorkflow(id, enabled) {
     if (workflowActionBusy || deleting) return;
@@ -555,7 +644,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const box = $("#flow-issues"); if (!box || !workflow) return;
     const current = entry();
     const savedErrors = current && JSON.stringify(current.draft) === JSON.stringify(workflow) ? current.errors || [] : [];
-    const errors = monitoring ? [] : [...new Set([...validateWorkflow(workflow, data.agents), ...savedErrors])];
+    const errors = monitoring ? [] : [...new Set([...validateWorkflow(resolvedDraft(), data.agents), ...savedErrors])];
     box.hidden = !errors.length;
     box.innerHTML = `<details><summary>${errors.length} 项${isWorkflowEnabled(current) ? "需要完善，当前修改未生效" : "需要完善后才能启用"}</summary>${errors.map(error => `<div>${e(error)}</div>`).join("")}</details>`;
   }
@@ -587,7 +676,23 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
 
   const runNames = { routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "失败", cancelled: "已停止" };
-  const graphWorkflow = () => monitoring ? runDetail?.workflow : workflow;
+  function graphWorkflow() {
+    if (!monitoring) return workflow;
+    return runModulePath.reduce((graph, id) => graph?.modules?.[id], runDetail?.workflow);
+  }
+  const tracePath = id => [...runModulePath, id].join("/");
+  function enterModule(id) {
+    if (monitoring) {
+      if (!graphWorkflow()?.modules?.[id]) return;
+      runModulePath.push(id);
+      selected = null;
+      drawer = null;
+      renderWorkflow();
+    } else {
+      const node = workflow.nodes.find(node => node.id === id && node.type === "module");
+      if (node?.moduleId) void act(() => selectWorkflow(node.moduleId));
+    }
+  }
   const renderState = createStateView(e, id => data?.agents.find(agent => agent.id === id)?.name);
   const stateMarkup = (value, options = {}) => renderState(value, { fields: graphWorkflow()?.fields || [], ...options });
   function updateMarkup(element, html) {
@@ -605,10 +710,15 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#watch-run").onchange = event => act(() => chooseRun(event.target.value));
     if ($("#watch-state")) $("#watch-state").onclick = () => { drawer = { type: "run-detail" }; renderDrawer(); };
     if ($("#watch-checkpoints")) $("#watch-checkpoints").onclick = () => { tab = "checkpoints"; drawer = null; renderWorkflow(); };
+    if (runModulePath.length) {
+      bar.insertAdjacentHTML("beforeend", `<button type="button" class="button subtle" id="watch-module-back">${icon("arrow")}返回上层</button><span class="small-note">${e(graphWorkflow()?.name || "")}</span>`);
+      $("#watch-module-back").onclick = () => { runModulePath.pop(); selected = null; drawer = null; renderWorkflow(); };
+    }
   }
   async function chooseRun(id) {
     const epoch = ++monitorEpoch;
     if (id === "pending") return;
+    runModulePath = [];
     selectedNodes.clear(); selected = null;
     autoFollow = false; awaitedNative = null; checkpointSelected = null; checkpointData = { checkpoints: [] }; checkpointError = ""; drawer = null;
     if (!id) { monitoring = false; activeRun = null; runDetail = null; renderWorkflow(); return; }
@@ -627,14 +737,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const detail = await call("workflowRun", { id: candidate });
       if (getView() !== "workflows" || requested !== selectedId || epoch !== monitorEpoch) return;
       const switched = !monitoring || activeRun !== candidate || !runDetail?.workflow !== !detail.workflow;
-      if (switched) { selectedNodes.clear(); selected = null; }
+      if (switched) { selectedNodes.clear(); selected = null; runModulePath = []; }
       if (activeRun !== candidate) { checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = ""; }
       activeRun = candidate; runDetail = detail; monitoring = true; awaitedNative = null;
       if (switched && ["graph", "state"].includes(tab)) { drawer = null; renderWorkflow(); }
     } finally { watchLoading = false; }
   }
   function nodeDetailMarkup(id) {
-    const value = runVisuals(runDetail).nodes.get(id);
+    const value = runVisuals(runDetail).nodes.get(tracePath(id));
     if (!value) return '<p class="small-note">尚未执行</p>';
     return `<p>${e(({ running: "运行中", completed: "已完成", waiting: "等待确认", failed: "失败", stopped: "已停止" })[value.status] || value.status)}${value.durationMs !== undefined ? ` · ${e(value.durationMs)} ms` : ""}</p>${value.error ? `<p class="error">${e(value.error)}</p>` : ""}${stateMarkup(value.input, { title: "输入", key: "node-input" })}${stateMarkup(value.output, { title: "输出更新", key: "node-output" })}`;
   }
@@ -758,6 +868,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     canvas.onlostpointercapture = () => { if (drag || marquee || linking) cancelGesture(); };
     canvas.onkeydown = event => { if (event.key === "Escape") { event.preventDefault(); cancelGesture(); } };
     canvas.onclick = event => { if (monitoring) { const node = event.target.closest("[data-node]"); if (node) selectNode(node.dataset.node); return; } const edge = event.target.closest("[data-edge]"); if (edge) { selectedNodes.clear(); selected = null; drawer = { type: "edge", edge: workflow.edges.find(item => item.id === edge.dataset.edge) }; renderDrawer(); drawGraph(); } const from = event.target.closest("[data-out]"); if (from) connecting = from.dataset.out; const to = event.target.closest("[data-in]"); if (to && connecting) { workflow.edges.push({ id: crypto.randomUUID(), source: connecting, target: to.dataset.in }); connecting = null; change(); } };
+    canvas.ondblclick = event => { const node = event.target.closest("[data-node]"); if (node) enterModule(node.dataset.node); };
     drawGraph();
   }
   function selectionBox() { const x = Math.min(marquee.start.x, marquee.end.x), y = Math.min(marquee.start.y, marquee.end.y); return { x, y, width: Math.abs(marquee.end.x - marquee.start.x), height: Math.abs(marquee.end.y - marquee.start.y) }; }
@@ -778,9 +889,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const height = Math.max(500, ...nodes.map(node => node.y + node.height + 80), ...routes.map(route => route.bottom + 50)) - top;
     svg.setAttribute("viewBox", `${left} ${top} ${width} ${height}`); svg.style.width = `${width * zoom}px`; svg.style.height = `${height * zoom}px`; svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
     const visual = monitoring ? runVisuals(runDetail) : { nodes: new Map(), edges: new Set() };
-    const states = new Map([...visual.nodes].map(([id, value]) => [id, value.status]));
-    if (monitoring && visual.edges.size) states.set("__start__", "completed");
-    if (monitoring && runDetail?.status === "done") states.set("__end__", "completed");
+    const states = new Map(nodes.map(node => [node.id, visual.nodes.get(tracePath(node.id))?.status]));
+    if (monitoring && edges.some(edge => edge.source.id === "__start__" && visual.edges.has(`${tracePath("__start__")}:${tracePath(edge.target.id)}`))) states.set("__start__", "completed");
+    if (monitoring && (runModulePath.length ? visual.nodes.get(runModulePath.join("/"))?.status === "completed" : runDetail?.status === "done")) states.set("__end__", "completed");
     const conditionalSources = new Set(edges.filter(edge => edge.condition).map(edge => edge.source.id));
     const edgeMarkup = edges.map((edge, index) => {
       const { source, target } = edge;
@@ -790,7 +901,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         : conditionalSources.has(source.id) ? "否则" : "");
       const { d, labelX, labelY } = routes[index];
       const selectedClass = drawer?.edge?.id === edge.id ? "selected" : "";
-      const stateClass = visual.edges.has(`${source.id}:${target.id}`) ? (states.get(target.id) === "running" ? "running" : "traversed") : "";
+      const stateClass = visual.edges.has(`${tracePath(source.id)}:${tracePath(target.id)}`) ? (states.get(target.id) === "running" ? "running" : "traversed") : "";
       return `<g class="graph-edge ${selectedClass} ${stateClass}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" stroke-linejoin="round" marker-end="url(#flow-arrow)"/>${label ? `<text x="${labelX}" y="${labelY}" text-anchor="middle">${e(label)}</text>` : ""}</g>`;
     }).join("");
     const markup = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${edgeMarkup}${linking ? `<path class="edge-draft" d="M${nodes.find(node => node.id === linking.source).x + nodes.find(node => node.id === linking.source).width},${nodes.find(node => node.id === linking.source).y + nodes.find(node => node.id === linking.source).height / 2} L${linking.point.x},${linking.point.y}"/>` : ""}${nodes.map(node => `<g class="graph-node ${node.system ? "system" : ""} ${(monitoring ? selected === node.id : selectedNodes.has(node.id)) ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(node.name.length > 14 ? node.name.slice(0, 13) + "…" : node.name)}</text>${node.system ? "" : `<text class="node-type" x="16" y="58">${e(NODE_TYPES[node.type])}${node.type === "agent" ? ` · ${e(data.agents.find(agent => agent.id === node.agentId)?.name || "未选择")}` : ""}</text>`}${node.id !== "__start__" ? `<circle class="node-handle" data-in="${e(node.id)}" cx="0" cy="${node.height / 2}" r="6"/>` : ""}${node.id !== "__end__" ? `<circle class="node-handle" data-out="${e(node.id)}" cx="${node.width}" cy="${node.height / 2}" r="6"/>` : ""}</g>`).join("")}`;
@@ -828,7 +939,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     disposeEditor(); const panel = $("#flow-drawer"); if (!panel) return;
     panel.hidden = !drawer; if (!drawer) return;
     let title = "流程设置", body = "";
-    if (drawer.type === "run-node") { title = runDetail?.workflow?.nodes.find(node => node.id === drawer.id)?.name || drawer.id; body = `<div id="live-node-detail">${nodeDetailMarkup(drawer.id)}</div>`; }
+    if (drawer.type === "run-node") { title = graphWorkflow()?.nodes.find(node => node.id === drawer.id)?.name || drawer.id; body = `${graphWorkflow()?.modules?.[drawer.id] ? '<button type="button" class="button" id="open-run-module">查看内部流程</button>' : ""}<div id="live-node-detail">${nodeDetailMarkup(drawer.id)}</div>`; }
     else if (drawer.type === "node") {
       const node = workflow.nodes.find(node => node.id === drawer.id); if (!node) { drawer = null; panel.hidden = true; return; }
       title = node.name;
@@ -848,18 +959,85 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     panel.innerHTML = `<div class="drawer-resizer" role="separator" aria-label="调整侧栏宽度"></div><div class="drawer-heading"><strong>${e(title)}</strong><button class="icon-button" id="close-flow-drawer" aria-label="关闭设置">×</button></div><div class="drawer-body">${body}</div>`;
     $("#close-flow-drawer").onclick = () => { drawer = null; selected = null; renderDrawer(); drawGraph(); };
     const resizer = panel.querySelector(".drawer-resizer"); resizer.onpointerdown = event => { resizer.setPointerCapture(event.pointerId); const start = event.clientX, width = panel.getBoundingClientRect().width; resizer.onpointermove = move => { panel.style.width = `${Math.max(300, Math.min($("#content").clientWidth * .75, width + start - move.clientX))}px`; }; resizer.onpointerup = () => { resizer.onpointermove = null; }; };
+    if ($("#open-run-module")) $("#open-run-module").onclick = () => enterModule(drawer.id);
     bindDrawer();
   }
   function makeEditor(parent, source, editable, onChange) {
     codeEditor = new EditorView({ parent, state: EditorState.create({ doc: source, extensions: [python(), history(), lineNumbers(), syntaxHighlighting(defaultHighlightStyle), keymap.of([...defaultKeymap, ...historyKeymap]), EditorState.readOnly.of(!editable), EditorView.editable.of(editable), EditorView.lineWrapping, EditorView.theme({ "&": { fontSize: "14px" }, ".cm-content": { fontFamily: 'Consolas, "Microsoft YaHei", monospace' } }), EditorView.updateListener.of(update => { if (update.docChanged) onChange?.(update.state.doc.toString()); })] }) });
+  }
+  function bindModulePorts() {
+    const ports = workflow.modulePorts;
+    const fields = moduleFields(workflow);
+    const options = direction => fields.map(field => `<label><input type="checkbox" data-module-port="${direction}" value="${e(field.name)}" ${ports[direction].includes(field.name) ? "checked" : ""}>${e(field.name)} · ${e(FIELD_TYPES[field.type])}</label>`).join("");
+    $("#workflow-limit").parentElement.insertAdjacentHTML("afterend", `<div class="form-field">
+      <label class="checkbox-label"><input id="workflow-module-ports" type="checkbox" ${ports ? "checked" : ""}>允许其他工作流调用</label>
+      ${ports ? `<fieldset class="tool-assignment"><legend>模块输入</legend><div class="field-checks">${options("inputs")}</div></fieldset><fieldset class="tool-assignment"><legend>模块输出</legend><div class="field-checks">${options("outputs")}</div></fieldset>` : ""}
+    </div>`);
+    $("#workflow-module-ports").onchange = event => {
+      if (event.target.checked) workflow.modulePorts = { inputs: fields.filter(field => field.name === "input").map(field => field.name), outputs: fields.filter(field => field.name === "output").map(field => field.name) };
+      else delete workflow.modulePorts;
+      change(); renderDrawer();
+    };
+    $("#flow-drawer").querySelectorAll("[data-module-port]").forEach(input => input.onchange = () => {
+      const direction = input.dataset.modulePort;
+      workflow.modulePorts[direction] = [...$("#flow-drawer").querySelectorAll(`[data-module-port="${direction}"]:checked`)].map(field => field.value);
+      change();
+    });
+  }
+  function bindModuleNode(node) {
+    const candidates = data.workflows.filter(item => item.id !== workflow.id && item.published?.modulePorts && item.published.publishedAt);
+    const folders = data.workflowFolders || [];
+    const target = resolvedDraft().modules?.[node.id];
+    const latest = candidates.find(item => item.id === node.moduleId)?.published;
+    const options = candidates.map(item => {
+      const name = [workflowFolderPath(folders, item.folderId), item.draft.name].filter(Boolean).join(" / ");
+      return `<option value="${e(item.id)}" ${node.moduleId === item.id ? "selected" : ""}>${e(name)}</option>`;
+    }).join("");
+    const mappings = (direction, title) => (target?.modulePorts[direction] || []).map(port => {
+      const field = target.fields.find(field => field.name === port);
+      const available = moduleFields(workflow).filter(option => option.type === field.type);
+      return `<div class="form-field"><label>${e(title)} · ${e(port)}</label><select data-module-map="${direction}" data-module-field="${e(port)}" aria-label="${e(title)} ${e(port)}"><option value="">请选择 State 字段</option>${available.map(option => `<option value="${e(option.name)}" ${node[direction]?.[port] === option.name ? "selected" : ""}>${e(option.name)}</option>`).join("")}</select></div>`;
+    }).join("");
+    $("#node-type").parentElement.insertAdjacentHTML("afterend", `<div class="form-field"><label for="node-module">调用工作流</label>
+      <select id="node-module"><option value="">请选择已发布的工作流</option>${options}</select>
+      ${node.moduleId && !latest ? `<span class="small-note">${e(target?.name || "引用的工作流暂不可用")}</span>` : ""}
+    </div>
+    ${node.moduleId ? `<div class="module-actions"><button type="button" class="button subtle" id="open-module-editor">打开源工作流</button>${latest && node.moduleVersion !== latest.publishedAt ? '<button type="button" class="button" id="update-module-version">更新到已发布版本</button>' : ""}</div>` : ""}
+    ${mappings("inputs", "模块输入")}${mappings("outputs", "模块输出")}`);
+    function selectModule(child, keepName = false) {
+      if (!child) {
+        delete node.moduleId; delete node.moduleVersion; delete node.inputs; delete node.outputs;
+      } else {
+        node.moduleId = child.id;
+        node.moduleVersion = child.publishedAt;
+        if (!keepName) node.name = child.name;
+        for (const direction of ["inputs", "outputs"]) {
+          node[direction] = Object.fromEntries(child.modulePorts[direction].flatMap(port => {
+            const type = child.fields.find(field => field.name === port)?.type;
+            const parent = moduleFields(workflow).find(field => field.name === (keepName ? node[direction]?.[port] ?? port : port) && field.type === type);
+            return parent ? [[port, parent.name]] : [];
+          }));
+        }
+      }
+      change(); renderDrawer();
+    }
+    $("#node-module").onchange = event => selectModule(candidates.find(item => item.id === event.target.value)?.published);
+    if ($("#open-module-editor")) $("#open-module-editor").onclick = () => enterModule(node.id);
+    if ($("#update-module-version")) $("#update-module-version").onclick = () => selectModule(latest, true);
+    $("#flow-drawer").querySelectorAll("[data-module-map]").forEach(input => input.onchange = () => {
+      const direction = input.dataset.moduleMap;
+      node[direction] = { ...node[direction], [input.dataset.moduleField]: input.value };
+      change();
+    });
   }
   function bindDrawer() {
     if (drawer.type === "node") {
       const node = workflow.nodes.find(node => node.id === drawer.id);
       $("#node-config-tab").onclick = () => { drawer.code = false; renderDrawer(); };
       $("#node-code-tab").onclick = () => { drawer.code = true; renderDrawer(); };
-      if (drawer.code) { makeEditor($("#node-code-editor"), node.type === "python" ? node.code || "return {}" : nodeCode(node), node.type === "python", code => { node.code = code; change(); }); return; }
+      if (drawer.code) { makeEditor($("#node-code-editor"), node.type === "python" ? node.code || "return {}" : node.type === "module" ? generateWorkflowCode(resolvedDraft()) : nodeCode(node), node.type === "python", code => { node.code = code; change(); }); return; }
       $("#node-name").oninput = () => { node.name = $("#node-name").value; change(); };
+      if (node.type === "module") bindModuleNode(node);
       if (node.type === "agent") {
         const agentField = $("#node-agent").parentElement;
         const accessOptions = Object.entries({ read: "只读", ...workspaceAccessLabels }).map(([value, label]) =>
@@ -907,19 +1085,20 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const update = () => { const original = JSON.stringify([edge.source, edge.target, edge.condition]); edge.source = $("#edge-source").value; edge.target = $("#edge-target").value; if ($("#edge-conditional").checked) { let value = $("#edge-value")?.value ?? "true"; try { value = JSON.parse(value); } catch {} edge.condition = { field: $("#edge-field")?.value || workflow.fields[0]?.name, op: $("#edge-op")?.value || "eq", value }; } else delete edge.condition; if (JSON.stringify([edge.source, edge.target, edge.condition]) !== original) { delete edge.label; delete edge.feedback; } if (!drawer.fresh) change(); };
       $("#flow-drawer").querySelectorAll("input, select").forEach(input => input.oninput = () => { update(); if (["edge-conditional", "edge-op"].includes(input.id)) renderDrawer(); });
       $("#edge-action").onclick = () => { update(); if (drawer.fresh) workflow.edges.push(edge); else workflow.edges = workflow.edges.filter(item => item.id !== edge.id); drawer = null; change(); renderDrawer(); };
-    } else if (drawer.type === "source") makeEditor($("#full-code-editor"), monitoring ? runDetail?.source || "" : generateWorkflowCode(workflow), false);
+    } else if (drawer.type === "source") makeEditor($("#full-code-editor"), monitoring ? runDetail?.source || "" : generateWorkflowCode(resolvedDraft()), false);
     else if (drawer.type === "settings") {
       $("#workflow-description").oninput = () => { workflow.description = $("#workflow-description").value; change(); };
       $("#workflow-cwd").oninput = () => { workflow.cwd = $("#workflow-cwd").value; change(); };
       $("#workflow-limit").oninput = () => { workflow.recursionLimit = Number($("#workflow-limit").value); change(); };
       $("#workflow-folder").onclick = () => act(async () => { const folder = await call("pickFolder"); if (folder) { $("#workflow-cwd").value = workflow.cwd = folder; change(); } });
+      bindModulePorts();
     } else if (drawer.type === "run") {
       $("#flow-run-folder").onclick = () => act(async () => { const folder = await call("pickFolder"); if (folder) $("#flow-run-cwd").value = folder; });
       $("#start-flow-run").onclick = () => act(async () => {
         const initialState = {}; for (const input of $("#flow-drawer").querySelectorAll("[data-run-field]")) { const field = workflow.fields.find(field => field.name === input.dataset.runField); initialState[field.name] = field.type === "string" ? input.value : JSON.parse(input.value); }
         const cwd = $("#flow-run-cwd").value; await flush({ force: true });
         const result = await call("runWorkflow", { id: selectedId, test: true, cwd, input: typeof initialState.input === "string" && initialState.input || "运行此工作流", initialState });
-        monitorEpoch++; drawer = null; activeRun = null; runDetail = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = ""; awaitedNative = result.run; autoFollow = true; monitoring = true; tab = "graph"; renderWorkflow(); await nativeRefresh(); await syncRun(); toast(`测试已排队，第 ${result.run} 轮`);
+        monitorEpoch++; drawer = null; activeRun = null; runDetail = null; runModulePath = []; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = ""; awaitedNative = result.run; autoFollow = true; monitoring = true; tab = "graph"; renderWorkflow(); await nativeRefresh(); await syncRun(); toast(`测试已排队，第 ${result.run} 轮`);
       });
     }
   }
@@ -954,7 +1133,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   async function removeRunHistory(result) {
     readEpoch++;
     const requestedId = selectedId;
-    monitorEpoch++; activeRun = null; runDetail = null; drawer = null; monitoring = false; autoFollow = false; awaitedNative = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = "";
+    monitorEpoch++; activeRun = null; runDetail = null; runModulePath = []; drawer = null; monitoring = false; autoFollow = false; awaitedNative = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = "";
     data = await call("getPlatform");
     if (getView() === "workflows" && selectedId === requestedId) renderWorkflow();
     await nativeRefresh();

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -10,11 +11,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import Lock
 import time
 from typing import Any
 from langgraph.config import get_config
 from langgraph.types import interrupt
 from langgraph.errors import GraphInterrupt
+
+event_output = Lock()
 
 
 def merge_dict(previous, update):
@@ -22,7 +26,10 @@ def merge_dict(previous, update):
 
 
 def emit(event):
-    print(json.dumps(event, ensure_ascii=False, default=str), file=sys.__stdout__, flush=True)
+    line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
+    with event_output:
+        sys.__stdout__.write(line)
+        sys.__stdout__.flush()
 
 
 def digest(value):
@@ -38,12 +45,43 @@ def agent_scope(agent):
 
 
 class WorkflowContext:
-    def __init__(self, request):
+    def __init__(self, request, prefix=""):
         self.request = request
         self.workflow = request["workflow"]
         self.fields = {field["name"]: field for field in self.workflow["fields"]}
         self.nodes = {node["id"]: node for node in self.workflow["nodes"]}
         self.current_node = contextvars.ContextVar("workflow_node", default="")
+        self.prefix = prefix
+
+    def node_path(self, node_id):
+        return f"{self.prefix}/{node_id}" if self.prefix else node_id
+
+    def module_context(self, node_id, comments_field):
+        return WorkflowContext(
+            {**self.request, "workflow": self.workflow["modules"][node_id], "approvalCommentsField": comments_field},
+            self.node_path(node_id),
+        )
+
+    def invoke_module(self, node_id, state, graph, child):
+        node = self.nodes[node_id]
+        initial = {name: deepcopy(field["default"]) for name, field in child.fields.items()}
+        initial.update({port: deepcopy(state[parent]) for port, parent in node.get("inputs", {}).items()})
+        shares_messages = self.request.get("sharedContext") and (
+            child.fields.get("messages", {}).get("type") == "list"
+            and child.fields["messages"].get("reducer") == "append"
+        )
+        original_messages = len(state.get("messages", [])) if shares_messages else 0
+        if shares_messages:
+            initial["messages"] = deepcopy(state.get("messages", []))
+        start_edges = [edge for edge in child.workflow["edges"] if edge["source"] == "__start__"]
+        if not any(edge.get("condition") for edge in start_edges):
+            for edge in start_edges:
+                emit({"type": "edge_taken", "source": child.node_path("__start__"), "target": child.node_path(edge["target"])})
+        result = graph.invoke(initial)
+        update = {parent: result[port] for port, parent in node.get("outputs", {}).items()}
+        if shares_messages and result["messages"][original_messages:]:
+            update["messages"] = result["messages"][original_messages:]
+        return update
 
     def render(self, template, state):
         def value(match):
@@ -79,30 +117,31 @@ class WorkflowContext:
 
     def checked(self, function, node_id):
         node = self.nodes[node_id]
+        trace_id = self.node_path(node_id)
         hide_messages = self.request.get("filterAgentContext") and node["type"] == "agent" and node.get("readSharedContext") is not True
         def wrapped(state):
             if hide_messages:
                 state = {name: value for name, value in state.items() if name != "messages"}
             started = time.perf_counter()
-            emit({"type": "node_start", "node": node_id, "input": state})
+            emit({"type": "node_start", "node": trace_id, "input": state})
             token = self.current_node.set(node_id)
             try:
                 with contextlib.redirect_stdout(sys.stderr):
                     update = function(state)
                 update = self.validate_update(update)
             except GraphInterrupt:
-                emit({"type": "node_waiting", "node": node_id})
+                emit({"type": "node_waiting", "node": trace_id})
                 raise
             except Exception as error:
-                emit({"type": "node_error", "node": node_id, "error": str(error), "durationMs": round((time.perf_counter() - started) * 1000)})
+                emit({"type": "node_error", "node": trace_id, "error": str(error), "durationMs": round((time.perf_counter() - started) * 1000)})
                 raise
             finally:
                 self.current_node.reset(token)
-            emit({"type": "node_end", "node": node_id, "update": update, "durationMs": round((time.perf_counter() - started) * 1000)})
+            emit({"type": "node_end", "node": trace_id, "update": update, "durationMs": round((time.perf_counter() - started) * 1000)})
             edges = [edge for edge in self.workflow["edges"] if edge["source"] == node_id]
             if not any(edge.get("condition") for edge in edges):
                 for edge in edges:
-                    emit({"type": "edge_taken", "source": node_id, "target": edge["target"]})
+                    emit({"type": "edge_taken", "source": trace_id, "target": self.node_path(edge["target"])})
             return update
         return wrapped
 
@@ -162,6 +201,7 @@ class WorkflowContext:
             raise ValueError(f"Agent {agent_id} 未接入")
         node_id = self.current_node.get()
         node = self.nodes[node_id]
+        trace_id = self.node_path(node_id)
         agent = self.agent_with_workspace_access(node, agent)
         if timeout is not None:
             agent = {**agent, "timeout": timeout}
@@ -170,16 +210,16 @@ class WorkflowContext:
         directory = Path(self.request["runDirectory"])
         if context_key is None:
             # Saved graphs generated before the node setting still use their original retry cache.
-            signature = legacy_cache_key(node_id, agent_id, prompt)
+            signature = legacy_cache_key(trace_id, agent_id, prompt)
         else:
             step = get_config()["metadata"]["langgraph_step"]
-            signature = digest([step, node_id, agent_id, prompt])
+            signature = digest([step, trace_id, agent_id, prompt])
         job = {"agent": agent, "core": self.request["core"], "cwd": cwd, "prompt": prompt, "cacheFile": str(directory / "agent-cache" / f"{signature}.json")}
         if context_key:
             scope = self.request.get("contextScope")
             session_directory = Path(self.request["contextDirectory"]) if scope else directory / "agent-sessions"
             real_cwd = os.path.normcase(os.path.realpath(cwd))
-            session_key = digest([scope, self.workflow["id"], node_id, context_key, real_cwd, agent_scope(agent)])
+            session_key = digest([scope, self.workflow["id"], trace_id, context_key, real_cwd, agent_scope(agent)])
             job["sessionStore"] = {"file": str(session_directory / "sessions.sqlite"), "key": session_key,
                                    "previousSession": self.previous_codex_session(node_id, agent, real_cwd)}
         environment = dict(os.environ)
@@ -188,7 +228,7 @@ class WorkflowContext:
         tools = node.get("tools")
         entry = "agent-call.mjs"
         if tools:
-            job.update({"tools": tools, "nodeId": node_id, "runId": directory.name, "home": str(directory.parents[2])})
+            job.update({"tools": tools, "nodeId": trace_id, "runId": directory.name, "home": str(directory.parents[2])})
             job["cacheFile"] += f".step-{get_config()['metadata']['langgraph_step']}"
             entry = "workflow-agent.mjs"
         result = subprocess.run([self.request["node"], str(Path(__file__).with_name(entry))], input=json.dumps(job, ensure_ascii=False), encoding="utf-8", capture_output=True, cwd=cwd, env=environment, **kwargs)
@@ -196,17 +236,17 @@ class WorkflowContext:
             raise RuntimeError(result.stderr.strip()[-3000:] or "Agent 调用失败")
         response = json.loads(result.stdout)
         # Keep protocol events on the original stream even while node prints are redirected.
-        emit({"type": "usage", "node": node_id, "usage": response.get("usage", {})})
+        emit({"type": "usage", "node": trace_id, "usage": response.get("usage", {})})
         update = {output_field: self.convert(output_field, response["text"])}
         if "messages" in self.fields and self.fields["messages"].get("reducer") == "append" and output_field != "messages":
             message = {"agent": agent_id, "output": response["text"]}
             if self.request.get("sharedContext"):
-                message.update({"role": "assistant", "node": node_id})
+                message.update({"role": "assistant", "node": trace_id})
             update["messages"] = [message]
         return update
 
     def approval(self, node_id, question, options, output_field, state):
-        decision = interrupt({"node": node_id, "title": self.render(question, state)[:200], "text": str(state.get("output", "")) or "请选择此步骤的处理方式。", "textComplete": True, "options": options})
+        decision = interrupt({"node": self.node_path(node_id), "title": self.render(question, state)[:200], "text": str(state.get("output", "")) or "请选择此步骤的处理方式。", "textComplete": True, "options": options})
         comment = decision.get("text") if isinstance(decision, dict) else None
         if self.fields[output_field]["type"] == "boolean":
             decision = decision.get("choice") == 0 if isinstance(decision, dict) else bool(decision)
@@ -232,9 +272,9 @@ class WorkflowContext:
             except (TypeError, KeyError):
                 matches = False
             if matches:
-                emit({"type": "edge_taken", "source": node_id, "target": edge["target"]})
+                emit({"type": "edge_taken", "source": self.node_path(node_id), "target": self.node_path(edge["target"])})
                 return edge["target"]
         if fallback is None:
             raise ValueError(f"节点 {node_id} 没有匹配条件，也没有“否则”连线")
-        emit({"type": "edge_taken", "source": node_id, "target": fallback})
+        emit({"type": "edge_taken", "source": self.node_path(node_id), "target": self.node_path(fallback)})
         return fallback

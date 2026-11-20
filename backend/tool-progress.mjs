@@ -1,3 +1,5 @@
+import { workflowNodeAtPath } from "../shared/workflow-modules.mjs";
+
 const states = {
   routing: "正在分配工作流", queued: "排队中", claimed: "执行中", running: "执行中",
   waiting: "待审核", done: "流程已结束", nothing: "流程已结束", failed: "执行失败", cancelled: "已停止", unknown: "执行状态待确认",
@@ -17,9 +19,10 @@ function elapsed(start, end) {
 export function progressLine({ run, title, number, state, startedAt, endedAt, summary }) {
   const label = brief(title || run?.workflow?.name || "任务", 64);
   const status = states[state || run?.status] || "状态待确认";
-  const nodeIds = run?.activeNodes?.length ? run.activeNodes : run?.node ? [run.node] : [];
-  const nodes = run?.workflow?.nodes || [];
-  const names = nodeIds.map(id => nodes.find(node => node.id === id)?.name).filter(Boolean);
+  const nodeIds = run?.status === "waiting" && run.interrupt?.node ? [run.interrupt.node] :
+    run?.activeNodes?.length ? run.activeNodes : run?.node ? [run.node] : [];
+  const names = nodeIds.filter(id => !nodeIds.some(child => child.startsWith(`${id}/`)))
+    .map(id => workflowNodeAtPath(run?.workflow, id)?.name).filter(Boolean);
   const node = ["执行中", "待审核"].includes(status) && names.length ? brief(names.join("、"), 72) : "";
   const duration = elapsed(startedAt || run?.createdAt, endedAt);
   const info = [number ? `任务 #${number}` : "", label, status, node, duration && `用时 ${duration}`].filter(Boolean).join(" · ");

@@ -15,7 +15,9 @@ import { promisify } from "node:util";
 import { detectAgents, AGENT_CATALOG, inspectProgram } from "./external-agents.mjs";
 import { agentStatus, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
-import { validateWorkflow, generateWorkflowCode } from "../shared/workflows.mjs";
+import { validateWorkflow, generateWorkflowCode, withApprovalComments } from "../shared/workflows.mjs";
+import { workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
+import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { backupConfiguration } from "./config-backups.mjs";
 const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -166,24 +168,63 @@ export class Platform {
     return this.update(input.revision, async data => {
       const workflow = structuredClone(input.workflow);
       if (!validId(workflow?.id) || typeof workflow.name !== "string" || workflow.name.length > 120) throw new Error("工作流名称或 ID 无效");
+      delete workflow.modules;
       if (JSON.stringify(workflow).length > 1000000) throw new Error("工作流过大");
       const index = data.workflows.findIndex(entry => entry.id === workflow.id);
       const previous = data.workflows[index];
-      const errors = validateWorkflow(workflow, data.agents);
+      const resolved = resolveWorkflowModules(workflow, data.workflows, { ...previous?.published?.modules, ...previous?.draftModules });
+      if (JSON.stringify(resolved).length > 1000000) throw new Error("工作流及模块快照过大");
+      const errors = validateWorkflow(resolved, data.agents);
       if (input.publish && errors.length) throw new Error(errors.join("\n"));
       let ready = false;
       if ((input.publish || isWorkflowEnabled(previous)) && !errors.length) {
         try {
           this.checkName(data, workflow.id, workflow.name);
-          if (input.publish || !previous?.published || generateWorkflowCode(workflow) !== generateWorkflowCode(previous.published)) await this.checkWorkflow(workflow, data.agents);
+          if (input.publish || !previous?.published || generateWorkflowCode(resolved) !== generateWorkflowCode(previous.published)) await this.checkWorkflow(resolved, data.agents);
           ready = true;
         } catch (error) {
           if (input.publish) throw error;
           errors.push(error.message);
         }
       }
-      const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published: ready ? { ...workflow, publishedAt: new Date().toISOString() } : previous?.published || null, errors, updatedAt: new Date().toISOString() };
+      const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published: ready ? { ...(resolved.modulePorts ? withApprovalComments(resolved) : resolved), publishedAt: new Date().toISOString() } : previous?.published || null, errors, updatedAt: new Date().toISOString() };
+      if (resolved.modules) entry.draftModules = resolved.modules;
+      if (previous?.folderId && workflowGroup(previous.draft) === workflowGroup(workflow)) entry.folderId = previous.folderId;
       if (index < 0) data.workflows.push(entry); else data.workflows[index] = entry;
+    });
+  }
+  organizeWorkflows(input) {
+    return this.update(input.revision, data => {
+      const folders = data.workflowFolders ??= [];
+      if (input.action === "move") {
+        const entry = data.workflows.find(item => item.id === input.id);
+        if (!entry) throw new Error("工作流不存在，请刷新列表");
+        const folder = folders.find(item => item.id === input.folderId);
+        if (input.folderId && folder?.group !== workflowGroup(entry.draft)) throw new Error("请选择当前分类中的文件夹");
+        if (folder) entry.folderId = folder.id;
+        else delete entry.folderId;
+        return;
+      }
+      const folder = input.action !== "create" && folders.find(item => item.id === input.id);
+      if (input.action === "delete") {
+        if (!folder) throw new Error("文件夹不存在");
+        if (folders.some(item => item.parentId === folder.id) || data.workflows.some(item => item.folderId === folder.id))
+          throw new Error("请先移出文件夹内的工作流和子文件夹");
+        data.workflowFolders = folders.filter(item => item.id !== folder.id);
+        return;
+      }
+      const name = typeof input.name === "string" ? input.name.trim() : "";
+      if (!name || name.length > 60) throw new Error("文件夹名称需为 1–60 个字符");
+      if (input.action === "rename" && !folder) throw new Error("文件夹不存在");
+      if (!["create", "rename"].includes(input.action)) throw new Error("未知文件夹操作");
+      const parentId = folder ? folder.parentId : input.parentId || "";
+      const parent = folders.find(item => item.id === parentId);
+      const group = folder?.group ?? input.group;
+      if (!Object.hasOwn(workflowGroups, group) || (parentId && parent?.group !== group)) throw new Error("文件夹所在分类无效");
+      if (folders.some(item => item.id !== folder?.id && item.parentId === parentId && item.group === group && item.name.toLowerCase() === name.toLowerCase()))
+        throw new Error("此处已有同名文件夹");
+      if (folder) folder.name = name;
+      else folders.push({ id: randomUUID(), name, group, parentId });
     });
   }
   checkName(data, id, name) {
@@ -230,6 +271,9 @@ export class Platform {
   deleteWorkflow(input) {
     return this.update(input.revision, async data => {
       if (!validId(input.id) || !data.workflows.some(entry => entry.id === input.id)) throw new Error("工作流不存在，请刷新列表");
+      const parents = data.workflows.filter(entry => entry.id !== input.id &&
+        [entry.draft, entry.published].some(workflow => workflow?.nodes?.some(node => node.type === "module" && node.moduleId === input.id)));
+      if (parents.length) throw new Error(`工作流仍被模块引用：${parents.map(entry => entry.draft.name).slice(0, 3).join("、")}`);
       const { rules, revision } = await this.desk.configuration();
       const linked = rules.rules.filter(rule => this.workflowOf(rule, rules.agents) === input.id);
       const references = linked.filter(rule => !this.isTestRule(rule, rules.agents));
@@ -289,7 +333,7 @@ export class Platform {
     const entry = data.workflows.find(workflow => workflow.id === input.id);
     const testing = input.test === true;
     if (!entry || (!testing && !isWorkflowEnabled(entry))) throw new Error("请先启用工作流");
-    const workflow = testing ? entry.draft : entry.published;
+    const workflow = testing ? resolveWorkflowModules(entry.draft, data.workflows, entry.draftModules) : entry.published;
     const cwd = input.cwd || workflow.cwd;
     if (!path.isAbsolute(cwd || "") || !(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error("请选择工作目录");
     let testId;
@@ -306,7 +350,7 @@ export class Platform {
     await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
     return this.desk.taskAction({ name, action: "run" });
   }
-  async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(entry.draft); }
+  async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(resolveWorkflowModules(entry.draft, data.workflows, entry.draftModules)); }
   async runRecord(id) {
     if (!validId(id)) throw new Error("运行编号无效");
     return JSON.parse(await readFile(path.join(this.directory, "runs", id, "run.json"), "utf8"));

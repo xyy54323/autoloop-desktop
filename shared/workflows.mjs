@@ -1,7 +1,8 @@
 import { isConnectedAgent } from "./agents.mjs";
 import { validToolList } from "./tools.mjs";
 import { workspaceAccess } from "./workspace-access.mjs";
-export const NODE_TYPES = { agent: "调用 Agent", python: "Python 代码", set: "更新数据", condition: "条件分支", approval: "人工确认" };
+import { moduleFields, usesWorkflowSharedContext } from "./workflow-modules.mjs";
+export const NODE_TYPES = { agent: "调用 Agent", python: "Python 代码", set: "更新数据", condition: "条件分支", approval: "人工确认", module: "调用模块" };
 export const FIELD_TYPES = { string: "文本", number: "数字", boolean: "是 / 否", list: "列表", object: "对象" };
 export const OPERATORS = { eq: "等于", ne: "不等于", contains: "包含", gt: "大于", lt: "小于", truthy: "为真" };
 const identifier = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
@@ -53,11 +54,12 @@ export function createWorkflow(agentId = "", preset = "single") {
   return withApprovalComments({ id, name: "未命名工作流", description: "", cwd: "", fields, nodes, edges, recursionLimit: 50, createdAt: new Date().toISOString() });
 }
 
-export function validateWorkflow(workflow, agents = []) {
+export function validateWorkflow(workflow, agents = [], ancestors = []) {
   const errors = [];
   if (!workflow || typeof workflow !== "object") return ["工作流格式无效"];
   if (!workflow.name?.trim()) errors.push("请填写工作流名称");
   if (!Array.isArray(workflow.fields) || !Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) return [...errors, "State、节点和连线必须是列表"];
+  if (ancestors.includes(workflow.id)) return ["工作流不能循环调用模块"];
   const commentsName = approvalCommentsName(workflow);
   const hasSystemField = workflow.fields.some(field => field.name === commentsName && field.system === "approval-comments");
   if (workflow.nodes.length > 100 || workflow.edges.length > 300 || workflow.fields.length > 100 + Number(hasSystemField)) errors.push("工作流过大：最多 100 个节点、300 条连线、100 个字段");
@@ -74,12 +76,49 @@ export function validateWorkflow(workflow, agents = []) {
     if (!["replace", "append", "merge"].includes(field.reducer) || field.reducer === "append" && field.type !== "list" || field.reducer === "merge" && field.type !== "object") errors.push(`字段 ${field.name} 的更新方式与类型不一致`);
   }
   if (!workflow.nodes.length) errors.push("请至少添加一个节点");
+  if (workflow.modulePorts !== undefined) {
+    const available = new Set(moduleFields(workflow).map(field => field.name));
+    for (const direction of ["inputs", "outputs"]) {
+      const ports = workflow.modulePorts?.[direction];
+      if (!Array.isArray(ports) || new Set(ports).size !== ports.length || ports.some(name => !available.has(name)))
+        errors.push("模块的输入输出必须使用有效的 State 字段");
+    }
+  }
   const nodes = new Map();
   for (const node of workflow.nodes) {
     if (!identifier.test(node.id || "") || node.id.startsWith("__")) errors.push(`节点 ID 无效：${node.id}`);
     if (nodes.has(node.id)) errors.push(`节点 ID 重复：${node.id}`);
     nodes.set(node.id, node);
     if (!NODE_TYPES[node.type]) errors.push(`未知节点类型：${node.type}`);
+    if (node.type === "module") {
+      const label = `模块「${node.name}」`;
+      const child = Object.hasOwn(workflow.modules || {}, node.id) ? workflow.modules[node.id] : null;
+      if (!child?.modulePorts || child.id !== node.moduleId || child.publishedAt !== node.moduleVersion) {
+        errors.push(`${label}请选择已发布的工作流版本`);
+        continue;
+      }
+      const childErrors = validateWorkflow(child, agents, [...ancestors, workflow.id]);
+      if (childErrors.length) { errors.push(...childErrors.map(error => `${label}：${error}`)); continue; }
+      if (usesWorkflowSharedContext(child) && (fields.get("messages")?.type !== "list" || fields.get("messages").reducer !== "append"))
+        errors.push(`${label}读取共享上下文需要主流程的 messages 追加列表`);
+      const targetFields = new Map(moduleFields(child).map(field => [field.name, field]));
+      for (const direction of ["inputs", "outputs"]) {
+        const mapping = node[direction] || {};
+        const ports = child.modulePorts[direction];
+        if (typeof mapping !== "object" || Array.isArray(mapping) || Object.keys(mapping).some(port => !ports.includes(port))) {
+          errors.push(`${label}的输入输出映射无效`);
+          continue;
+        }
+        const mapped = [];
+        for (const port of ports) {
+          const parent = fields.get(Object.hasOwn(mapping, port) ? mapping[port] : undefined);
+          if (!parent || parent.name === "messages" || parent.system || parent.type !== targetFields.get(port)?.type)
+            errors.push(`${label}的字段 ${port} 需要映射到同类型的 State 字段`);
+          else mapped.push(parent.name);
+        }
+        if (direction === "outputs" && new Set(mapped).size !== mapped.length) errors.push(`${label}的多个输出不能写入同一个字段`);
+      }
+    }
     if (node.type === "agent") {
       if (node.agentProcedure !== undefined && (typeof node.agentProcedure !== "string" || !node.agentProcedure.trim()))
         errors.push(`节点「${node.name}」的 Agent 执行代码无效`);
@@ -131,17 +170,37 @@ export function validateWorkflow(workflow, agents = []) {
 }
 
 const literal = value => `json.loads(${JSON.stringify(JSON.stringify(value))})`;
-export function nodeCode(node) {
+export function nodeCode(node, stateType = "WorkflowState", moduleIndex) {
   let body;
   if (node.type === "agent") body = node.agentProcedure?.trim() || `return context.agent(${JSON.stringify(node.agentId ?? "")}, ${JSON.stringify(node.prompt ?? "")}, ${JSON.stringify(node.outputField ?? "output")}, state, ${literal(node.inputFields ?? [])}, context_key=${JSON.stringify(node.contextKey ?? "")})`;
   else if (node.type === "approval") body = `return context.approval(${JSON.stringify(node.id)}, ${JSON.stringify(node.question ?? "")}, ${literal(node.options ?? [])}, ${JSON.stringify(node.outputField ?? "approved")}, state)`;
   else if (node.type === "set") body = `return ${literal(node.updates ?? {})}`;
   else if (node.type === "condition") body = "return {}  # 根据条件连线选择下一步";
+  else if (node.type === "module") body = moduleIndex === undefined ? 'raise ValueError("请选择模块并保存输入输出映射")' :
+    `return context.invoke_module(${JSON.stringify(node.id)}, state, module_graph_${moduleIndex}, module_context_${moduleIndex})`;
   else body = node.code?.trim() || "return {}";
-  return `def step_${node.id}(state: WorkflowState):\n${body.split("\n").map(line => `    ${line}`).join("\n")}`;
+  return `def step_${node.id}(state: ${stateType}):\n${body.split("\n").map(line => `    ${line}`).join("\n")}`;
 }
 
 export function generateWorkflowCode(workflow) {
+  let next = 0;
+  const lines = ["from typing import Any, Annotated, TypedDict", "import json", "import operator", "from langgraph.graph import StateGraph, START, END", "from workflow_runtime import merge_dict", ""];
+  function build(graph, name, stateType) {
+    const childGraphs = new Map();
+    for (const node of graph.nodes) {
+      const child = node.type === "module" && Object.hasOwn(graph.modules || {}, node.id) && graph.modules[node.id];
+      if (!child) continue;
+      const index = next++;
+      childGraphs.set(node.id, { index, child });
+      build(child, `build_module_${index}`, `ModuleState_${index}`);
+    }
+    lines.push(...graphCode(graph, name, stateType, childGraphs));
+  }
+  build(workflow, "build_graph", "WorkflowState");
+  return lines.join("\n");
+}
+
+function graphCode(workflow, name, stateType, childGraphs) {
   const pyTypes = { string: "str", number: "float", boolean: "bool", list: "list[Any]", object: "dict[str, Any]" };
   const state = workflow.fields.map(field => {
     let type = pyTypes[field.type] || "Any";
@@ -149,9 +208,14 @@ export function generateWorkflowCode(workflow) {
     if (field.reducer === "merge") type = `Annotated[${type}, merge_dict]`;
     return `    ${field.name}: ${type}${field.description ? `  # ${String(field.description).replace(/[\r\n]/g, " ")}` : ""}`;
   }).join("\n") || "    pass";
-  const lines = ["from typing import Any, Annotated, TypedDict", "import json", "import operator", "from langgraph.graph import StateGraph, START, END", "from workflow_runtime import merge_dict", "", "class WorkflowState(TypedDict, total=False):", state, "", "def build_graph(context, checkpointer):"];
-  for (const node of workflow.nodes) lines.push(...nodeCode(node).split("\n").map(line => `    ${line}`), "");
-  lines.push("    graph = StateGraph(WorkflowState)");
+  const lines = [`class ${stateType}(TypedDict, total=False):`, state, "", `def ${name}(context, checkpointer):`];
+  for (const [id, { index, child }] of childGraphs) {
+    const comments = approvalCommentsName(child);
+    lines.push(`    module_context_${index} = context.module_context(${JSON.stringify(id)}, ${comments ? JSON.stringify(comments) : "None"})`);
+    lines.push(`    module_graph_${index} = build_module_${index}(module_context_${index}, None)`);
+  }
+  for (const node of workflow.nodes) lines.push(...nodeCode(node, stateType, childGraphs.get(node.id)?.index).split("\n").map(line => `    ${line}`), "");
+  lines.push(`    graph = StateGraph(${stateType})`);
   for (const node of workflow.nodes) lines.push(`    graph.add_node(${JSON.stringify(node.id)}, context.checked(step_${node.id}, ${JSON.stringify(node.id)}))`);
   const sources = [...new Set(workflow.edges.map(edge => edge.source))];
   for (const source of sources) {
@@ -164,5 +228,5 @@ export function generateWorkflowCode(workflow) {
     } else for (const edge of edges) lines.push(`    graph.add_edge(${sourceCode}, ${edge.target === "__end__" ? "END" : JSON.stringify(edge.target)})`);
   }
   lines.push("    return graph.compile(checkpointer=checkpointer)", "");
-  return lines.join("\n");
+  return lines;
 }
