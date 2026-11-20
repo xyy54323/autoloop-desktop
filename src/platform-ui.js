@@ -18,6 +18,7 @@ import { python } from "@codemirror/lang-python";
 import { syntaxHighlighting, defaultHighlightStyle } from "@codemirror/language";
 import { createWorkflow, validateWorkflow, generateWorkflowCode, nodeCode, messagesField, withApprovalComments, NODE_TYPES, FIELD_TYPES, OPERATORS } from "../shared/workflows.mjs";
 import { tools, toolEnabled, routerTools } from "../shared/tools.mjs";
+import { workspaceAccessLabels } from "../shared/workspace-access.mjs";
 
 export function createPlatformUI({ call, escape: e, icon, toast, getView, navigate, nativeRefresh }) {
   const $ = selector => document.querySelector(selector);
@@ -820,6 +821,15 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (drawer.code) { makeEditor($("#node-code-editor"), node.type === "python" ? node.code || "return {}" : nodeCode(node), node.type === "python", code => { node.code = code; change(); }); return; }
       $("#node-name").oninput = () => { node.name = $("#node-name").value; change(); };
       if (node.type === "agent") {
+        const agentField = $("#node-agent").parentElement;
+        const accessOptions = Object.entries(workspaceAccessLabels).map(([value, label]) =>
+          `<option value="${value}" ${node.workspaceAccess === value ? "selected" : ""}>${label}</option>`).join("");
+        agentField.insertAdjacentHTML("afterend", `<div class="form-field"><label for="node-workspace-access">工作区权限</label><select id="node-workspace-access"><option value="">沿用任务设置</option>${accessOptions}</select></div>`);
+        $("#node-workspace-access").onchange = event => {
+          if (event.target.value) node.workspaceAccess = event.target.value;
+          else delete node.workspaceAccess;
+          change();
+        };
         $("#node-read-shared-context").onchange = event => {
           const field = workflow.fields.find(field => field.name === "messages");
           if (event.target.checked && field && (field.type !== "list" || field.reducer !== "append")) {
@@ -832,7 +842,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
           change();
           if (!field && node.readSharedContext) renderDrawer();
         };
-        $("#node-agent").parentElement.insertAdjacentHTML("afterend", toolAssignment("可用工具", node.tools || [], "data-node-tool"));
+        $("#node-workspace-access").parentElement.insertAdjacentHTML("afterend", toolAssignment("可用工具", node.tools || [], "data-node-tool"));
         $("#flow-drawer").querySelectorAll("[data-node-tool]").forEach(input => input.oninput = () => {
           node.tools = checkedTools("data-node-tool");
           change();

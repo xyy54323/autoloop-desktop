@@ -662,6 +662,10 @@ try {
   await page.locator('[data-node="process"] rect').click();
   await page.waitForSelector("#node-code-tab");
   await page.locator("#node-type").selectOption("agent");
+  const nodeAccess = page.getByLabel("工作区权限", { exact: true });
+  assert.equal(await nodeAccess.inputValue(), "");
+  assert.deepEqual(await nodeAccess.locator("option").allTextContents(), ["沿用任务设置", "工作区可写", "完全权限"]);
+  await nodeAccess.selectOption("full");
   const readsContext = page.getByRole("checkbox", { name: "读取共享上下文" });
   const retainsSession = page.getByRole("checkbox", { name: "保留 Agent 会话" });
   assert.deepEqual(await page.locator("#node-context-options > label").allTextContents(), ["读取共享上下文", "保留 Agent 会话"]);
@@ -683,6 +687,8 @@ try {
   assert.equal(await page.locator('[data-node-tool="task_progress"]').isChecked(), true);
   assert.equal(await readsContext.isChecked(), true);
   assert.equal(await retainsSession.isChecked(), true);
+  assert.equal(await nodeAccess.inputValue(), "full");
+  await nodeAccess.selectOption("");
   await readsContext.uncheck();
   await retainsSession.uncheck();
   await page.locator("#node-type").selectOption("python");

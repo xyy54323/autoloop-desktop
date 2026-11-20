@@ -115,6 +115,15 @@ class WorkflowContext:
             prompt += "\n\n本节点输入资料（JSON）：\n" + json.dumps(selected, ensure_ascii=False)
         return prompt
 
+    def agent_with_workspace_access(self, node, agent):
+        task_access = self.request.get("workspaceAccess")
+        node_access = node.get("workspaceAccess")
+        if "edit" in (task_access, node_access):
+            return {**agent, "access": "edit"}
+        if "full" in (task_access, node_access):
+            return {**agent, "access": "full"}
+        return agent
+
     def previous_codex_session(self, node_id, agent, cwd):
         previous = self.request.get("previousRunDirectory")
         if not previous or agent["id"] != "codex":
@@ -132,7 +141,8 @@ class WorkflowContext:
             record = run["nodes"][node_id]
             if node["type"] != "agent" or node.get("agentId") != "codex" or node.get("tools") or record["status"] != "completed":
                 return None
-            if not any(agent_scope(item) == agent_scope(agent) for item in run["agents"] if item["id"] == "codex"):
+            old_agents = (old.agent_with_workspace_access(node, item) for item in run["agents"] if item["id"] == "codex")
+            if not any(agent_scope(item) == agent_scope(agent) for item in old_agents):
                 return None
             prompt = old.agent_prompt(node, node["prompt"], record["input"], node.get("inputFields", []))
             signature = legacy_cache_key(node_id, "codex", prompt)
@@ -148,11 +158,9 @@ class WorkflowContext:
         agent = next((item for item in self.request["agents"] if item["id"] == agent_id and item.get("enabled")), None)
         if not agent:
             raise ValueError(f"Agent {agent_id} 未接入")
-        access = self.request.get("workspaceAccess")
-        if access in ("edit", "full"):
-            agent = {**agent, "access": access}
         node_id = self.current_node.get()
         node = self.nodes[node_id]
+        agent = self.agent_with_workspace_access(node, agent)
         prompt = self.agent_prompt(node, template, state, inputs)
         cwd = self.request["cwd"]
         directory = Path(self.request["runDirectory"])

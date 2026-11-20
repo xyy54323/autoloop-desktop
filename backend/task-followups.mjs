@@ -80,10 +80,11 @@ export class TaskFollowups {
     };
   }
 
-  enqueue({ id, taskId, text, replyTo }) {
+  enqueue({ id, taskId, text, replyTo, access }) {
     return this.queue(async () => {
       const file = followupFile(this.desk.home, id);
       if (typeof text !== "string" || !text.trim() || Array.from(text).length > 4000) throw new Error("补充要求须为 1–4000 字");
+      if (access !== undefined && !workspaceAccess(access)) throw new Error("工作区权限无效");
       const existing = await readFollowup(this.desk.home, id).catch(error => {
         if (error.code !== "ENOENT") throw error;
         return null;
@@ -96,7 +97,7 @@ export class TaskFollowups {
       const draft = await this.describe(taskId, runs);
       await mkdir(this.root, { recursive: true });
       this.lastQueuedAt = Math.max(Date.now(), this.lastQueuedAt + 1);
-      await this.save({ id, taskId, text, ...draft, replyTo, at: this.lastQueuedAt });
+      await this.save({ id, taskId, text, ...draft, workspaceAccess: access ?? draft.workspaceAccess, replyTo, at: this.lastQueuedAt });
       return { taskId, queued: true };
     });
   }

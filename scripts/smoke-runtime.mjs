@@ -522,11 +522,67 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await until(() => feishu.status(), status => status.pending === 0, "等待新任务结果卡完成同步");
   console.log("PASS cross-entry continuation keeps task, workflow and workspace identity; approval gates sequential rounds; explicit new task stays independent");
 
+  function continueFromCard(delivery, instruction, access, overrides = {}) {
+    const { card, messageId } = delivery;
+    const form = (card.elements || card.body.elements).find(element => element.name === "task_followup_form");
+    const button = form.elements.find(element => element.tag === "button");
+    const select = form.elements.find(element => element.name === "workspace_access");
+    assert.equal(form.elements.find(element => element.name === "instruction").required, true);
+    assert.deepEqual(select.options.map(option => option.value), ["inherit", "edit", "full"]);
+    assert.equal(button.form_action_type || button.action_type, card.schema ? "submit" : "form_submit");
+    return {
+      app_id: feishu.settings.appId, event_id: randomUUID(), operator: { open_id: "ou_example" },
+      context: { open_chat_id: "oc_example", open_message_id: messageId },
+      action: { name: button.name, tag: button.tag, value: button.value || button.behaviors[0].value,
+        form_value: { instruction, workspace_access: access } },
+      ...overrides,
+    };
+  }
+  async function cardFollowupResult(text, access, after) {
+    const snapshot = await until(async () => {
+      await followupDesk.taskFollowups.tick();
+      return desk.platform.snapshot();
+    }, value => value.runs.some(run => run.taskId === firstRecord.taskId && run.originAutoloopRun > after &&
+      run.state === "done" && run.summary.endsWith(text)), "结果卡续接原任务");
+    const run = snapshot.runs.find(run => run.taskId === firstRecord.taskId && run.summary.endsWith(text));
+    const record = await desk.platform.runRecord(run.id);
+    assert.equal(record.input, text);
+    assert.equal(record.workspaceId, firstRecord.workspaceId);
+    assert.equal(record.taskContext, firstRecord.taskContext);
+    assert.equal(record.workflow.id, cardFlow.id);
+    assert.equal(record.workspaceAccess, access);
+    const delivery = await until(async () => results.find(item =>
+      item.card.body.elements[0].text.content.endsWith(`运行编号 · #${run.originAutoloopRun}`)), Boolean, "下一张可继续提交的结果卡");
+    return { run, delivery };
+  }
+  const cardInstruction = "从飞书完成卡补充要求\n核对原话 🚀";
+  const firstSubmit = continueFromCard(finishedCard, cardInstruction, "edit");
+  assert.equal((await client.onCardAction({ ...firstSubmit, operator: { open_id: "ou_outsider" } })).toast.type, "error");
+  assert.equal((await client.onCardAction({ ...firstSubmit, app_id: "cli_other_application" })).toast.type, "error");
+  assert.equal((await client.onCardAction(continueFromCard(finishedCard, " ", "edit"))).toast.type, "error");
+  assert.equal((await client.onCardAction(continueFromCard(finishedCard, cardInstruction, "invalid"))).toast.type, "error");
+  const submissions = await Promise.all([client.onCardAction(firstSubmit), client.onCardAction({ ...firstSubmit, event_id: randomUUID() })]);
+  assert.deepEqual(submissions.map(item => item.toast.type).sort(), ["info", "success"]);
+  const cardTurn = await cardFollowupResult(cardInstruction, "edit", continuedFlow.originAutoloopRun);
+  const nextInstruction = "新结果卡继续，沿用上轮权限";
+  const nextSubmit = continueFromCard(cardTurn.delivery, nextInstruction, "inherit");
+  const { app_id: nextApp, event_id: nextEvent, ...nextAction } = nextSubmit;
+  assert.equal((await client.onCardAction({ header: { app_id: nextApp, event_id: nextEvent }, event: nextAction })).toast.type, "success");
+  const nextTurn = await cardFollowupResult(nextInstruction, "edit", cardTurn.run.originAutoloopRun);
+  assert.equal((await desk.platform.snapshot()).runs.filter(run => run.taskId === firstRecord.taskId).length, 4);
+  assert(nextTurn.delivery.card.body.elements.some(element => element.name === "task_followup_form"));
+  console.log("PASS Feishu completion forms use the original task, workspace and workflow; permission changes, inheritance and duplicate callbacks are handled");
+
+  await client.onMessage(notification("newTaskForm", "发任务"));
+  const newTaskForm = await until(async () => replies.find(item => item.id === "om_newTaskForm")?.card, Boolean, "当前私聊收到新任务表单");
+  assert.deepEqual(newTaskForm.body.elements[0].elements.find(item => item.name === "workspace_access").options.map(item => item.value), ["edit", "full"]);
+
   feishu.close();
   feishu = new FeishuConnection(feishuOptions);
   await feishu.startSaved();
   assert.equal((await feishu.status()).privateAccess, true);
   assert.equal((await feishu.status()).bound, true);
+  assert.equal((await client.onCardAction(firstSubmit)).toast.type, "info");
   console.log("PASS private Feishu chat → workspace clarification and setup → worker and LangGraph → in-place status card update");
   console.log("PASS Feishu image recognition, selected window and primary screen replies, and result card images");
 
@@ -535,6 +591,38 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal((await feishu.status()).phase, "disconnected");
   await client.onMessage(notification("afterDisconnect", "不应接收"));
   assert.equal((await feishu.status()).pending, 0);
+
+  const accessFixture = path.join(home, "node-access.mjs");
+  await writeFile(accessFixture, `
+const mode = process.argv.find(arg => arg.startsWith('sandbox_mode='));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: mode } }));
+console.log(JSON.stringify({ type: "turn.completed" }));
+`);
+  await desk.platform.update(null, settings => {
+    Object.assign(settings.agents.find(agent => agent.id === "codex"), {
+      enabled: true, callable: true, model: "", access: "read", launch: { executable: process.execPath, args: [accessFixture] },
+    });
+  });
+  const permissionsFlow = createWorkflow("codex", "review");
+  permissionsFlow.name = "逐节点工作区权限";
+  permissionsFlow.nodes[0].workspaceAccess = "edit";
+  permissionsFlow.nodes[1].workspaceAccess = "full";
+  await desk.saveWorkflow({ workflow: permissionsFlow, publish: true });
+  for (const access of ["full", "edit"]) {
+    const { rules, revision } = await desk.configuration();
+    const name = `权限验收 ${access}`;
+    await desk.saveTask({ name, revision, agent: Object.keys(rules.agents)[0], workflowId: permissionsFlow.id,
+      cwd: home, prompt: "验证两个调用 Agent 节点的权限", schedule: "manual", workspaceAccess: access });
+    const started = await desk.taskAction({ name, action: "run" });
+    const snapshot = await until(() => desk.platform.snapshot(), value => value.runs.some(run =>
+      run.originAutoloopRun === started.run && run.state === "done"), "各节点权限传至 CLI");
+    const run = snapshot.runs.find(entry => entry.originAutoloopRun === started.run);
+    const record = await desk.platform.runRecord(run.id);
+    assert.equal(record.state.output, 'sandbox_mode="workspace-write"');
+    const expected = access === "edit" ? "workspace-write" : "danger-full-access";
+    assert.equal(record.state.review, `sandbox_mode="${expected}"`);
+  }
+  console.log("PASS per-node Agent permissions are enforced by the CLI and capped by the task setting");
 } finally {
   closeTools?.();
   feishu?.close();

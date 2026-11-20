@@ -1,5 +1,6 @@
 import { isConnectedAgent } from "./agents.mjs";
 import { validToolList } from "./tools.mjs";
+import { workspaceAccess } from "./workspace-access.mjs";
 export const NODE_TYPES = { agent: "调用 Agent", python: "Python 代码", set: "更新数据", condition: "条件分支", approval: "人工确认" };
 export const FIELD_TYPES = { string: "文本", number: "数字", boolean: "是 / 否", list: "列表", object: "对象" };
 export const OPERATORS = { eq: "等于", ne: "不等于", contains: "包含", gt: "大于", lt: "小于", truthy: "为真" };
@@ -81,6 +82,7 @@ export function validateWorkflow(workflow, agents = []) {
     if (!NODE_TYPES[node.type]) errors.push(`未知节点类型：${node.type}`);
     if (node.type === "agent") {
       if (node.tools !== undefined && !validToolList(node.tools)) errors.push(`节点「${node.name}」的工具配置无效`);
+      if (node.workspaceAccess !== undefined && !workspaceAccess(node.workspaceAccess)) errors.push(`节点「${node.name}」的工作区权限无效`);
       if (node.readSharedContext !== undefined && typeof node.readSharedContext !== "boolean") errors.push(`节点「${node.name}」的共享上下文设置无效`);
       const messages = fields.get("messages");
       if (node.readSharedContext === true && (messages?.type !== "list" || messages.reducer !== "append"))

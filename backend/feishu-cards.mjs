@@ -1,10 +1,13 @@
 import { approvalCommentLimit } from "../shared/approval-card.mjs";
+import { taskNumber } from "../shared/task-identity.mjs";
 import { workspaceAccessLabels } from "../shared/workspace-access.mjs";
 
 const plain = content => ({ tag: "plain_text", content });
 const paragraph = content => ({ tag: "div", text: plain(content) });
 const formatted = content => ({ tag: "markdown", content: content.replace(/</g, "&lt;") });
 const graphImage = img_key => ({ tag: "img", img_key, alt: plain("工作流进度图"), preview: true });
+const accessOptions = Object.entries(workspaceAccessLabels).map(([value, label]) => ({ value, text: plain(label) }));
+export const cardInputLimit = 1000;
 const card = (title, color, elements) => ({
   schema: "2.0",
   config: { enable_forward: false },
@@ -29,15 +32,39 @@ export function taskCard(workspaces, issuedAt = Date.now()) {
       {
         tag: "select_static", name: "workspace_access", width: "fill",
         placeholder: plain("工作区权限"), initial_index: workspace?.workspaceAccess === "full" ? 2 : 1,
-        options: Object.entries(workspaceAccessLabels).map(([value, label]) => ({ value, text: plain(label) })),
+        options: accessOptions,
         behaviors: [{ type: "callback", value: { action: "select_workspace_access", issuedAt } }],
       },
       { tag: "input", name: "task", input_type: "multiline_text", required: true,
-        max_length: 1500, width: "fill", placeholder: plain("写下任务和希望得到的结果") },
+        max_length: cardInputLimit, width: "fill", placeholder: plain("写下任务和希望得到的结果") },
       { tag: "button", name: "submit_task", form_action_type: "submit", type: "primary",
         text: plain("提交任务"), behaviors: [{ type: "callback", value: submission }] },
     ],
   }]);
+}
+
+function continuationForm(legacy = false) {
+  const submit = { action: "continue_task" };
+  const selectAccess = { action: "select_continuation_access" };
+  return {
+    tag: "form", name: "task_followup_form", elements: [
+      {
+        tag: "input", name: "instruction", input_type: "multiline_text", required: true,
+        max_length: cardInputLimit, width: "fill", placeholder: plain("补充要求"),
+      },
+      {
+        tag: "select_static", name: "workspace_access", width: "fill",
+        placeholder: plain("工作区权限（沿用上轮）"),
+        options: [{ value: "inherit", text: plain("沿用上轮权限") }, ...accessOptions],
+        ...(legacy ? { value: selectAccess } : { behaviors: [{ type: "callback", value: selectAccess }] }),
+      },
+      {
+        tag: "button", name: "continue_task", type: "primary", text: plain("继续此任务"),
+        ...(legacy ? { action_type: "form_submit", value: submit } :
+          { form_action_type: "submit", width: "fill", behaviors: [{ type: "callback", value: submit }] }),
+      },
+    ],
+  };
 }
 
 export function resultCard({ task, taskId, workspace, summary, success, stopped, workflows = [], runs = [], imageKeys = [] }) {
@@ -52,6 +79,7 @@ export function resultCard({ task, taskId, workspace, summary, success, stopped,
     { tag: "hr" },
     formatted(summary),
     ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
+    ...(success && !stopped && taskNumber(taskId) ? [{ tag: "hr" }, continuationForm()] : []),
   ]);
 }
 
@@ -85,6 +113,7 @@ function statusElements({ task, taskId, workspace, workflow, currentNode, status
     ...(graphNote ? [paragraph(graphNote)] : []),
     ...(summary ? [{ tag: "hr" }, formatted(summary)] : []),
     ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
+    ...(status === "已完成" && taskNumber(taskId) ? [{ tag: "hr" }, continuationForm(true)] : []),
   ];
 }
 

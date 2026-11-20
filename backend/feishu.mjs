@@ -5,7 +5,7 @@ import { replaceFile } from "../shared/atomic-file.mjs";
 import { feishuDispatchDetail, feishuEvent, feishuEventDetailLimit, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
-import { resultCard, statusCard, taskCard, taskProgressCard } from "./feishu-cards.mjs";
+import { cardInputLimit, resultCard, statusCard, taskCard, taskProgressCard } from "./feishu-cards.mjs";
 import { chooseFeishuAction, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
 import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
 import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
@@ -327,12 +327,12 @@ export class FeishuConnection {
       await this.receiveContinuation({ ...message, text: accessRequest.instructions }, intent, quotedTask);
       return;
     }
-    if (!privateAccessSince && text === "发任务") {
+    if (text === "发任务") {
       const workspaces = await this.desk.feishuWorkspaces();
       const uuid = createHash("sha256").update(`task-card:${id}`).digest("hex").slice(0, 40);
       try {
         const card = workspaces.length ? taskCard(workspaces) : null;
-        await this.transport.reply(id, "请在 Autoloop 的「消息接入 → 飞书」添加工作区。", uuid, card);
+        await this.transport.reply(id, "请先发送「设置工作区 名称 本机目录」。", uuid, card);
       } catch (error) {
         this.problem = error.code === "FEISHU_ACCESS_POLICY" ? error.message : "飞书任务卡片发送失败，请检查机器人发送消息权限后重试。";
       }
@@ -422,14 +422,17 @@ export class FeishuConnection {
 
   async cardAction(payload, generation) {
     const event = payload?.event || payload;
-    if (event?.action?.value?.action === "view_task_progress") {
+    const kind = event?.action?.value?.action;
+    if (kind === "view_task_progress") {
       if (!this.privateCardAction(event, generation)) return cardToast("error", "请在当前机器人的私聊查看流程图。");
       void this.queue(async () => {
         if (this.privateCardAction(event, generation)) await this.openProgressView({ menuEventId: payload?.header?.event_id });
       }).catch(() => {});
       return {};
     }
-    const approval = event?.action?.value?.action === "answer_workflow_approval";
+    const approval = kind === "answer_workflow_approval";
+    const continuation = kind === "continue_task" || kind === "select_continuation_access" || event?.action?.name === "continue_task";
+    const appId = payload?.header?.app_id || event?.app_id;
     let expired = false;
     let timer;
     const deadline = new Promise(resolve => {
@@ -441,10 +444,12 @@ export class FeishuConnection {
     try {
       const action = approval ? this.acceptApproval(event, generation, () => expired) : this.queue(async () => {
         if (expired) return cardToast("error", "调度繁忙，请重试。");
+        if (continuation) return this.acceptContinuationForm(event, generation, appId, () => expired);
         return this.acceptCard(event, generation, () => expired);
       });
       return await Promise.race([deadline, action.catch(() => cardToast("error", approval ?
-        "无法确认审核是否提交，请重试或查看 Autoloop 的「待确认」。" : "任务未提交，请在 Autoloop 检查工作区配置。"))]);
+        "无法确认审核是否提交，请重试或查看 Autoloop 的「待确认」。" : continuation ?
+        "暂时无法确认补充要求是否已提交，请重试。" : "任务未提交，请在 Autoloop 检查工作区配置。"))]);
     } finally {
       clearTimeout(timer);
     }
@@ -454,6 +459,35 @@ export class FeishuConnection {
     return Boolean(this.transport && this.generation === generation && this.settings.owner &&
       event?.operator?.open_id === this.settings.owner && event?.context?.open_chat_id === this.settings.chat &&
       isFeishuMessageId(event.context.open_message_id));
+  }
+
+  async acceptContinuationForm(event, generation, appId, expired) {
+    const { chat, appId: currentAppId, taskCards } = this.settings;
+    if (!this.privateCardAction(event, generation) || (appId && appId !== currentAppId))
+      return cardToast("error", "请在当前机器人的私聊中继续任务。");
+    if (event.action.tag === "select_static") return {};
+    const messageId = event.context.open_message_id;
+    const taskId = taskCards?.[messageId];
+    if (event.action.tag !== "button" || !taskNumber(taskId))
+      return cardToast("info", "这张任务结果卡已失效。");
+    const { instruction, workspace_access: selectedAccess } = event.action.form_value || {};
+    if (typeof instruction !== "string" || !instruction.trim() || Array.from(instruction).length > cardInputLimit)
+      return cardToast("error", `请填写 1–${cardInputLimit} 字的补充要求。`);
+    const access = workspaceAccess(selectedAccess);
+    if (selectedAccess != null && selectedAccess !== "" && selectedAccess !== "inherit" && !access)
+      return cardToast("error", "请选择有效的工作区权限。");
+    const id = stableId(JSON.stringify(["continue-card", currentAppId, chat, messageId]));
+    const existing = await this.desk.taskFollowups.read(id).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (existing) return cardToast("info", "这张卡片已提交，请在下一张结果卡继续。");
+    if (expired() || !this.privateCardAction(event, generation))
+      return cardToast("info", "提交未确认，请重试。");
+    await this.desk.taskFollowups.enqueue({
+      id, taskId, text: instruction.trim(), access, replyTo: { appId: currentAppId, chat, messageId, fromCard: true },
+    });
+    return cardToast("success", "补充要求已加入原任务。");
   }
 
   async receiveBotMenu(payload, generation) {
@@ -571,8 +605,9 @@ export class FeishuConnection {
     if (this.settings.deliveries.some(item => item.id === id)) return cardToast("info", "这张卡片已提交。");
     const workspaceId = action.value.workspaceId ?? action.form_value?.workspace;
     const text = typeof action.form_value?.task === "string" ? action.form_value.task : "";
-    if (typeof workspaceId !== "string" || !feishuWorkspaceId.test(workspaceId) || !text.trim() || Array.from(text).length > 1500)
+    if (typeof workspaceId !== "string" || !feishuWorkspaceId.test(workspaceId) || !text.trim())
       return cardToast("error", "请选择工作区并填写任务内容。");
+    if (Array.from(text).length > cardInputLimit) return cardToast("error", `任务内容最多 ${cardInputLimit} 字。`);
     const workspace = (await this.desk.feishuWorkspaces()).find(item => item.id === workspaceId);
     if (!workspace) return cardToast("error", "工作区已移除，请重新发送「发任务」。");
     const selectedAccess = action.form_value?.workspace_access;
@@ -747,12 +782,12 @@ export class FeishuConnection {
     return media;
   }
 
-  async showTaskStatus(transport, item, status, summary = "", flow) {
+  async showTaskStatus(transport, item, status, summary = "", flow, taskId = flow?.hasWorkflow ? taskOf(flow) : item.cardTaskId) {
     const record = flow?.hasWorkflow ? await this.desk.platform.runRecord(flow.id) : null;
     const cached = this.settings.progressView?.graphs?.find(graph => graph.id === flow?.id);
     const next = {
       cardWorkflow: record?.workflow?.name || item.workflow.name, cardStatus: status, cardSummary: summary,
-      cardRunId: record ? flow.id : undefined, cardTaskId: record ? taskOf(flow) : item.cardTaskId,
+      cardRunId: record ? flow.id : undefined, cardTaskId: taskId,
       ...await this.graphMedia(transport, record, [item, cached]),
     };
     const before = progressFields(item);
@@ -898,7 +933,7 @@ export class FeishuConnection {
             item.imageKeys = item.resultMedia.keys;
             summary = item.resultMedia.text;
           }
-          await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary, flow);
+          await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary, flow, taskId ?? null);
           messageId = item.cardId;
         } else if (item.workspace) {
           messageId = (await transport.sendCard(this.settings.chat, resultCard({
@@ -949,7 +984,7 @@ export class FeishuConnection {
             ...result, task: continuation?.taskName || result.task, taskId, summary: media.text, imageKeys: media.keys,
             workflows: result.flow?.hasWorkflow ? [result.flow.name] : [], runs: [result.id],
           });
-          const sent = replyTo
+          const sent = replyTo && !replyTo.fromCard
             ? await transport.reply(replyTo.messageId, "", uuid, card)
             : await transport.sendCard(this.settings.chat, card, uuid);
           if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务结果卡片编号");
