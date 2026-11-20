@@ -1952,7 +1952,9 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert(labelBefore.x + labelBefore.width <= otherLabel.x || otherLabel.x + otherLabel.width <= labelBefore.x ||
     labelBefore.y + labelBefore.height <= otherLabel.y || otherLabel.y + otherLabel.height <= labelBefore.y);
   const summaryLine = page.locator('[data-edge="summary"] .edge-hit');
+  const translationLine = page.locator('[data-edge="translation"] .edge-hit');
   const originalLine = await summaryLine.getAttribute("d");
+  const originalBranch = await translationLine.getAttribute("d");
   const dragEdge = async (x, y, dx, dy) => {
     await page.mouse.move(x, y);
     await page.mouse.down();
@@ -1979,15 +1981,15 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     for (const [dx, dy] of [[7, 36], [19, 75]]) {
       const pointer = { x: grab.x + dx, y: grab.y + dy };
       await page.mouse.move(pointer.x, pointer.y, { steps: 6 });
-      const distance = await summaryLine.evaluate((line, pointer) => {
+      await page.waitForFunction(pointer => {
+        const line = document.querySelector('[data-edge="summary"] .edge-hit');
         const endpoints = line.getAttribute("d").split(" C").slice(1);
-        return Math.min(...endpoints.map(segment => {
+        return endpoints.some(segment => {
           const [x, y] = segment.split(" ").at(-1).split(",").map(Number);
           const bend = new DOMPoint(x, y).matrixTransform(line.getScreenCTM());
-          return Math.hypot(bend.x - pointer.x, bend.y - pointer.y);
-        }));
-      }, pointer);
-      assert(distance <= 1.5, `the curve should pass through the pointer, distance ${distance}`);
+          return Math.hypot(bend.x - pointer.x, bend.y - pointer.y) <= 1.5;
+        });
+      }, pointer, { timeout: 4000 });
     }
     await page.mouse.up();
   };
@@ -2000,11 +2002,13 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.deepEqual(await endpoints(), beforePorts);
   const draggedLine = await summaryLine.getAttribute("d");
   assert.notEqual(draggedLine, originalLine);
+  assert.notEqual(await translationLine.getAttribute("d"), originalBranch);
   assert.match(draggedLine, / C/);
   assert.doesNotMatch(draggedLine, / L/);
   assert.equal(await summaryLabel.getAttribute("y"), labelMoved);
   await page.keyboard.press("Control+z");
   assert.equal(await summaryLine.getAttribute("d"), originalLine);
+  assert.equal(await translationLine.getAttribute("d"), originalBranch);
   assert.equal(await summaryLabel.getAttribute("y"), labelMoved);
   assert.equal(await summaryLabel.getAttribute("x"), labelX);
   await pullSummaryLine();
@@ -2041,7 +2045,23 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await dragEdge(overLine.x, overLine.y, -16, 44);
   assert.notEqual(await summaryLine.getAttribute("d"), draggedLine);
   assert.deepEqual(await summaryText.evaluate(text => [text.getAttribute("x"), text.getAttribute("y")]), overlayLabel);
-  console.log("PASS grabbing the hit portion at 90%, drag under overlapping text, undo, reload and automatic reset");
+
+  const returnLine = page.locator('[data-edge="repeat"] .edge-hit');
+  const lane = await returnLine.evaluate(line => {
+    const route = document.querySelector("#workflow-graph")._edgeRoutes.get("repeat");
+    const [from, to] = route.points.slice(2, 4);
+    const x = from.x + (to.x - from.x) * .24;
+    const cursor = new DOMPoint(x, from.y).matrixTransform(line.getScreenCTM()).toJSON();
+    return { from, to, cursor };
+  });
+  await dragEdge(lane.cursor.x, lane.cursor.y, 0, 45);
+  const distantPointMoved = await returnLine.evaluate((_, { from, to }) => {
+    const { points } = document.querySelector("#workflow-graph")._edgeRoutes.get("repeat");
+    return points.some(point => point.x > to.x + (from.x - to.x) * .22 &&
+      point.x < to.x + (from.x - to.x) * .32 && point.y > from.y + 4);
+  }, lane);
+  assert(distantPointMoved);
+  console.log("PASS dragging a whole section between boundaries, shared lines, overlapping text, undo and reload");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
