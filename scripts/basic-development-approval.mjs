@@ -2,10 +2,11 @@ import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { DeskService } from "../backend/service.mjs";
-import { withApprovalComments, validateWorkflow } from "../shared/workflows.mjs";
+import { approvalCommentsName, withApprovalComments, validateWorkflow } from "../shared/workflows.mjs";
 
 const invalidResult = "'needs_review': True}";
 const validResult = "'needs_review': data['needs_review']}";
+const bareApprovalInstruction = "如果审核选择是「通过」且没有附带意见，确认上一轮结果并收尾，避免重复执行。如果尚未审核，按本轮任务要求处理。";
 const edge = (source, target, field, value) => ({
   id: `${source}-${target}`, source, target,
   ...(field && { condition: { field, op: "eq", value } }),
@@ -102,7 +103,7 @@ function prepareDirectApproval(workflow) {
   const commentsField = updated.fields.find(field => field.system === "approval-comments").name;
   process.prompt = process.prompt.replace(/\n(?:如果审核选择为「要求修改」，按审核意见修订上一轮结果|审核动作为「继续执行」时)[\s\S]*$/u, "") + [
     "\n如果方案选择是「同意」，执行已批准的方案，使用 approve_plan 对应的意见。如果审核选择是「要求修改」，或选择「通过」时附带修改意见，按 review 对应的意见继续处理。",
-    "如果审核选择是「通过」且没有附带意见，确认上一轮结果并收尾，避免重复执行。如果尚未审核，按本轮任务要求处理。",
+    bareApprovalInstruction,
     "方案选择：{{plan_decision}}",
     "审核选择：{{review_decision}}",
     `审核意见：{{${commentsField}}}`,
@@ -135,7 +136,7 @@ function prepareDirectApproval(workflow) {
   return updated;
 }
 
-export function prepareBasicDevelopment(workflow) {
+function preparePlanApproval(workflow) {
   const fromPlan = workflow.edges.filter(link => link.source === "approve_plan");
   if (fromPlan.length === 1 && fromPlan[0].target === "process" && fromPlan[0].feedback && !fromPlan[0].condition &&
       workflow.nodes.find(node => node.id === "review_check")?.code.includes("if state.get('plan_decision') == '拒绝':"))
@@ -166,6 +167,64 @@ export function prepareBasicDevelopment(workflow) {
   return updated;
 }
 
+export function prepareBasicDevelopment(workflow) {
+  const planned = preparePlanApproval(workflow);
+  const reviewLinks = planned.edges.filter(link => link.source === "review");
+  const dispatchLinks = planned.edges.filter(link => link.source === "review_dispatch");
+  const revise = { ...edge("review_dispatch", "process", "revise_review", true), label: "交回 Codex", feedback: true };
+  if (planned.nodes.some(node => node.id === "review_dispatch" && node.type === "python") &&
+      reviewLinks.length === 1 && reviewLinks[0].target === "review_dispatch" && !reviewLinks[0].condition &&
+      dispatchLinks.length === 2 && dispatchLinks.some(link => link.target === "process" && link.feedback &&
+        isDeepStrictEqual(link.condition, revise.condition)) &&
+      dispatchLinks.some(link => link.target === "finish" && !link.condition)) return planned;
+
+  const updated = withApprovalComments(structuredClone(planned));
+  const review = updated.nodes.find(node => node.id === "review" && node.type === "approval" &&
+    node.outputField === "review_decision");
+  const process = updated.nodes.find(node => node.id === "process" && node.type === "agent");
+  const check = updated.nodes.find(node => node.id === "review_check" && node.type === "python");
+  const finish = updated.nodes.find(node => node.id === "finish" && node.type === "python");
+  const previousCondition = { field: "review_decision", op: "ne", value: "终止" };
+  if (!review || !process || !check || !finish || reviewLinks.length !== 2 ||
+      !reviewLinks.some(link => link.target === "process" && isDeepStrictEqual(link.condition, previousCondition)) ||
+      !reviewLinks.some(link => link.target === "finish" && !link.condition) ||
+      updated.nodes.some(node => node.id === "review_dispatch") ||
+      updated.fields.some(field => field.name === "revise_review")) {
+    throw new Error("基础开发的结果审核结构需要核对");
+  }
+
+  const comments = approvalCommentsName(updated);
+  if (process.prompt.includes(bareApprovalInstruction))
+    process.prompt = process.prompt.replace(bareApprovalInstruction, "如果尚未审核，按本轮任务要求处理。");
+  process.prompt += "\n根据审核意见修订结果时，在 result 中写出可直接使用的完整正文，并保留仍适用的操作步骤。";
+  check.code = check.code.replace([
+    `if state.get('review_decision') == '通过' and not state.get('${comments}', {}).get('review', '').strip():`,
+    "    result.update({'approval_mode': 'none', 'needs_review': False})",
+    "",
+  ].join("\n"), "");
+  updated.fields.push({ name: "revise_review", type: "boolean", default: false, reducer: "replace" });
+  const dispatchX = (review.x ?? 815) + 300;
+  finish.x = Math.max(finish.x ?? 0, dispatchX + 300);
+  if (updated.positions?.end)
+    updated.positions.end.x = Math.max(updated.positions.end.x, finish.x + 300);
+  updated.nodes.push({
+    id: "review_dispatch", type: "python", name: "审核分流",
+    x: dispatchX, y: review.y ?? 380,
+    code: [
+      "decision = state.get('review_decision')",
+      `comment = state.get('${comments}', {}).get('review', '').strip()`,
+      "return {'revise_review': decision == '要求修改' or (decision == '通过' and bool(comment))}",
+    ].join("\n"),
+  });
+  updated.edges = [
+    ...updated.edges.filter(link => link.source !== "review"),
+    edge("review", "review_dispatch"),
+    revise,
+    { ...edge("review_dispatch", "finish"), label: "完成审核" },
+  ];
+  return updated;
+}
+
 export async function updateBasicDevelopmentApproval(desk, { apply = false } = {}) {
   const { workflows, agents, revision } = await desk.platform.read();
   const matches = workflows.filter(entry => entry.published?.name === "基础开发");
@@ -175,10 +234,11 @@ export async function updateBasicDevelopmentApproval(desk, { apply = false } = {
   const workflow = prepareBasicDevelopment(draft);
   const errors = validateWorkflow(workflow, agents);
   if (errors.length) throw new Error(errors.join("\n"));
-  if (workflow === draft) return "基础开发已启用方案同意和拒绝回流";
-  if (!apply) return "基础开发方案同意和拒绝回流通过配置校验";
+  const success = "基础开发已启用审核通过保留正文及有意见返回修订";
+  if (workflow === draft) return success;
+  if (!apply) return "基础开发结果审核变更通过配置校验";
   await desk.saveWorkflow({ revision, workflow, publish: true });
-  return "基础开发已启用方案同意和拒绝回流";
+  return success;
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
