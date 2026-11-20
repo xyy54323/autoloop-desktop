@@ -15,20 +15,31 @@ const card = (title, color, elements) => ({
   body: { elements },
 });
 
-export function taskCard(workspaces, issuedAt = Date.now()) {
+export function taskCard(workspaces, issuedAt = Date.now(), workflows = []) {
   const workspace = workspaces.length === 1 ? workspaces[0] : null;
-  const choice = workspace
+  const allowDefaultWorkspace = workflows.some(workflow => workflow.defaultWorkspaceId);
+  const workspaceChoice = workspace
     ? paragraph(`工作区 · ${workspace.name}`)
     : {
       tag: "select_static", name: "workspace", required: true, width: "fill",
       placeholder: plain("选择工作区"),
-      options: workspaces.map(item => ({ value: item.id, text: plain(item.name) })),
+      options: [
+        ...(allowDefaultWorkspace ? [{ value: "workflow_default", text: plain("沿用所选工作流的默认工作区") }] : []),
+        ...workspaces.map(item => ({ value: item.id, text: plain(item.name) })),
+      ],
+      ...(allowDefaultWorkspace && { initial_index: 0 }),
       behaviors: [{ type: "callback", value: { action: "select_workspace", issuedAt } }],
     };
   const submission = { action: "submit_task", issuedAt, ...(workspace && { workspaceId: workspace.id }) };
   return card("发布任务", "blue", [{
     tag: "form", name: "task_form", elements: [
-      choice,
+      ...(workflows.length ? [{
+        tag: "select_static", name: "workflow", width: "fill", placeholder: plain("选择工作流"), initial_index: 0,
+        options: [{ value: "auto", text: plain("自动分配工作流") },
+          ...workflows.map(item => ({ value: item.id, text: plain(item.name) }))],
+        behaviors: [{ type: "callback", value: { action: "select_workflow", issuedAt } }],
+      }] : []),
+      workspaceChoice,
       {
         tag: "select_static", name: "workspace_access", width: "fill",
         placeholder: plain("工作区权限"), initial_index: workspace?.workspaceAccess === "full" ? 2 : 1,
@@ -143,9 +154,10 @@ function stopTaskButton(status, stop) {
   }];
 }
 
-function statusElements({ task, taskId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, imageKeys = [] }) {
-  const details = [task, `工作区 · ${workspace}`, `工作流 · ${workflow}`];
+function statusElements({ task, taskId, runId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, imageKeys = [] }) {
+  const details = [task, workspace && `工作区 · ${workspace}`, workflow && `工作流 · ${workflow}`].filter(Boolean);
   if (taskId) details.push(`任务编号 · #${taskId}`);
+  if (runId) details.push(`运行编号 · #${runId}`);
   if (currentNode && !failure) details.push(`${status === "待确认" ? "待审核节点" : "当前节点"} · ${currentNode}`);
   return [
     paragraph(details.join("\n")),
@@ -159,10 +171,12 @@ function statusElements({ task, taskId, workspace, workflow, currentNode, status
 }
 
 export function statusCard(fields) {
-  const { status, graphKey, taskId, stop } = fields;
+  const { status, graphKey, taskId, runId, stop } = fields;
   const config = { update_multi: true, enable_forward: false };
-  if (graphKey && ["执行中", "待确认", "已派发"].includes(status))
-    return { config, elements: [...(taskId ? [paragraph(`任务编号 · #${taskId}`)] : []), graphImage(graphKey), ...stopTaskButton(status, stop)] };
+  if (graphKey && ["执行中", "待确认", "已派发"].includes(status)) {
+    const label = [taskId && `任务编号 · #${taskId}`, runId && `运行编号 · #${runId}`].filter(Boolean).join("\n");
+    return { config, elements: [...(label ? [paragraph(label)] : []), graphImage(graphKey), ...stopTaskButton(status, stop)] };
+  }
   const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };
   return {
     config,

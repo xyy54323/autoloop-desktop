@@ -45,6 +45,7 @@ test("desktop results follow the original run across approval, pagination and Fe
   const first = await scanDesktopResults({ desk, state: { runs: [task(20, "done"), task(19, "claimed"), task(18, "done")] } });
   assert.equal(first.cursor, 20);
   assert.deepEqual(first.pending, [18, 19]);
+  assert.deepEqual(first.live.map(run => run.id), [18]);
   assert.deepEqual(first.ready, []);
   flows = [{ ...base, state: "done", autoloopRun: 23, summary: "晴转多云" }];
   const next = await scanDesktopResults({
@@ -55,6 +56,56 @@ test("desktop results follow the original run across approval, pagination and Fe
   assert.deepEqual(next.ready.map(({ id, summary, stopped }) => [id, summary, !!stopped]), [
     [18, "晴转多云", false], [19, "晴", false], [21, "任务已停止。", true],
   ]);
+});
+
+test("desktop progress keeps the same card across restart and completion", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-desktop-progress-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const native = task(15, "claimed", { attempts: 0 });
+  const state = { cards: [], runs: [native] };
+  const flow = { id: "flow_15", state: "running", name: "跨端进度", hasWorkflow: true, autoloopRun: 15, originAutoloopRun: 15, taskId: 15 };
+  const record = { id: flow.id, status: "running", autoloopRun: 15, taskId: 15, workflow: { name: flow.name } };
+  const sent = [], updated = [];
+  const transport = {
+    async sendCard(_chat, card) { sent.push(card); return { message_id: "om_live_result" }; },
+    async updateCard(id, card) { updated.push({ id, card }); },
+  };
+  const desk = {
+    home,
+    async request() { return state; },
+    async configuration() { return { rules: { rules: [], agents: {} } }; },
+    platform: { async snapshot() { return { runs: [flow] }; }, async runRecord() { return record; } },
+  };
+  const connect = async () => {
+    const bridge = new FeishuConnection({ desk });
+    await bridge.loaded;
+    bridge.transport = transport;
+    bridge.phase = "connected";
+    return bridge;
+  };
+  let bridge = await connect();
+  await bridge.save({ ...bridge.settings, appId: "cli_test", owner: "ou_bound", chat: "oc_bound" });
+  await bridge.poll();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].header.title.content, "执行中");
+  assert.equal(bridge.settings.runResults.cards[15].cardStop.dispatchId, 15);
+
+  bridge = await connect();
+  await bridge.poll();
+  assert.equal(sent.length, 1);
+  assert.equal(updated.length, 0);
+  native.state = "done";
+  Object.assign(flow, { state: "done", summary: "流程已完成" });
+  record.status = "done";
+  await bridge.poll();
+  assert.equal(sent.length, 1);
+  assert.equal(updated.length, 1);
+  assert.equal(updated[0].id, "om_live_result");
+  assert.equal(updated[0].card.header.title.content, "已完成");
+  assert.match(updated[0].card.elements[0].text.content, /任务编号 · #15\n运行编号 · #15/);
+  assert(updated[0].card.elements.some(element => element.name === "task_followup_form"));
+  assert.equal(bridge.settings.taskCards.om_live_result, 15);
+  assert.deepEqual(bridge.settings.runResults, { cursor: 15, pending: [] });
 });
 
 test("desktop completion retries with the same identity and is delivered once after a restart", async t => {

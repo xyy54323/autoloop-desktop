@@ -20,6 +20,10 @@ function directoryKey(value) {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
+export function defaultFeishuWorkspace(workspaces, cwd) {
+  return cwd ? workspaces.find(workspace => directoryKey(workspace.cwd) === directoryKey(cwd)) : undefined;
+}
+
 export async function chooseFeishuAction({ desk, message, conversation, replyTo, imageNotes = "", canCapture = false, canProgress = false }) {
   const [platform, workspaces] = await Promise.all([desk.platform.read(), desk.feishuWorkspaces()]);
   const agent = platform.router.mode === "agent" && platform.agents.find(item => item.id === platform.router.agentId && isConnectedAgent(item));
@@ -28,7 +32,7 @@ export async function chooseFeishuAction({ desk, message, conversation, replyTo,
   const workflows = platform.workflows.filter(isWorkflowEnabled).map(({ published }) => ({
     id: published.id, name: published.name, description: published.description || "",
     ...(typeof published.cwd === "string" && published.cwd && {
-      default_workspace_id: workspaces.find(workspace => directoryKey(workspace.cwd) === directoryKey(published.cwd))?.id,
+      default_workspace_id: defaultFeishuWorkspace(workspaces, published.cwd)?.id,
     }),
   }));
   const directories = explicitDirectories(message);

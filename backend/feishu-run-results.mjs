@@ -1,7 +1,9 @@
-import { feishuSource } from "../shared/feishu.mjs";
+import path from "node:path";
+import { feishuSource, feishuWorkspace } from "../shared/feishu.mjs";
 import { followupId, followupSource } from "../shared/task-identity.mjs";
 
 const terminal = new Set(["done", "nothing", "failed", "cancelled"]);
+const active = new Set(["routing", "running", "waiting"]);
 
 export function taskRunResult(run, flow) {
   if (!terminal.has(run?.state)) return null;
@@ -30,6 +32,7 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
   const byId = new Map((state.runs || []).map(run => [run.id, run]));
   const cursor = Math.max(0, ...byId.keys());
   const pending = new Set(previous?.pending || []);
+  const live = [];
   const ready = [];
 
   if (previous) {
@@ -42,7 +45,7 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     for (const run of byId.values()) if (!terminal.has(run.state)) pending.add(run.id);
   }
 
-  if (previous && !pending.size) return { cursor: Math.max(cursor, previous.cursor), pending: [], ready };
+  if (previous && !pending.size) return { cursor: Math.max(cursor, previous.cursor), pending: [], live, ready };
   const workflows = flows ?? (await desk.platform.snapshot({ all: true, state })).runs;
   const byRun = new Map();
   for (const flow of workflows) {
@@ -53,9 +56,12 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     if (!previous && !terminal.has(flow.state)) pending.add(origin);
   }
 
-  if (!pending.size) return { cursor, pending: [], ready };
+  if (!pending.size) return { cursor, pending: [], live, ready };
   const { rules } = await desk.configuration();
   const byRule = new Map(rules.rules.map(rule => [rule.name, rule]));
+  const directoryKey = cwd => process.platform === "win32" ? path.normalize(cwd).toLowerCase() : path.normalize(cwd);
+  const workspaceNames = new Map(rules.rules.map(feishuWorkspace).filter(workspace => workspace?.cwd)
+    .map(workspace => [directoryKey(workspace.cwd), workspace.name]));
   async function getRun(id) {
     if (byId.has(id)) return byId.get(id);
     for (const run of (await runPage(desk, id + 1)).runs) byId.set(run.id, run);
@@ -85,7 +91,7 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     }
     const current = flow?.autoloopRun && flow.autoloopRun !== id ? await getRun(flow.autoloopRun) : original;
     const result = taskRunResult(current, flow);
-    if (!result) continue;
+    if (!result && !(flow?.hasWorkflow && active.has(flow.state))) continue;
     const record = flow && await desk.platform.runRecord(flow.id).catch(() => null);
     if (flow && !record) continue;
     if (record?.testId || record?.events?.some(event => event.source === feishuSource && event.type !== "run.manual")) {
@@ -98,7 +104,15 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
       continue;
     }
     const followup = events.find(event => event.source === followupSource && followupId.test(event.subject || ""));
-    ready.push({ id, task: record?.taskName || original.rule, flow, record, followupId: record?.followupId || followup?.subject, cwd: record?.cwd || rule?.cwd, ...result });
+    const cwd = record?.cwd || rule?.cwd;
+    const run = {
+      id, task: record?.taskName || original.rule, flow, record,
+      followupId: record?.followupId || followup?.subject, cwd,
+      workspace: cwd ? workspaceNames.get(directoryKey(cwd)) || path.basename(path.resolve(cwd)) : undefined,
+      native: current,
+    };
+    if (result) ready.push({ ...run, ...result });
+    else live.push(run);
   }
-  return { cursor: Math.max(cursor, previous?.cursor || 0), pending: [...pending].sort((a, b) => a - b), ready };
+  return { cursor: Math.max(cursor, previous?.cursor || 0), pending: [...pending].sort((a, b) => a - b), live, ready };
 }

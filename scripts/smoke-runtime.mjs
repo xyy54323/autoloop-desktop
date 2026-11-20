@@ -126,6 +126,11 @@ try {
   const fixtureImage = Buffer.from("89504e470d0a1a0a", "hex");
   const fixtureGraph = Buffer.concat([fixtureImage, Buffer.from("workflow graph")]);
   let client; const replies = [], updates = [], recognized = [], screenshots = [], approvals = [], results = [], renderedGraphs = [];
+  const elements = card => card?.elements || card?.body?.elements || [];
+  const currentCard = delivery => ({ ...delivery, card: updates.findLast(item => item.messageId === delivery.messageId)?.card || delivery.card });
+  const cardForRun = (id, status, originals = results) => originals.filter(item => item.card).map(currentCard).find(item =>
+    (!status || item.card.header?.title.content === status) &&
+    elements(item.card)[0]?.text?.content?.split("\n").includes(`运行编号 · #${id}`));
   const createTransport = options => {
     client = options;
     return {
@@ -134,7 +139,7 @@ try {
       close() {},
       sendCard: async (chat, card, uuid) => {
         assert.equal(chat, "oc_example");
-        if (card.header.title.content !== "工作流待审核") {
+        if (card.header?.title.content !== "工作流待审核") {
           const messageId = `om_result_${results.length + 1}`;
           results.push({ card, messageId, uuid });
           return { message_id: messageId };
@@ -281,15 +286,18 @@ try {
   const desktopRun = await desk.runWorkflow({ id: approvalFlow.id, cwd: home, input: "桌面手动启动的审核" });
   const localApproval = await until(async () => approvals[1], Boolean, "桌面启动的工作流向飞书发出审核");
   assert.equal(localApproval.card.body.elements[1].text.content, "桌面手动启动的审核");
-  assert.equal(results.length, 0, "waiting for approval must not publish a finished result");
+  const localLive = await until(async () => cardForRun(desktopRun.run), Boolean, "桌面任务审核期间同步实时进度");
+  assert(elements(localLive.card).some(element => element.alt?.content === "工作流进度图"));
+  assert.notEqual(localLive.card.header?.title.content, "已完成");
   const localId = buttons(localApproval)[0].behaviors[0].value.approvalId;
   assert.equal((await desk.answer({ id: localId, choice: 1, text: "不通过，先核对来源。" })).changed, true);
   assert.equal((await client.onCardAction(tap(localApproval, 0))).toast.type, "info");
   const localSettled = await until(async () => updates.find(item => item.messageId === localApproval.messageId), Boolean, "桌面审核同步到飞书");
   assert.equal(localSettled.card.body.elements[1].text.content, "已选择「停止」。\n审核意见：不通过，先核对来源。");
-  const localResult = await until(async () => results[0], Boolean, "桌面工作流结果发到飞书");
-  assert.match(localResult.card.body.elements[0].text.content, new RegExp(`运行编号 · #${desktopRun.run}$`));
-  assert.equal(localResult.card.body.elements.find(element => element.tag === "markdown").content, "桌面手动启动的审核");
+  const localResult = await until(async () => cardForRun(desktopRun.run, "已完成"), Boolean, "桌面工作流结果更新原卡");
+  assert.equal(localResult.messageId, localLive.messageId);
+  assert.match(elements(localResult.card)[0].text.content, new RegExp(`运行编号 · #${desktopRun.run}$`));
+  assert.equal(elements(localResult.card).find(element => element.tag === "markdown").content, "桌面手动启动的审核");
   await feishu.operations;
   feishu.close();
   feishu = new FeishuConnection(feishuOptions);
@@ -301,8 +309,17 @@ try {
   const cardFlow = createWorkflow("", "code");
   cardFlow.name = "卡片工作区验证";
   cardFlow.fields.push({ name: "events", type: "list", default: [], reducer: "replace" }, { name: "images", type: "list", default: [], reducer: "replace" });
-  cardFlow.nodes[0].code = 'from pathlib import Path\nreturn {"output": Path.cwd().name + "｜" + state["events"][0]["detail"], "images": ["picture.png"]}';
-  await desk.saveWorkflow({ workflow: cardFlow, publish: true });
+  const waitForMarker = marker => `import time
+for attempt in range(250):
+    if Path("${marker}").exists():
+        break
+    time.sleep(0.2)
+else:
+    raise RuntimeError("验收等待超时")`;
+  cardFlow.nodes[0].code = `from pathlib import Path
+if state["input"].startswith("从飞书完成卡补充要求"):
+${waitForMarker("continue-progress-ready").split("\n").map(line => "    " + line).join("\n")}
+return {"output": Path.cwd().name + "｜" + state["events"][0]["detail"], "images": ["picture.png"]}`;
   const routerFixture = path.join(home, "router.mjs");
   await desk.platform.update(null, settings => {
     Object.assign(settings.agents.find(agent => agent.id === "dsh"), {
@@ -313,6 +330,8 @@ try {
   const workPath = path.join(home, "选中的 工作区");
   await mkdir(workPath);
   await writeFile(path.join(workPath, "picture.png"), fixtureImage);
+  cardFlow.cwd = workPath;
+  await desk.saveWorkflow({ workflow: cardFlow, publish: true });
   await feishu.updateWorkspace({ name: "其他工作区", cwd: home });
   const { workspaces } = await feishu.updateWorkspace({ name: "选中的工作区", cwd: workPath });
   const chosen = workspaces.find(workspace => workspace.cwd === workPath);
@@ -373,7 +392,11 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const selection = notification("selection", selectedWorkspace);
   await client.onMessage(selection);
   await client.onMessage(selection);
-  const finishedCard = await until(async () => updates.find(item => item.card.header?.title.content === "已完成"), Boolean, "同一张卡片更新结果");
+  const finishedCard = await until(async () => {
+    const delivery = replies.find(item => item.id === "om_selection" && item.card);
+    const latest = delivery && currentCard(delivery);
+    return latest?.card.header?.title.content === "已完成" && latest;
+  }, Boolean, "同一张飞书任务卡片更新结果");
   const sent = replies.filter(item => item.card);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, "om_selection");
@@ -390,7 +413,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const firstRecord = await desk.platform.runRecord(firstRouted.runs.find(run => run.autoloopRun === directRun.id).id);
   const taskNumber = `任务编号 · #${firstRecord.taskId}`;
   if (initialCard.header) {
-    assert(["已派发", "执行中"].includes(initialCard.header.title.content));
+    assert(["已派发", "执行中", "已完成"].includes(initialCard.header.title.content));
   } else {
     assert.deepEqual(initialCard.elements.slice(0, 2).map(element => element.tag), ["div", "img"]);
     assert.equal(initialCard.elements[0].text.content, taskNumber);
@@ -488,7 +511,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const taskStartedOnDesktop = await desk.runWorkflow({ id: approvalFlow.id, cwd: home, input: "由当前飞书应用收到的桌面任务" });
   const firstApproval = await until(() => desk.snapshot(), snapshot => snapshot.state?.cards.find(card => card.text === "由当前飞书应用收到的桌面任务"), "桌面任务进入审核");
   await desk.answer({ id: firstApproval.state.cards.find(card => card.text === "由当前飞书应用收到的桌面任务").id, choice: 0 });
-  const desktopCard = await until(async () => results.find(item => item.card.body.elements[0].text.content.includes(`任务编号 · #${taskStartedOnDesktop.run}\n`)), Boolean, "当前飞书应用收到桌面任务卡");
+  const desktopCard = await until(async () => cardForRun(taskStartedOnDesktop.run, "已完成"), Boolean, "当前飞书应用收到桌面任务卡");
   const continuation = "手机接着补充桌面任务";
   await client.onMessage(notification("continueDesktop", continuation, { parent: desktopCard.messageId }));
   assert.match(replies.find(item => item.id === "om_continueDesktop").text, new RegExp(`#${taskStartedOnDesktop.run}`));
@@ -508,9 +531,12 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await desk.continueTask(fromDesktop);
   await followupDesk.taskFollowups.tick();
   assert.equal((await desk.platform.snapshot()).runs.filter(run => run.taskId === taskStartedOnDesktop.run).length, 2);
+  const sourceReplies = () => replies.filter(item => item.id === "om_continueDesktop");
+  const earlierLive = await until(async () => cardForRun(earlierTurn.originAutoloopRun, null, sourceReplies()), Boolean, "续接实时卡回复到本条飞书补充要求");
   await desk.answer({ id: queuedApproval.state.cards.find(card => card.text === continuation).id, choice: 0 });
-  const replyCard = await until(async () => replies.find(item => item.id === "om_continueDesktop" && item.card), Boolean, "续接结果回复到本条飞书补充要求");
-  assert.match(replyCard.card.body.elements[0].text.content, new RegExp(`任务编号 · #${taskStartedOnDesktop.run}`));
+  const replyCard = await until(async () => cardForRun(earlierTurn.originAutoloopRun, "已完成", sourceReplies()), Boolean, "续接结果更新原进度卡");
+  assert.equal(replyCard.messageId, earlierLive.messageId);
+  assert.match(elements(replyCard.card)[0].text.content, new RegExp(`任务编号 · #${taskStartedOnDesktop.run}`));
   const laterApproval = await until(async () => {
     await followupDesk.taskFollowups.tick();
     return desk.snapshot();
@@ -531,7 +557,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal(continuedRecord.workspaceAccess, "full");
   assert.equal(continuedRecord.workflow.id, cardFlow.id);
   assert.equal(continuedRecord.summary, "选中的 工作区｜电脑接着补充飞书任务");
-  await until(async () => results.find(item => item.card.body.elements[0].text.content.endsWith(`运行编号 · #${continuedFlow.originAutoloopRun}`)),
+  await until(async () => cardForRun(continuedFlow.originAutoloopRun, "已完成"),
     Boolean, "电脑续接后的结果发到飞书");
 
   await client.onMessage(notification("fresh", "新开一个工作流 直接派发原文", { parent: sent[0].messageId }));
@@ -578,8 +604,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
     assert.equal(record.taskContext, firstRecord.taskContext);
     assert.equal(record.workflow.id, cardFlow.id);
     assert.equal(record.workspaceAccess, access);
-    const delivery = await until(async () => results.find(item =>
-      item.card.body.elements[0].text.content.endsWith(`运行编号 · #${run.originAutoloopRun}`)), Boolean, "下一张可继续提交的结果卡");
+    const delivery = await until(async () => cardForRun(run.originAutoloopRun, "已完成"), Boolean, "下一张可继续提交的结果卡");
     return { run, delivery };
   }
   const cardInstruction = "从飞书完成卡补充要求\n核对原话 🚀";
@@ -590,19 +615,45 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal((await client.onCardAction(continueFromCard(finishedCard, cardInstruction, "invalid"))).toast.type, "error");
   const submissions = await Promise.all([client.onCardAction(firstSubmit), client.onCardAction({ ...firstSubmit, event_id: randomUUID() })]);
   assert.deepEqual(submissions.map(item => item.toast.type).sort(), ["info", "success"]);
+  const cardLiveRun = await until(async () => {
+    await followupDesk.taskFollowups.tick();
+    return (await desk.platform.snapshot()).runs.find(run => run.taskId === firstRecord.taskId &&
+      run.originAutoloopRun > continuedFlow.originAutoloopRun && run.state === "running");
+  }, Boolean, "结果卡续接正在执行");
+  const cardLive = await until(async () => cardForRun(cardLiveRun.originAutoloopRun), Boolean, "结果卡续接显示实时流程");
+  assert(elements(cardLive.card).some(element => element.alt?.content === "工作流进度图"));
+  await writeFile(path.join(workPath, "continue-progress-ready"), "");
   const cardTurn = await cardFollowupResult(cardInstruction, "edit", continuedFlow.originAutoloopRun);
+  assert.equal(cardTurn.delivery.messageId, cardLive.messageId);
+  assert.notEqual(cardLive.messageId, sent[0].messageId);
   const nextInstruction = "新结果卡继续，沿用上轮权限";
   const nextSubmit = continueFromCard(cardTurn.delivery, nextInstruction, "inherit");
   const { app_id: nextApp, event_id: nextEvent, ...nextAction } = nextSubmit;
   assert.equal((await client.onCardAction({ header: { app_id: nextApp, event_id: nextEvent }, event: nextAction })).toast.type, "success");
   const nextTurn = await cardFollowupResult(nextInstruction, "edit", cardTurn.run.originAutoloopRun);
   assert.equal((await desk.platform.snapshot()).runs.filter(run => run.taskId === firstRecord.taskId).length, 4);
-  assert(nextTurn.delivery.card.body.elements.some(element => element.name === "task_followup_form"));
+  assert(elements(nextTurn.delivery.card).some(element => element.name === "task_followup_form"));
   console.log("PASS Feishu completion forms use the original task, workspace and workflow; permission changes, inheritance and duplicate callbacks are handled");
 
   await client.onMessage(notification("newTaskForm", "发任务"));
-  const newTaskForm = await until(async () => replies.find(item => item.id === "om_newTaskForm")?.card, Boolean, "当前私聊收到新任务表单");
-  assert.deepEqual(newTaskForm.body.elements[0].elements.find(item => item.name === "workspace_access").options.map(item => item.value), ["edit", "full"]);
+  const formDelivery = await until(async () => replies.find(item => item.id === "om_newTaskForm" && item.card), Boolean, "当前私聊收到新任务表单");
+  const formElements = formDelivery.card.body.elements[0].elements;
+  assert.deepEqual(formElements.find(item => item.name === "workspace_access").options.map(item => item.value), ["edit", "full"]);
+  assert(formElements.find(item => item.name === "workflow").options.some(option => option.value === cardFlow.id));
+  assert(formElements.find(item => item.name === "workspace").options.some(option => option.value === "workflow_default"));
+  const formText = "表单用默认工作区";
+  const submitForm = {
+    app_id: feishu.settings.appId, operator: { open_id: "ou_example" },
+    context: { open_chat_id: "oc_example", open_message_id: formDelivery.messageId },
+    action: { tag: "button", value: formElements.find(item => item.name === "submit_task").behaviors[0].value,
+      form_value: { task: formText, workflow: cardFlow.id, workspace: "workflow_default", workspace_access: "edit" } },
+  };
+  assert.equal((await client.onCardAction(submitForm)).toast.type, "success");
+  const formResult = await until(async () => results.map(currentCard).find(item =>
+    item.card.header?.title.content === "已完成" &&
+      elements(item.card).some(element => element.tag === "markdown" && element.content.endsWith(formText))),
+  Boolean, "发布卡沿用所选工作流的默认工作区");
+  assert.match(elements(formResult.card)[0].text.content, /工作区 · 选中的工作区/);
 
   feishu.close();
   feishu = new FeishuConnection(feishuOptions);
@@ -621,6 +672,7 @@ return {"output": "准备完成"}`;
   failedFlow.nodes.push({ id: "finish_retry", name: "等待依赖", type: "python", code: `from pathlib import Path
 if not Path("retry-ready.txt").exists():
     raise RuntimeError("重试测试缺少依赖 " + str(Path.cwd()))
+${waitForMarker("retry-progress-ready")}
 return {"output": state["output"] + "，飞书重试成功"}` });
   failedFlow.edges.find(edge => edge.target === "__end__").target = "finish_retry";
   failedFlow.edges.push({ id: "finish-retry-end", source: "finish_retry", target: "__end__" });
@@ -656,6 +708,13 @@ return {"output": state["output"] + "，飞书重试成功"}` });
   const retryTaps = await Promise.all([client.onCardAction(retryClick), client.onCardAction({ ...retryClick, event_id: randomUUID() })]);
   assert.deepEqual(retryTaps.map(item => item.toast.type).sort(), ["info", "success"]);
   assert.equal((await desk.retryWorkflow({ id: failedId })).duplicate, true, "desktop and Feishu share the same retry queue");
+  const retryLiveRun = await until(async () => {
+    await followupDesk.taskFollowups.tick();
+    return (await desk.platform.snapshot()).runs.find(run => run.taskId === failedRun.taskId && run.id !== failedId && run.state === "running");
+  }, Boolean, "重试工作流进入运行中");
+  const retryLive = await until(async () => cardForRun(retryLiveRun.originAutoloopRun), Boolean, "重试发送实时进度卡");
+  assert(elements(retryLive.card).some(element => element.alt?.content === "工作流进度图"));
+  await writeFile(path.join(workPath, "retry-progress-ready"), "");
   const retried = await until(async () => {
     await followupDesk.taskFollowups.tick();
     return (await desk.platform.snapshot()).runs.find(run => run.taskId === failedRun.taskId && run.id !== failedId && run.state === "done");
@@ -666,8 +725,9 @@ return {"output": state["output"] + "，飞书重试成功"}` });
   assert.equal(retryRecord.workspaceAccess, failedRun.workspaceAccess);
   assert.equal(retryRecord.taskContext, failedRun.taskContext);
   assert.equal(await readFile(path.join(workPath, "retry-prepared.txt"), "utf8"), "x");
-  const retriedCard = await until(async () => results.find(item => item.card.body.elements[0].text.content
-    .endsWith(`运行编号 · #${retried.originAutoloopRun}`)), Boolean, "重试结果返回原私聊");
+  const retriedCard = await until(async () => cardForRun(retried.originAutoloopRun, "已完成"), Boolean, "重试结果返回原私聊");
+  assert.equal(retriedCard.messageId, retryLive.messageId);
+  assert.notEqual(retriedCard.messageId, failureCard.messageId);
   assert.match(JSON.stringify(retriedCard.card), /准备完成，飞书重试成功/);
   console.log("PASS Feishu shows the failed node and reason, rejects another user, deduplicates manual retry and returns the recovered result");
 
@@ -735,6 +795,27 @@ return {"output": state["output"] + "，飞书重试成功"}` });
   await assert.rejects(stat(path.join(workPath, "after-stop.txt")), { code: "ENOENT" });
   assert.equal((await tapStop(cancel)).toast.type, "info");
   console.log("PASS the Feishu stop button confirms, checks the exact attempt, submits once and updates the original card after native cancellation");
+
+  const startedLocally = await desk.runWorkflow({ id: stopFlow.id, cwd: workPath, input: "桌面运行由飞书停止" });
+  const desktopProgress = await until(async () => {
+    const item = cardForRun(startedLocally.run);
+    return item && actionButton(item.card) && item;
+  }, Boolean, "桌面启动的工作流在飞书显示停止按钮");
+  const desktopStopButton = actionButton(desktopProgress.card);
+  assert.equal(desktopStopButton.value.dispatchId, String(startedLocally.run));
+  await until(() => desk.platform.runRecord(desktopStopButton.value.runId),
+    record => record.nodes?.process?.status === "running", "桌面停止验收节点实际开始");
+  const desktopStop = await tapStop({
+    ...cancel, context: { ...cancel.context, open_message_id: desktopProgress.messageId },
+    action: { tag: "button", value: desktopStopButton.value },
+  });
+  assert.equal(desktopStop.toast.type, "success");
+  const desktopStopped = await until(async () => cardForRun(startedLocally.run, "已停止"), Boolean, "飞书停止桌面任务并更新原卡");
+  assert.equal(desktopStopped.messageId, desktopProgress.messageId);
+  assert(!actionButton(desktopStopped.card));
+  assert.equal((await desk.getPlatform()).runs.find(run => run.id === desktopStopButton.value.runId).state, "cancelled");
+  await assert.rejects(stat(path.join(workPath, "after-stop.txt")), { code: "ENOENT" });
+  console.log("PASS a desktop-started run can be stopped from its one Feishu progress card");
 
   await feishu.disconnect();
   assert.equal((await feishu.status()).enabled, false);
