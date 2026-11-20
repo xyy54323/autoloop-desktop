@@ -374,7 +374,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const sent = replies.filter(item => item.card);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, "om_selection");
-  assert.ok(sent[0].card.header?.title.content === "已派发" || sent[0].card.elements.every(element => element.tag === "img"));
+  const initialCard = sent[0].card;
   assert.equal(finishedCard.messageId, sent[0].messageId);
   assert.match(finishedCard.card.elements[0].text.content, /执行手机任务验收.*选中的工作区.*卡片工作区验证/s);
   assert(!JSON.stringify(finishedCard.card).includes(workPath), "private paths must not be sent to Feishu");
@@ -385,6 +385,15 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   assert.equal(directRun.events[0].summary, selectedWorkspace);
   const firstRouted = await until(() => desk.platform.snapshot(), state => state.runs.some(run => run.autoloopRun === directRun.id && run.state === "done"), "查工作流原始输入");
   const firstRecord = await desk.platform.runRecord(firstRouted.runs.find(run => run.autoloopRun === directRun.id).id);
+  const taskNumber = `任务编号 · #${firstRecord.taskId}`;
+  if (initialCard.header) {
+    assert.equal(initialCard.header.title.content, "已派发");
+  } else {
+    assert.deepEqual(initialCard.elements.map(element => element.tag), ["div", "img"]);
+    assert.equal(initialCard.elements[0].text.content, taskNumber);
+    assert.equal(initialCard.elements[1].img_key, "img_workflow_graph");
+  }
+  assert(finishedCard.card.elements[0].text.content.split("\n").includes(taskNumber));
   assert.equal(firstRecord.input, originalTask);
   assert.equal(firstRecord.state.events[0].detail, originalTask);
   assert.equal(firstRecord.state.events[0].userRequest, selectedWorkspace);
