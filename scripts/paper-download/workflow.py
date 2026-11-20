@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import time
+from contextlib import contextmanager
 from ipaddress import ip_address
 from pathlib import Path
 from socket import getaddrinfo
@@ -171,7 +172,6 @@ class NoRedirect(HTTPRedirectHandler):
 class Zotero:
     base = "http://127.0.0.1:23119/api/"
     library = "users/0/"
-    name = "论文下载"
 
     def __init__(self, folder):
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -192,8 +192,8 @@ class Zotero:
         except (OSError, ValueError):
             self.key = None
 
-    def request(self, route, data=None, headers=None, timeout=20):
-        request = Request(self.base + route, data=data, headers=headers or {})
+    def request(self, route, data=None, headers=None, timeout=20, method=None):
+        request = Request(self.base + route, data=data, headers=headers or {}, method=method)
         with self.opener.open(request, timeout=timeout) as response:
             return response.headers, response.read()
 
@@ -229,14 +229,14 @@ class Zotero:
         _, result = self.request(self.library + route, headers={"Zotero-Server-ID": self.server})
         return json.loads(result)
 
-    def post(self, route, data, headers):
+    def post(self, route, data, headers, method="POST"):
         for attempt in range(2):
             if not self.key:
                 self.authorize()
             try:
                 return self.request(self.library + route, data, {
                     **headers, "Zotero-Server-ID": self.server, "Zotero-API-Key": self.key,
-                })[1]
+                }, method=method)[1]
             except HTTPError as error:
                 if error.code != 401 or attempt:
                     raise
@@ -250,20 +250,47 @@ class Zotero:
             raise RuntimeError(f"Zotero 创建记录失败（{failure.get('code', '未知错误')}）。")
         return item["key"]
 
-    def collection(self):
+    def collection(self, name, parent=None):
         matches = [
-            record["key"] for record in self.get("collections/top")
-            if record["data"]["name"] == self.name
+            record["key"] for record in self.get(f"collections/{parent}/collections" if parent else "collections/top")
+            if record["data"]["name"] == name
         ]
         if len(matches) > 1:
-            raise RuntimeError("Zotero 有多个同名的「论文下载」顶层集合，请先保留一个。")
-        return matches[0] if matches else self.create("collections", {"name": self.name})
+            raise RuntimeError(f"Zotero 有多个同名的「{name}」集合，请先保留一个。")
+        return matches[0] if matches else self.create("collections", {
+            "name": name, **({"parentCollection": parent} if parent else {}),
+        })
 
-    def attach(self, key, content):
+    @contextmanager
+    def write_lock(self):
+        with self.key_path.with_suffix(".lock").open("a+b") as lock:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            except OSError:
+                raise RuntimeError("另一个工作流正在写入 Zotero，请稍后重试。") from None
+            yield
+
+    def set_collections(self, key, *, add, remove=()):
+        route = f"items/{key}"
+        for attempt in range(3):
+            record = self.get(route)
+            previous = record["data"]["collections"]
+            collections = list(dict.fromkeys([*(value for value in previous if value not in remove), *add]))
+            if collections == previous:
+                return
+            headers = {"Content-Type": "application/json", "If-Unmodified-Since-Version": str(record["version"])}
+            try:
+                self.post(route, self.encode({"collections": collections}), headers, method="PATCH")
+                return
+            except HTTPError as error:
+                if error.code != 412 or attempt == 2:
+                    raise
+
+    def attach(self, key, content, filename="全文.pdf"):
         checksum = hashlib.md5(content).hexdigest()
         route = f"items/{key}/file"
         parameters = {
-            "md5": checksum, "filename": "全文.pdf", "filesize": len(content),
+            "md5": checksum, "filename": filename, "filesize": len(content),
             "mtime": int(time.time() * 1000),
         }
         headers = {"Content-Type": "application/x-www-form-urlencoded", "If-None-Match": "*"}
@@ -275,6 +302,43 @@ class Zotero:
             raise RuntimeError("Zotero 返回了无法识别的上传地址。")
         self.request(path.removeprefix("/api/"), content, {"Content-Type": "application/octet-stream"})
         self.post(route, urlencode({"upload": grant["uploadKey"]}).encode("ascii"), headers)
+
+    def pdf_attachment(self, parent, title, filename, content, existing=()):
+        pending = next((child["key"] for child in existing if child["data"].get("linkMode") == "imported_file"), None)
+        attachment = pending or self.create("items", {
+            "itemType": "attachment", "parentItem": parent, "linkMode": "imported_file",
+            "title": title, "contentType": "application/pdf", "filename": filename,
+        })
+        self.attach(attachment, content, filename)
+
+
+UNPROCESSED = "未处理"
+PROCESSED = "已处理"
+TRANSLATIONS = {"mono": "中文版", "dual": "中英对照版"}
+
+
+def project_collections(zotero, name):
+    parent = zotero.collection(name)
+    return zotero.collection(UNPROCESSED, parent), zotero.collection(PROCESSED, parent)
+
+
+def classify_processed(zotero, item):
+    groups = zotero.get("collections")
+    parents = {record["key"] for record in groups if not record["data"].get("parentCollection")}
+    done = {
+        record["data"]["parentCollection"]: record["key"]
+        for record in groups
+        if record["data"]["name"] == PROCESSED and record["data"].get("parentCollection") in parents
+    }
+    sources = set(item["data"]["collections"])
+    moves = {
+        record["key"]: done[record["data"]["parentCollection"]]
+        for record in groups
+        if record["key"] in sources and record["data"]["name"] == UNPROCESSED
+        and record["data"].get("parentCollection") in done
+    }
+    if moves:
+        zotero.set_collections(item["key"], add=list(moves.values()), remove=moves)
 
 
 def zotero_item(paper, collection):
@@ -313,6 +377,7 @@ def import_paper(zotero, collection, paper, records):
     attachments = [
         child for child in zotero.get(f"items/{parent}/children")
         if child["data"].get("contentType") == "application/pdf"
+        and child["data"].get("title") not in TRANSLATIONS.values()
     ] if parent else []
     if any(child["data"].get("md5") for child in attachments):
         return "已有"
@@ -321,12 +386,7 @@ def import_paper(zotero, collection, paper, records):
     content = download_pdf(paper["pdf_url"])
     if not parent:
         parent = zotero.create("items", zotero_item(paper, collection))
-    pending = next((child["key"] for child in attachments if child["data"].get("linkMode") == "imported_file"), None)
-    attachment = pending or zotero.create("items", {
-        "itemType": "attachment", "parentItem": parent, "linkMode": "imported_file",
-        "title": "全文 PDF", "contentType": "application/pdf", "filename": "全文.pdf",
-    })
-    zotero.attach(attachment, content)
+    zotero.pdf_attachment(parent, "全文 PDF", "全文.pdf", content, attachments)
     return "已导入"
 
 
@@ -336,19 +396,18 @@ def save(state):
     prefix = [f"有 {len(failures)} 组检索未完成。", ""] if failures else []
     if not papers:
         return {"output": "\n".join([*prefix, "没有找到符合研究方向的论文。"])}
+    project = (state.get("project") or "").strip() or Path.cwd().name
+    if not project or len(project) > 120:
+        raise ValueError("请填写不超过 120 字的研究方向或项目名称。")
     folder = Path(__file__).resolve().parent
     zotero = Zotero(folder)
-    with (folder / f"zotero-{zotero.server}.lock").open("a+b") as lock:
-        try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        except OSError:
-            raise RuntimeError("另一个论文下载正在导入 Zotero，请稍后重试。") from None
-        collection = zotero.collection()
-        records = zotero.get(f"collections/{collection}/items/top")
+    with zotero.write_lock():
+        pending, processed = project_collections(zotero, project)
+        records = [*zotero.get(f"collections/{pending}/items/top"), *zotero.get(f"collections/{processed}/items/top")]
         output = []
         for paper in papers:
             try:
-                outcome = import_paper(zotero, collection, paper, records)
+                outcome = import_paper(zotero, pending, paper, records)
             except HTTPError as error:
                 outcome = f"获取或导入失败（HTTP {error.code}）"
             except (RuntimeError, ValueError) as error:
@@ -360,5 +419,5 @@ def save(state):
     new = sum(outcome == "已导入" for outcome, line in output)
     existing = sum(outcome == "已有" for outcome, line in output)
     remaining = len(output) - new - existing
-    summary = f"Zotero「论文下载」已导入 {new} 篇，已有 {existing} 篇，未取得或导入 {remaining} 篇。"
+    summary = f"Zotero「{project} → 未处理」新增 {new} 篇，项目已有 {existing} 篇，未取得或导入 {remaining} 篇。"
     return {"output": "\n".join([*prefix, summary, "", *(line for outcome, line in output)])}

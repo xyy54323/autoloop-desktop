@@ -10,20 +10,21 @@ import { createWorkflow } from "../../shared/workflows.mjs";
 const name = "论文下载";
 const packageSpec = "paper-search-mcp==0.1.4";
 
-function paperSearchCommand() {
+export function paperPackageCommand(packageSpec, program) {
   const uv = process.env.AUTOLOOP_PAPER_UV || (existsSync("F:/tool/uv/uv.exe") ? "F:/tool/uv/uv.exe" : "uv");
   const python = process.env.AUTOLOOP_PAPER_PYTHON || (existsSync("F:/env/python/python.exe") ? "F:/env/python/python.exe" : "");
-  return [uv, "tool", "run", ...(python ? ["--python", python] : []), "--from", packageSpec, "paper-search"];
+  return [uv, "tool", "run", ...(python ? ["--python", python] : []), "--from", packageSpec, program];
 }
 
-export function paperWorkflow(agent, pythonFile, command = paperSearchCommand()) {
+export function paperWorkflow(agent, pythonFile, command = paperPackageCommand(packageSpec, "paper-search")) {
   const workflow = createWorkflow(agent);
   Object.assign(workflow, {
     name,
-    description: "根据研究方向检索相关论文，将开放 PDF 和论文条目一起保存到 Zotero 的「论文下载」集合。",
+    description: "根据研究方向检索相关论文，将开放 PDF 和论文条目一起保存到 Zotero 的项目集合下。",
   });
   workflow.fields[0].description = "研究方向、研究问题或项目简介";
   workflow.fields.push(
+    { name: "project", type: "string", default: "", input: true, reducer: "replace", description: "Zotero 研究方向或项目名称，可留空沿用工作目录名称" },
     { name: "queries", type: "string", default: "[]", reducer: "replace", description: "检索词" },
     { name: "candidates", type: "list", default: [], reducer: "replace", description: "检索到的候选论文" },
     { name: "failed_queries", type: "list", default: [], reducer: "replace", description: "请求失败的检索式" },
@@ -61,30 +62,51 @@ export function paperWorkflow(agent, pythonFile, command = paperSearchCommand())
   return workflow;
 }
 
-export async function installPaperDownload(desk = new DeskService({ home: process.env.AUTOLOOP_DESK_HOME })) {
+export async function installPaperTool(desk, file, label, extension) {
+  const source = await readFile(file);
+  const checksum = createHash("sha256").update(source).digest("hex").slice(0, 16);
+  const folder = path.join(desk.home, "desk", "workflow-tools");
+  const destination = path.join(folder, `${label}_${checksum}.${extension}`);
+  await mkdir(folder, { recursive: true });
+  try {
+    await writeFile(destination, source, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error.code !== "EEXIST" || !(await readFile(destination)).equals(source)) throw error;
+  }
+  return destination;
+}
+
+export const installZoteroTool = desk => installPaperTool(desk, new URL("workflow.py", import.meta.url), "paper_download", "py");
+
+export async function installPaperDownload(desk = new DeskService({ home: process.env.AUTOLOOP_DESK_HOME }), { update = false } = {}) {
   if (process.platform !== "win32") throw new Error("论文下载工作流需要 Windows 上的 Zotero 桌面应用。");
   const configuration = await desk.platform.read();
   const existing = configuration.workflows.find(entry => [entry.draft.name, entry.published?.name].includes(name));
-  if (existing) return { id: existing.id, name, enabled: existing.enabled, existing: true };
+  if (existing && !update) return { id: existing.id, name, enabled: existing.enabled, existing: true };
 
   const agents = configuration.agents.filter(isConnectedAgent);
   const agent = agents.find(candidate => candidate.id === "codex") || agents[0];
   if (!agent) throw new Error("请先在 Autoloop 接入一个可用的 Agent。");
-  const source = await readFile(new URL("workflow.py", import.meta.url));
-  const checksum = createHash("sha256").update(source).digest("hex").slice(0, 16);
-  const folder = path.join(desk.home, "desk", "workflow-tools");
-  const pythonFile = path.join(folder, `paper_download_${checksum}.py`);
-  await mkdir(folder, { recursive: true });
-  try {
-    await writeFile(pythonFile, source, { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    if (error.code !== "EEXIST" || !(await readFile(pythonFile)).equals(source)) throw error;
+  const recipe = paperWorkflow(agent.id, await installZoteroTool(desk));
+  const workflow = existing?.draft || recipe;
+  if (existing) {
+    const searchNode = workflow.nodes.find(node => node.id === "search" && node.type === "python");
+    const saveNode = workflow.nodes.find(node => node.id === "save" && node.type === "python");
+    if (!searchNode || !saveNode || !saveNode.code.includes('recipe["save"]')) {
+      throw new Error("同名工作流的下载节点结构已更改，请从原工作流迁移。");
+    }
+    searchNode.code = recipe.nodes.find(node => node.id === "search").code;
+    saveNode.code = recipe.nodes.find(node => node.id === "save").code;
+    if (!workflow.fields.some(field => field.name === "project")) {
+      workflow.fields.push(recipe.fields.find(field => field.name === "project"));
+    }
+    workflow.description = recipe.description;
   }
-  const workflow = paperWorkflow(agent.id, pythonFile);
-  await desk.saveWorkflow({ revision: configuration.revision, workflow, publish: true });
-  return { id: workflow.id, name, enabled: true, agent: agent.id };
+  const enabled = existing?.enabled ?? true;
+  await desk.saveWorkflow({ revision: configuration.revision, workflow, publish: enabled });
+  return { id: workflow.id, name, enabled, updated: Boolean(existing) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  console.log(JSON.stringify(await installPaperDownload()));
+  console.log(JSON.stringify(await installPaperDownload(undefined, { update: process.argv.includes("--update") })));
 }

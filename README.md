@@ -33,9 +33,15 @@ Agent 状态分三层：「已发现」代表存在配置、安装目录、桌�
 
 #### 论文下载到 Zotero
 
-在 Windows 上接入一个 Agent，安装 uv，并在 Zotero 10+ 的「设置 → 高级」开启本地应用通信。在项目根目录运行 `node scripts/paper-download/install.mjs`，在本机 Autoloop 创建并启用「论文下载」。已有同名工作流时保留原工作流。uv 和 Python 的位置可用 `AUTOLOOP_PAPER_UV` 和 `AUTOLOOP_PAPER_PYTHON` 指定。
+在 Windows 上接入一个 Agent，安装 uv，并在 Zotero 10+ 的「设置 → 高级」开启本地应用通信。在项目根目录运行 `node scripts/paper-download/install.mjs`，在本机 Autoloop 创建并启用「论文下载」。已有同名工作流时可用 `--update` 更新归档节点。uv 和 Python 的位置可用 `AUTOLOOP_PAPER_UV` 和 `AUTOLOOP_PAPER_PYTHON` 指定。
 
-在「工作流 → 论文下载 → 运行测试」选择项目目录并填写研究方向或项目简介。流程用 paper-search 检索 OpenAlex，筛选并获取最多 10 篇开放 PDF，存入 Zotero 的「论文下载」集合。第一次写入时 Zotero 会提示授权；选择「始终允许」后，Autoloop 使用 Windows 用户加密保存授权。重复运行时复用集合内按 DOI 或来源编号识别的条目，并补齐先前上传失败的附件。
+在「工作流 → 论文下载 → 运行测试」选择工作目录并填写研究方向或项目简介，`project` 指定 Zotero 顶层集合名称，留空沿用工作目录名。流程用 paper-search 检索 OpenAlex，筛选并获取最多 10 篇开放 PDF，存入「项目名 → 未处理」。第一次写入时 Zotero 会提示授权。选择「始终允许」后，Autoloop 使用 Windows 用户加密保存授权。重复运行会查阅同一项目的两个状态集合，并补齐先前上传失败的原文附件。
+
+#### 批量翻译 Zotero 论文
+
+在 Autoloop 接入 DeepSeek Harness 后，运行 `node scripts/paper-translate/install.mjs`。在「工作流 → 论文翻译 → 运行测试」中每行输入一个 DOI 或 Zotero 条目链接，一次输入 1–5 篇。一个工作流运行中最多 5 篇并行。遇到同 DOI 的多个条目或多个原文附件时，使用对应的 Zotero 条目或 PDF 附件链接。
+
+工作流用 PDFMathTranslate-next 排版并通过 DeepSeek Harness 翻译，译文使用 Autoloop 中给 Harness 选的模型。中文版和中英对照版作为附件保存到同一篇论文。两份译稿均入库后，论文从项目的「未处理」转入「已处理」。每篇单独记录结果，重跑时补齐缺的译稿。
 
 原有直接调用 Harness 的任务仍可使用。工作流任务每次触发开启一次新的流程执行，人工确认后从该次执行的 checkpoint 恢复。
 
