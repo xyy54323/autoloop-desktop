@@ -49,21 +49,25 @@
             <span class="nav-icon" data-icon="messages"></span>消息接入
           </button>
         </nav>
-        <div class="list-heading">
-          <span id="list-label">任务列表</span
-          ><button
-            id="add-item"
-            class="icon-button"
-            aria-label="新建任务"
-            title="新建任务 · Ctrl+N"
-            data-icon="plus"
-          ></button>
+        <div class="sidebar-list-region">
+          <div class="sidebar-list-tools">
+            <div class="list-heading">
+              <span id="list-label">任务列表</span
+              ><button
+                id="add-item"
+                class="icon-button"
+                aria-label="新建任务"
+                title="新建任务 · Ctrl+N"
+                data-icon="plus"
+              ></button>
+            </div>
+            <div class="search-wrap">
+              <span data-icon="search"></span
+              ><input id="search" placeholder="搜索任务" aria-label="搜索" />
+            </div>
+          </div>
+          <div id="item-list" class="item-list"></div>
         </div>
-        <div class="search-wrap">
-          <span data-icon="search"></span
-          ><input id="search" placeholder="搜索任务" aria-label="搜索" />
-        </div>
-        <div id="item-list" class="item-list"></div>
         <button class="nav-item settings-entry" data-view="settings"><span class="nav-icon" data-icon="settings"></span>设置</button>
         <div class="sidebar-bottom">
           <span id="connection-dot" class="connection-dot"></span

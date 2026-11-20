@@ -309,11 +309,20 @@ nav {
 .search-wrap input::placeholder {
   color: #6a7682;
 }
-.item-list {
+.sidebar-list-region {
   flex: 1;
-  overflow: auto;
-  margin-top: 9px;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
 }
+.sidebar-list-tools {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flow-root;
+  background: var(--sidebar);
+}
+.item-list { margin-top: 9px; }
 .list-item {
   width: 100%;
   text-align: left;

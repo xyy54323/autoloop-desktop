@@ -9,6 +9,7 @@ import { createWorkflow } from "../../shared/workflows.mjs";
 
 const name = "论文下载";
 const packageSpec = "paper-search-mcp==0.1.4";
+const referencesField = { name: "downloaded_refs", type: "list", default: [], reducer: "replace", description: "可翻译的 Zotero 原文附件链接" };
 
 export function paperPackageCommand(packageSpec, program) {
   const uv = process.env.AUTOLOOP_PAPER_UV || (existsSync("F:/tool/uv/uv.exe") ? "F:/tool/uv/uv.exe" : "uv");
@@ -29,6 +30,7 @@ export function paperWorkflow(agent, pythonFile, command = paperPackageCommand(p
     { name: "candidates", type: "list", default: [], reducer: "replace", description: "检索到的候选论文" },
     { name: "failed_queries", type: "list", default: [], reducer: "replace", description: "请求失败的检索式" },
     { name: "selected_papers", type: "string", default: "[]", reducer: "replace", description: "通过相关性筛选的来源 ID" },
+    structuredClone(referencesField),
   );
   const script = `from runpy import run_path\nrecipe = run_path(${JSON.stringify(pythonFile)})`;
   workflow.nodes = [
@@ -78,6 +80,18 @@ export async function installPaperTool(desk, file, label, extension) {
 
 export const installZoteroTool = desk => installPaperTool(desk, new URL("workflow.py", import.meta.url), "paper_download", "py");
 
+export function upgradePaperDownloadOutput(workflow, pythonFile) {
+  const next = structuredClone(workflow);
+  const save = next.nodes.find(node => node.id === "save" && node.type === "python");
+  const lines = save?.code?.trim().split(/\r?\n/) || [];
+  if (lines.length !== 3 || lines[0] !== "from runpy import run_path" ||
+      !lines[1].startsWith("recipe = run_path(") || lines[2] !== 'return recipe["save"](state)')
+    throw new Error("论文下载的保存节点已自定义，无法自动迁移。");
+  save.code = `from runpy import run_path\nrecipe = run_path(${JSON.stringify(pythonFile)})\nreturn recipe["save"](state)`;
+  if (!next.fields.some(field => field.name === "downloaded_refs")) next.fields.push(structuredClone(referencesField));
+  return next;
+}
+
 export async function installPaperDownload(desk = new DeskService({ home: process.env.AUTOLOOP_DESK_HOME }), { update = false } = {}) {
   if (process.platform !== "win32") throw new Error("论文下载工作流需要 Windows 上的 Zotero 桌面应用。");
   const configuration = await desk.platform.read();
@@ -87,16 +101,15 @@ export async function installPaperDownload(desk = new DeskService({ home: proces
   const agents = configuration.agents.filter(isConnectedAgent);
   const agent = agents.find(candidate => candidate.id === "codex") || agents[0];
   if (!agent) throw new Error("请先在 Autoloop 接入一个可用的 Agent。");
-  const recipe = paperWorkflow(agent.id, await installZoteroTool(desk));
-  const workflow = existing?.draft || recipe;
+  const pythonFile = await installZoteroTool(desk);
+  const recipe = paperWorkflow(agent.id, pythonFile);
+  const workflow = existing ? upgradePaperDownloadOutput(existing.draft, pythonFile) : recipe;
   if (existing) {
     const searchNode = workflow.nodes.find(node => node.id === "search" && node.type === "python");
-    const saveNode = workflow.nodes.find(node => node.id === "save" && node.type === "python");
-    if (!searchNode || !saveNode || !saveNode.code.includes('recipe["save"]')) {
+    if (!searchNode) {
       throw new Error("同名工作流的下载节点结构已更改，请从原工作流迁移。");
     }
     searchNode.code = recipe.nodes.find(node => node.id === "search").code;
-    saveNode.code = recipe.nodes.find(node => node.id === "save").code;
     if (!workflow.fields.some(field => field.name === "project")) {
       workflow.fields.push(recipe.fields.find(field => field.name === "project"));
     }

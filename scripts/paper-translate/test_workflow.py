@@ -1,6 +1,8 @@
 import runpy
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parent
@@ -35,6 +37,38 @@ class PaperWorkflowTest(unittest.TestCase):
     def test_run_rejects_more_than_five_inputs_before_accessing_zotero(self):
         with self.assertRaisesRegex(ValueError, "1–5"):
             recipe["resolve"]({"input": "\n".join(map(str, range(6)))}, {}, None)
+
+    def test_download_returns_only_successful_original_attachment_links(self):
+        class Library:
+            def write_lock(self):
+                return nullcontext()
+
+            def get(self, route):
+                if route.endswith("/children"):
+                    return [
+                        {"key": "TRANSL01", "data": {"title": "中文版", "contentType": "application/pdf", "md5": "ready"}},
+                        {"key": "EXISTING", "data": {"title": "全文 PDF", "contentType": "application/pdf", "md5": "ready"}},
+                    ]
+                return [{"key": "PARENT01", "data": {"extra": "OpenAlex: W1"}}]
+
+            def create(self, route, data):
+                return "PARENT02"
+
+            def pdf_attachment(self, *args):
+                return "DOWNLOA1"
+
+        def paper(index, url):
+            return {"id": f"W{index}", "title": f"Paper {index}", "doi": "", "authors": [], "date": "", "abstract": "", "pdf_url": url}
+
+        state = {"candidates": [paper(1, ""), paper(2, "https://example.org/source.pdf"), paper(3, "")],
+                 "selected_papers": '["W1","W2","W3"]', "failed_queries": [], "project": "测试"}
+        with patch.dict(common["save"].__globals__, {"Zotero": lambda _: Library(),
+                        "project_collections": lambda *_: ("pending", "processed"),
+                        "download_pdf": lambda _: b"%PDF"}):
+            result = common["save"](state)
+        self.assertEqual(result["downloaded_refs"], ["zotero://select/library/items/EXISTING", "zotero://select/library/items/DOWNLOA1"])
+        self.assertIn("缺少开放 PDF", result["output"])
+        self.assertEqual(common["save"]({**state, "candidates": []})["downloaded_refs"], [])
 
 
 if __name__ == "__main__":

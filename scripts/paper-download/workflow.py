@@ -310,6 +310,7 @@ class Zotero:
             "title": title, "contentType": "application/pdf", "filename": filename,
         })
         self.attach(attachment, content, filename)
+        return attachment
 
 
 UNPROCESSED = "未处理"
@@ -379,15 +380,17 @@ def import_paper(zotero, collection, paper, records):
         if child["data"].get("contentType") == "application/pdf"
         and child["data"].get("title") not in TRANSLATIONS.values()
     ] if parent else []
-    if any(child["data"].get("md5") for child in attachments):
-        return "已有"
+    ready = [child for child in attachments if child["data"].get("md5")]
+    if ready:
+        existing = next((child for child in ready if child["data"].get("title") == "全文 PDF"), ready[0])
+        return "已有", existing["key"]
     if not paper["pdf_url"]:
-        return "缺少开放 PDF"
+        return "缺少开放 PDF", None
     content = download_pdf(paper["pdf_url"])
     if not parent:
         parent = zotero.create("items", zotero_item(paper, collection))
-    zotero.pdf_attachment(parent, "全文 PDF", "全文.pdf", content, attachments)
-    return "已导入"
+    attachment = zotero.pdf_attachment(parent, "全文 PDF", "全文.pdf", content, attachments)
+    return "已导入", attachment
 
 
 def save(state):
@@ -395,19 +398,22 @@ def save(state):
     failures = state["failed_queries"]
     prefix = [f"有 {len(failures)} 组检索未完成。", ""] if failures else []
     if not papers:
-        return {"output": "\n".join([*prefix, "没有找到符合研究方向的论文。"])}
+        return {"output": "\n".join([*prefix, "没有找到符合研究方向的论文。"]), "downloaded_refs": []}
     project = (state.get("project") or "").strip() or Path.cwd().name
     if not project or len(project) > 120:
         raise ValueError("请填写不超过 120 字的研究方向或项目名称。")
     folder = Path(__file__).resolve().parent
     zotero = Zotero(folder)
+    refs = []
     with zotero.write_lock():
         pending, processed = project_collections(zotero, project)
         records = [*zotero.get(f"collections/{pending}/items/top"), *zotero.get(f"collections/{processed}/items/top")]
         output = []
         for paper in papers:
             try:
-                outcome = import_paper(zotero, pending, paper, records)
+                outcome, attachment = import_paper(zotero, pending, paper, records)
+                if attachment:
+                    refs.append(f"zotero://select/library/items/{attachment}")
             except HTTPError as error:
                 outcome = f"获取或导入失败（HTTP {error.code}）"
             except (RuntimeError, ValueError) as error:
@@ -420,4 +426,5 @@ def save(state):
     existing = sum(outcome == "已有" for outcome, line in output)
     remaining = len(output) - new - existing
     summary = f"Zotero「{project} → 未处理」新增 {new} 篇，项目已有 {existing} 篇，未取得或导入 {remaining} 篇。"
-    return {"output": "\n".join([*prefix, summary, "", *(line for outcome, line in output)])}
+    return {"output": "\n".join([*prefix, summary, "", *(line for outcome, line in output)]),
+            "downloaded_refs": list(dict.fromkeys(refs))}

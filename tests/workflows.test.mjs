@@ -21,6 +21,8 @@ import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 import { workflowGroup } from "../shared/workflow-library.mjs";
 import { workflowFailure } from "../shared/workflow-retry.mjs";
 import { translationWorkflow } from "../scripts/paper-translate/install.mjs";
+import { paperProcessingWorkflow } from "../scripts/paper-processing/install.mjs";
+import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
@@ -238,6 +240,40 @@ test("workflow modules preserve folders and published versions, isolate State an
   assert.equal(result.text, "中文输入-第一版 · 审核意见", result.error);
   assert.equal(await readFile(path.join(f.home, "module-start.txt"), "utf8"), "x");
 });
+test("paper processing transfers exact attachment links in groups of five and skips empty batches", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const download = createWorkflow("", "code");
+  download.name = "论文下载";
+  download.publishedAt = "download-version";
+  download.modulePorts = { inputs: ["input", "project"], outputs: ["output", "downloaded_refs"] };
+  download.fields.push(
+    { name: "project", type: "string", default: "", reducer: "replace" },
+    { name: "downloaded_refs", type: "list", default: [], reducer: "replace" },
+  );
+  download.nodes[0].code = 'return {"output": "下载结果", "downloaded_refs": [f"zotero://select/library/items/PDF{index:05}" for index in range(int(state["input"]))]}';
+  const translation = createWorkflow("", "code");
+  translation.name = "论文翻译";
+  translation.publishedAt = "translate-version";
+  translation.modulePorts = { inputs: ["input"], outputs: ["output"] };
+  translation.nodes[0].code = 'refs = state["input"].splitlines()\nassert 1 <= len(refs) <= 5\nreturn {"output": "\\n".join(refs)}';
+  const sources = [download, translation].map(published => ({ id: published.id, published }));
+  const draft = paperProcessingWorkflow(download, translation);
+  const published = resolveWorkflowModules(draft, sources);
+  assert.deepEqual(validateWorkflow(published, f.settings.agents), []);
+  f.settings.workflows = [{ id: draft.id, draft, published }];
+  await f.save();
+  for (const [count, batches] of [[0, 0], [5, 1], [8, 2]]) {
+    const session = `papers-${count}`;
+    const out = await f.invoke({ workflow: draft.id, session, input: String(count) });
+    assert.ok(!out.error, out.error);
+    const record = await new DeskService({ home: f.home }).platform.runRecord(session);
+    assert.equal(record.status, "done");
+    assert.equal(Object.keys(record.nodes).filter(id => /^translate_(first|second)$/.test(id)).length, batches);
+    assert.equal((out.text.match(/zotero:\/\/select\/library\/items\/PDF\d+/g) || []).length, count);
+    if (!count) assert.match(out.text, /没有可翻译/);
+  }
+});
+
 test("paper translation runs five visible Agent branches and joins their results once", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const recipe = path.join(f.home, "translation.py");

@@ -544,7 +544,7 @@ function renderConnection() {
 function renderSidebar() {
   const navView = view === "about" ? "settings" : view === "scheduler" ? "agents" : view;
   const hideItems = ["overview", "settings", "connections", "tools"].includes(navView);
-  $(".list-heading").hidden = $("#item-list").hidden = hideItems;
+  $(".sidebar-list-region").hidden = hideItems;
   document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === navView));
   $("#section-title").textContent = viewNames[view];
   $("#window-caption").textContent = viewNames[view];
