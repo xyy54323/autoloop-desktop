@@ -1337,6 +1337,16 @@ main {
 .preference-row input:checked { background: #4e6d59; }
 .preference-row input:checked::after { left: 18px; }
 .preference-row input:focus-visible { outline: 2px solid #7c9987; outline-offset: 3px; }
+.preference-row input:disabled, .preference-row label:has(+ input:disabled) { cursor: default; }
+.settings-link { width: 100%; padding: 0; gap: 12px; font-size: 16px; text-align: left; cursor: pointer; }
+.settings-link:hover { color: var(--accent); }
+.settings-link-value { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+#version-notes[open] .settings-link-value svg { transform: rotate(90deg); }
+.release-notes { padding: 14px 0; border-bottom: 1px solid var(--line); }
+.release-notes h2 { margin: 0 0 8px; font-size: 15px; }
+.release-notes ul { margin: 0; padding-left: 22px; }
+.release-notes p { margin: 0; }
+.update-status { color: var(--muted); font-size: 14px; }
 .workflow-card { min-height: var(--compact-row-height); padding: 8px 14px; gap: 8px 16px; }
 .workflow-open { gap: 2px; }
 .workflow-card strong { font-size: 16px; line-height: 1.35; }

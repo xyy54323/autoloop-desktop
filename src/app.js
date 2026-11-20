@@ -31,6 +31,8 @@ import { createOverview } from "./overview.js";
 import { mountConnections } from "./connections.js";
 import { mountTools } from "./tools-ui.js";
 import { approvalCommentLimit, approvalSession } from "../shared/approval-card.mjs";
+import { version } from "../package.json";
+import releaseNotes from "./release-notes.json";
 
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) =>
@@ -109,6 +111,7 @@ const viewNames = {
   workflows: "工作流",
   scheduler: "调度设置",
   settings: "设置",
+  about: "关于",
   connections: "消息接入",
   tools: "工具",
 };
@@ -539,12 +542,14 @@ function renderConnection() {
 }
 
 function renderSidebar() {
-  $(".list-heading").hidden = $("#item-list").hidden = ["overview", "settings", "connections", "tools"].includes(view);
-  document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === (view === "scheduler" ? "agents" : view)));
+  const navView = view === "about" ? "settings" : view === "scheduler" ? "agents" : view;
+  const hideItems = ["overview", "settings", "connections", "tools"].includes(navView);
+  $(".list-heading").hidden = $("#item-list").hidden = hideItems;
+  document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === navView));
   $("#section-title").textContent = viewNames[view];
   $("#window-caption").textContent = viewNames[view];
   if (platformUI.sidebar(view)) return;
-  if (["settings", "overview", "connections", "tools"].includes(view)) {
+  if (hideItems) {
     $("#list-label").textContent = ""; $("#item-list").innerHTML = "";
     $("#add-item").hidden = true; $(".search-wrap").hidden = true; return;
   }
@@ -1306,9 +1311,59 @@ async function saveAgent() {
 
 function renderSettings() {
   $("#toolbar-actions").innerHTML = "";
-  $("#document-title").textContent = "设置";
+  $("#document-title").textContent = viewNames[view];
   $("#status-left").textContent = "";
-  setPageContent(`<article class="document"><h1>设置</h1><div class="preference-row"><label for="preference-autosave">自动保存</label><input id="preference-autosave" type="checkbox" role="switch" ${autoSaveEnabled() ? "checked" : ""}></div><p class="help">关闭后用“保存”或 Ctrl+S。</p><section id="background-settings" hidden><div class="preference-row"><label for="preference-background">登录 Windows 后在后台启动</label><input id="preference-background" type="checkbox" role="switch"></div><p class="help">关闭窗口会收起到托盘。从托盘菜单选择「退出」可停止后台接收。</p></section></article>`);
+  if (view === "about") {
+    const notes = releaseNotes[version];
+    setPageContent(`<article class="document">
+      <div class="page-heading">
+        <button type="button" class="button subtle" id="back-settings" aria-label="返回设置">${icon("arrow")}</button>
+        <h1>关于</h1>
+      </div>
+      <details id="version-notes">
+        <summary class="preference-row settings-link">
+          <span>版本号</span><span class="settings-link-value">${escape(version)} ${icon("chevron")}</span>
+        </summary>
+        <div class="release-notes">
+          <h2>更新说明</h2>
+          ${notes?.length ? `<ul>${notes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : "<p>此版本暂无更新说明。</p>"}
+        </div>
+      </details>
+      <div class="preference-row">
+        <button type="button" class="button" disabled aria-describedby="update-status">检查更新</button>
+        <span class="update-status" id="update-status">更新服务尚未接入</span>
+      </div>
+      <div class="preference-row">
+        <label for="preference-auto-update">自动更新</label>
+        <input id="preference-auto-update" type="checkbox" role="switch" disabled aria-describedby="update-status">
+      </div>
+    </article>`);
+    $("#back-settings").onclick = () => {
+      view = "settings";
+      render();
+      $("#open-about").focus();
+    };
+    return;
+  }
+  setPageContent(`<article class="document">
+    <h1>设置</h1>
+    <div class="preference-row">
+      <label for="preference-autosave">自动保存</label>
+      <input id="preference-autosave" type="checkbox" role="switch" ${autoSaveEnabled() ? "checked" : ""}>
+    </div>
+    <section id="background-settings" hidden>
+      <div class="preference-row">
+        <label for="preference-background">登录 Windows 后在后台启动</label>
+        <input id="preference-background" type="checkbox" role="switch">
+      </div>
+    </section>
+    <button type="button" class="preference-row settings-link" id="open-about">关于 ${icon("chevron")}</button>
+  </article>`);
+  $("#open-about").onclick = () => {
+    view = "about";
+    render();
+    $("#back-settings").focus();
+  };
   $("#preference-autosave").onchange = event => {
     try { setAutoSave(event.target.checked); clearTimeout(autoSaveTimer); platformUI.preferencesChanged(); }
     catch (error) { event.target.checked = autoSaveEnabled(); toast(error.message, true); }
@@ -1341,7 +1396,7 @@ function render() {
   renderSidebar();
   renderConnection();
   $("#dirty-indicator").hidden = !dirty;
-  if (view === "settings") renderSettings();
+  if (view === "settings" || view === "about") renderSettings();
   if (view === "tools") {
     $("#toolbar-actions").innerHTML = "";
     $("#status-left").textContent = "";
