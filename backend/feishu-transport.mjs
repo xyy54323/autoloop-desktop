@@ -114,9 +114,32 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onB
     verify: tokenForApp,
     start: () => socket.start({ eventDispatcher: dispatcher }),
     close: () => socket.close({ force: true }),
+    configureMenus(menus) {
+      return send(`/application/v7/applications/${encodeURIComponent(appId)}/ability`, {
+        bot: {
+          enable: true, bot_menu_enable: true, bot_menu_display_strategy: 3,
+          bot_menus: menus.map(({ id, name, eventKey }, index) => ({
+            menu_id: id, parent_menu_id: "", sort: index + 1, default_name: name, i18n_name: { zh_cn: name },
+            event_key: eventKey, menu_content_type: 2,
+          })),
+        },
+      }, "PATCH");
+    },
+    publishMenus() {
+      return send(`/application/v7/applications/${encodeURIComponent(appId)}/publish`, {
+        remark: "扫码接入 Autoloop，启用原生任务菜单",
+        changelog: "新增任务进度与任务发布菜单",
+        mobile_default_ability: "bot", pc_default_ability: "bot",
+      }, "POST");
+    },
     sendCard(chatId, card, uuid) {
       return send("/im/v1/messages?receive_id_type=chat_id", {
         receive_id: chatId, msg_type: "interactive", content: JSON.stringify(card), uuid,
+      });
+    },
+    sendCardToUser(openId, card, uuid) {
+      return send("/im/v1/messages?receive_id_type=open_id", {
+        receive_id: openId, msg_type: "interactive", content: JSON.stringify(card), uuid,
       });
     },
     reply(messageId, text, uuid, card) {
