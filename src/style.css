@@ -1341,11 +1341,9 @@ main {
 .settings-link { width: 100%; padding: 0; gap: 12px; font-size: 16px; text-align: left; cursor: pointer; }
 .settings-link:hover { color: var(--accent); }
 .settings-link-value { display: flex; align-items: center; gap: 8px; color: var(--muted); }
-#version-notes[open] .settings-link-value svg { transform: rotate(90deg); }
-.release-notes { padding: 14px 0; border-bottom: 1px solid var(--line); }
-.release-notes h2 { margin: 0 0 8px; font-size: 15px; }
-.release-notes ul { margin: 0; padding-left: 22px; }
-.release-notes p { margin: 0; }
+.release-notes { width: 520px; max-height: calc(100vh - 48px); }
+.release-notes ul { margin: 12px 0 0; padding-left: 22px; line-height: 1.6; overflow-wrap: anywhere; }
+.release-notes p { margin: 12px 0 0; }
 .update-status { color: var(--muted); font-size: 14px; }
 .workflow-card { min-height: var(--compact-row-height); padding: 8px 14px; gap: 8px 16px; }
 .workflow-open { gap: 2px; }

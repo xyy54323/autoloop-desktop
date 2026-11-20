@@ -1320,15 +1320,9 @@ function renderSettings() {
         <button type="button" class="button subtle" id="back-settings" aria-label="返回设置">${icon("arrow")}</button>
         <h1>关于</h1>
       </div>
-      <details id="version-notes">
-        <summary class="preference-row settings-link">
-          <span>版本号</span><span class="settings-link-value">${escape(version)} ${icon("chevron")}</span>
-        </summary>
-        <div class="release-notes">
-          <h2>更新说明</h2>
-          ${notes?.length ? `<ul>${notes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : "<p>此版本暂无更新说明。</p>"}
-        </div>
-      </details>
+      <button type="button" class="preference-row settings-link" id="show-version-notes" aria-haspopup="dialog">
+        <span>版本号</span><span class="settings-link-value">${escape(version)} ${icon("chevron")}</span>
+      </button>
       <div class="preference-row">
         <button type="button" class="button" disabled aria-describedby="update-status">检查更新</button>
         <span class="update-status" id="update-status">更新服务尚未接入</span>
@@ -1337,7 +1331,15 @@ function renderSettings() {
         <label for="preference-auto-update">自动更新</label>
         <input id="preference-auto-update" type="checkbox" role="switch" disabled aria-describedby="update-status">
       </div>
+      <dialog class="app-confirm release-notes" id="version-notes" aria-labelledby="version-notes-title">
+        <div class="confirm-heading">
+          <h2 id="version-notes-title">更新说明</h2>
+          <form method="dialog"><button class="icon-button confirm-close" aria-label="关闭" autofocus>×</button></form>
+        </div>
+        ${notes?.length ? `<ul>${notes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : "<p>此版本暂无更新说明。</p>"}
+      </dialog>
     </article>`);
+    $("#show-version-notes").onclick = () => $("#version-notes").showModal();
     $("#back-settings").onclick = () => {
       view = "settings";
       render();
@@ -1463,7 +1465,7 @@ async function refresh(initial = false) {
       renderConnection();
       renderSidebar();
       if (view === "connections") void refreshConnections?.();
-      else if (revisionChanged && !dirty && !busy && view !== "tools" && !platformUI.known(view)) render();
+      else if (revisionChanged && !dirty && !busy && view !== "tools" && view !== "about" && !platformUI.known(view)) render();
       else if (view === "tasks") { renderTaskActivity(); renderTaskList(); }
       else if (view === "overview") overviewUI.update(db, allRuns());
       else if (
