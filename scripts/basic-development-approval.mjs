@@ -74,37 +74,78 @@ export function addExecutionApproval(workflow) {
 
 export function prepareBasicDevelopment(workflow) {
   const choices = ["通过", "要求修改", "终止"];
-  const revision = edge("review", "process", "review_decision", choices[1]);
+  const resume = edge("review_resolution", "process", "approval_action", "继续");
+  resume.condition.op = "contains";
+  const hasEdge = (graph, expected) => graph.edges.some(link =>
+    link.source === expected.source && link.target === expected.target && isDeepStrictEqual(link.condition, expected.condition));
+  if (workflow.nodes.some(node => node.id === "review_resolution") &&
+      !workflow.nodes.some(node => node.id === "execute_plan") &&
+      [resume, edge("review", "review_resolution"), edge("approve_plan", "review_resolution")].every(
+        expected => hasEdge(workflow, expected))) return workflow;
   const planned = addExecutionApproval(workflow);
   const updated = withApprovalComments(structuredClone(planned));
   const process = updated.nodes.find(node => node.id === "process" && node.type === "agent");
   const check = updated.nodes.find(node => node.id === "review_check" && node.type === "python");
   const review = updated.nodes.find(node => node.id === "review" && node.type === "approval");
-  const execute = updated.nodes.find(node => node.id === "execute_plan" && node.type === "agent");
+  const planApproval = updated.nodes.find(node => node.id === "approve_plan" && node.type === "approval");
+  const finish = updated.nodes.find(node => node.id === "finish" && node.type === "python");
+  const checksResult = check?.code.includes("not state.get('plan_decision')") &&
+    (check.code.includes("'approval_mode': 'review'}") ||
+      check.code.includes("'approval_mode': 'review', 'review_decision': '', 'plan_decision': ''}"));
   const reviewEdges = updated.edges.filter(link => link.source === "review");
-  if (process?.contextKey && execute?.contextKey && isDeepStrictEqual(review?.options, choices) &&
-      reviewEdges.some(link => link.target === revision.target && isDeepStrictEqual(link.condition, revision.condition))) {
-    return workflow;
-  }
-  if (!process || !execute || review?.outputField !== "review_decision" ||
-      !check?.code.includes("'approval_mode': 'review'}") || !check.code.includes("not state.get('plan_decision')") ||
-      reviewEdges.length !== 1 || reviewEdges[0].target !== "finish" || reviewEdges[0].condition) {
-    throw new Error("基础开发的结果审核结构需要核对");
+  const knownReview = reviewEdges.every(link => [
+    edge("review", "finish"), edge("review", "process", "review_decision", "要求修改"),
+  ].some(expected => link.target === expected.target && isDeepStrictEqual(link.condition, expected.condition)));
+  if (!process || !planApproval || !finish || review?.outputField !== "review_decision" || !checksResult || !knownReview ||
+      !hasEdge(updated, edge("approve_plan", "execute_plan", "plan_decision", "同意")) ||
+      !hasEdge(updated, edge("review", "finish")) ||
+      updated.fields.some(field => ["approval_action", "review_feedback"].includes(field.name))) {
+    throw new Error("基础开发的审核结构需要核对");
   }
 
   process.contextKey ||= randomUUID();
-  execute.contextKey ||= randomUUID();
   review.options = choices;
   const commentsField = updated.fields.find(field => field.system === "approval-comments").name;
-  process.prompt += [
-    "\n如果审核选择为「要求修改」，按审核意见修订上一轮结果，并完成相应验证。该选择允许继续处理原任务范围内的修订。",
+  process.prompt = process.prompt.split("\n如果审核选择为「要求修改」，按审核意见修订上一轮结果")[0] + [
+    "\n审核动作为「继续执行」时，按已经批准的方案开始执行。审核动作为「继续修改」时，按审核意见修订上一轮结果。完成后重新判断是否需要审核。",
+    "审核动作：{{approval_action}}",
+    "方案选择：{{plan_decision}}",
     "审核选择：{{review_decision}}",
-    `审核意见按节点记录，采用 review 对应的意见：{{${commentsField}}}`,
+    "审核意见：{{review_feedback}}",
     "上一轮结果：{{output}}",
   ].join("\n");
-  check.code = check.code.replace("'approval_mode': 'review'}", "'approval_mode': 'review', 'review_decision': '', 'plan_decision': ''}")
-    .replace("'approval_mode': ('execute'", "'review_decision': '', 'plan_decision': '',\n    'approval_mode': ('execute'");
-  updated.edges.splice(updated.edges.indexOf(reviewEdges[0]), 0, revision);
+  const reset = "'review_decision': '', 'plan_decision': '', 'approval_action': '', 'review_feedback': ''";
+  check.code = check.code.replace(", 'review_decision': '', 'plan_decision': ''}", "}")
+    .replace("    'review_decision': '', 'plan_decision': '',\n", "")
+    .replace("'approval_mode': 'review'}", `'approval_mode': 'review', ${reset}}`)
+    .replace("'approval_mode': ('execute'", `${reset},\n    'approval_mode': ('execute'`)
+    .replace("not state.get('plan_decision')", "state.get('approval_action') != '继续执行'");
+  updated.fields.push(
+    { name: "approval_action", type: "string", default: "", reducer: "replace", description: "审核后的处理动作" },
+    { name: "review_feedback", type: "string", default: "", reducer: "replace", description: "本轮审核意见" },
+  );
+  updated.nodes = updated.nodes.filter(node => node.id !== "execute_plan");
+  updated.nodes.push({
+    id: "review_resolution", type: "python", name: "处理审核意见", x: 1130, y: 90,
+    code: [
+      "plan = state.get('plan_decision')",
+      "review = state.get('review_decision')",
+      `comments = state.get('${commentsField}', {})`,
+      "comment = comments.get('approve_plan' if plan else 'review', '')",
+      "if plan:",
+      "    action = '继续执行' if plan == '同意' else '终止'",
+      "elif review == '终止':",
+      "    action = '终止'",
+      "else:",
+      "    action = '继续修改' if review == '要求修改' or comment.strip() else '结束'",
+      "return {'approval_action': action, 'review_feedback': comment}",
+    ].join("\n"),
+  });
+  updated.edges = [
+    ...updated.edges.filter(link => !["review", "approve_plan", "execute_plan"].includes(link.source)),
+    edge("review", "review_resolution"), edge("approve_plan", "review_resolution"),
+    resume, edge("review_resolution", "finish"),
+  ];
   return updated;
 }
 

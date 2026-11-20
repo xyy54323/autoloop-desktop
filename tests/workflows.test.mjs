@@ -225,15 +225,16 @@ test("development approvals execute plans and send revisions back to the origina
   const workflow = prepareBasicDevelopment(original);
   assert.equal(prepareBasicDevelopment(workflow), workflow);
   assert.deepEqual(prepareBasicDevelopment(addExecutionApproval(original)).edges, workflow.edges);
+  assert.equal(workflow.nodes.filter(node => node.type === "agent").length, 1);
   assert.deepEqual(validateWorkflow(workflow, f.settings.agents), []);
   f.settings.workflows[0] = { id: workflow.id, draft: workflow, published: workflow };
   await f.save();
   await writeFile(f.settings.agents[0].launch.args[0], `
     const prompt = process.argv.at(-1);
-    const executing = prompt.startsWith('用户已经同意');
-    if (executing && (!prompt.includes('原始任务') || !prompt.includes('改动范围') || !prompt.includes('审批补充'))) process.exit(1);
-    const revising = prompt.includes('审核选择：要求修改');
-    if (revising && (!prompt.includes('复核后补测试') || !prompt.includes('上一轮结果：改动范围') || !process.argv.includes('--session-id'))) process.exit(1);
+    const executing = prompt.includes('审核动作：继续执行');
+    if (executing && (!prompt.includes('上一轮结果：改动范围') || !prompt.includes('审核意见：审批补充') || !process.argv.includes('--session-id'))) process.exit(1);
+    const revising = prompt.includes('审核动作：继续修改');
+    if (revising && (!prompt.includes('审核意见：复核后补测试') || !prompt.includes('上一轮结果：改动范围') || !process.argv.includes('--session-id'))) process.exit(1);
     const result = executing ? '已执行方案' : revising ? '已补测试' : '改动范围';
     const reply = { result, needs_review: true, continue_after_approval: !prompt.includes('只审核结果') };
     console.log(JSON.stringify({ type: 'session', sessionId: 'existing-development-session' }));
@@ -241,7 +242,7 @@ test("development approvals execute plans and send revisions back to the origina
   `);
 
   const answer = path.join(f.home, "answer.json");
-  async function respond(session, choice, text = "审批补充") {
+  async function respond(session, choice, text = "") {
     const { interrupt } = JSON.parse(await readFile(path.join(f.home, "desk", "runs", session, "run.json")));
     await writeFile(answer, JSON.stringify({ answers: [{ ...workflowApprovalIdentity(session, interrupt.id), title: interrupt.title,
       choice, chosen: interrupt.options[choice], text }] }));
@@ -249,20 +250,26 @@ test("development approvals execute plans and send revisions back to the origina
   }
   const planTitle = "是否同意按此方案继续执行？";
   assert.match((await f.invoke({ session: "approved-plan" })).text, new RegExp(planTitle));
-  assert.match((await respond("approved-plan", 0)).text, /结果是否通过？/);
-  assert.equal((await respond("approved-plan", 0)).text, "已执行方案");
-  assert.equal(f.events.filter(event => event.type === "node_end" && event.node === "execute_plan").length, 1);
+  assert.match((await respond("approved-plan", 0, "审批补充")).text, /结果是否通过？/);
+  assert.match((await respond("approved-plan", 0)).text, /已执行方案/);
+  const processVisits = () => f.events.filter(event => event.type === "node_end" && event.node === "process").length;
+  assert.equal(processVisits(), 2);
 
   await f.invoke({ session: "declined-plan" });
   assert.match((await respond("declined-plan", 1)).text, /执行方案已拒绝/);
+  assert.equal(processVisits(), 3);
   assert.match((await f.invoke({ session: "review-only", input: "只审核结果" })).text, /结果是否通过？/);
   const revision = await respond("review-only", 1, "复核后补测试");
   assert.match(revision.text, /已补测试/);
-  const processVisits = f.events.filter(event => event.type === "node_end" && event.node === "process").length;
+  const beforeDuplicate = processVisits();
   assert.equal((await f.invoke({ session: "review-only", context: answer })).text, revision.text);
-  assert.equal(f.events.filter(event => event.type === "node_end" && event.node === "process").length, processVisits);
-  assert.equal((await respond("review-only", 2)).text, "已补测试");
-  assert.equal(f.events.filter(event => event.type === "node_end" && event.node === "execute_plan").length, 1);
+  assert.equal(processVisits(), beforeDuplicate);
+  assert.match((await respond("review-only", 2, "终止并保留记录")).text, /已补测试/);
+  assert.equal(processVisits(), beforeDuplicate);
+
+  await f.invoke({ session: "pass-with-opinion", input: "只审核结果" });
+  assert.match((await respond("pass-with-opinion", 0, "复核后补测试")).text, /已补测试/);
+  assert.equal(processVisits(), beforeDuplicate + 2);
 });
 
 test("approval resumes the saved graph and branches on the user's actual choice", { skip: !runtimeAvailable }, async t => {
