@@ -125,7 +125,7 @@ test("paper processing labels clear adjacent branches and retain independently m
   assert(loop.points.at(-2).x < loop.points.at(-1).x);
 });
 
-test("the selected arrow deforms across its turns while its two ports stay fixed", () => {
+test("dragging the selected arrow smooths every turn and holds its two ports", () => {
   const source = { id: "translate", x: 815, y: 60, ...size("translate") };
   const target = { id: "batch", x: 510, y: 220, ...size("batch") };
   const links = [edge(source, target, { label: "取下一批", feedback: true })];
@@ -144,6 +144,16 @@ test("the selected arrow deforms across its turns while its two ports stay fixed
   assert.deepEqual(edited.labelAnchor, original.labelAnchor);
   assert(!close(edited.segments[0][2], original.segments[0][2]));
   assert(!close(edited.segments.at(-2)[2], original.segments.at(-2)[2]));
+  for (const [index, [, approach, corner]] of edited.segments.slice(0, -1).entries()) {
+    const [departure] = edited.segments[index + 1];
+    const ax = corner.x - approach.x, ay = corner.y - approach.y;
+    const bx = departure.x - corner.x, by = departure.y - corner.y;
+    const scale = Math.hypot(ax, ay) * Math.hypot(bx, by);
+    assert(ax * bx + ay * by > 0);
+    assert(Math.abs(ax * by - ay * bx) < scale * 1e-5);
+  }
+  assert.equal(edited.segments[0][0].y, edited.points[0].y);
+  assert.equal(edited.segments.at(-1)[1].y, edited.points.at(-1).y);
 });
 
 test("two arrows can overlap while the selected arrow moves beyond that shared stretch", () => {

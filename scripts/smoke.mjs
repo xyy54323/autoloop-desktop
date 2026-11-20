@@ -2058,7 +2058,19 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     const cursor = new DOMPoint(x, from.y).matrixTransform(line.getScreenCTM()).toJSON();
     return { from, to, cursor };
   });
-  await dragEdge(lane.cursor.x, lane.cursor.y, 0, 45);
+  await page.mouse.move(lane.cursor.x, lane.cursor.y);
+  await page.mouse.down();
+  await page.mouse.move(lane.cursor.x, lane.cursor.y + 45, { steps: 9 });
+  await page.waitForFunction(() => {
+    const { segments } = document.querySelector("#workflow-graph")._edgeRoutes.get("repeat");
+    return segments.slice(0, -1).every(([, approach, corner], index) => {
+      const [departure] = segments[index + 1];
+      const ax = corner.x - approach.x, ay = corner.y - approach.y;
+      const bx = departure.x - corner.x, by = departure.y - corner.y;
+      return ax * bx + ay * by > 0 && Math.abs(ax * by - ay * bx) < Math.hypot(ax, ay) * Math.hypot(bx, by) * 1e-5;
+    });
+  }, null, { timeout: 4000 });
+  await page.mouse.up();
   const distantPointMoved = await returnLine.evaluate((_, { from, to }) => {
     const { points } = document.querySelector("#workflow-graph")._edgeRoutes.get("repeat");
     return points.some(point => point.x > to.x + (from.x - to.x) * .22 &&
@@ -2085,7 +2097,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await dragEdge(separatedGrab.x, separatedGrab.y, 14, 42);
   assert.notEqual(await summaryLine.getAttribute("d"), repositioned);
   assert.equal(await translationLine.getAttribute("d"), sibling);
-  console.log("PASS dragging one whole arrow through an overlap, the other arrow stays in place, undo and reload");
+  console.log("PASS whole dragged arrow stays smooth at every corner, overlap, undo and reload");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

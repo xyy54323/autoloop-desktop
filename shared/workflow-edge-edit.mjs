@@ -78,21 +78,44 @@ function weight(position, peak, end) {
   return { value: fraction * fraction * (3 - 2 * fraction), slope: sign * 6 * fraction * (1 - fraction) / span };
 }
 
+function direction(from, to) {
+  const x = to.x - from.x, y = to.y - from.y;
+  const length = Math.hypot(x, y);
+  return length > 1e-7 ? { x: x / length, y: y / length, length } : null;
+}
+
+function smoothTurns(from, segments) {
+  for (let index = 0; index < segments.length - 1; index++) {
+    const segment = segments[index], next = segments[index + 1];
+    const start = segments[index - 1]?.[2] ?? from, corner = segment[2], end = next[2];
+    const incoming = direction(segment[1], corner) ?? direction(start, corner);
+    const outgoing = direction(corner, next[0]) ?? direction(corner, end);
+    if (!incoming || !outgoing || Math.hypot(incoming.x - outgoing.x, incoming.y - outgoing.y) < 1e-5) continue;
+
+    const tangent = direction({ x: 0, y: 0 }, { x: incoming.x + outgoing.x, y: incoming.y + outgoing.y })
+      ?? direction(start, end) ?? { x: -incoming.y, y: incoming.x };
+    const length = Math.min(direction(start, corner)?.length ?? incoming.length,
+      direction(corner, end)?.length ?? outgoing.length) / 3;
+    segment[1] = { x: corner.x - tangent.x * length, y: corner.y - tangent.y * length };
+    next[0] = { x: corner.x + tangent.x * length, y: corner.y + tangent.y * length };
+  }
+}
+
 export function moveWorkflowLine({ from, to, segments, distances, knot }, pointer) {
   const grabbed = segments[knot - 1][2];
   const dx = pointer.x - grabbed.x, dy = pointer.y - grabbed.y;
   const move = (point, amount) => ({ x: point.x + dx * amount, y: point.y + dy * amount });
   const weights = distances.map(position => weight(position, distances[knot], distances.at(-1)));
-  const offsets = segments.map(([first, second, end], index) => {
+  const curve = segments.map(([first, second, end], index) => {
     const span = (distances[index + 1] - distances[index]) / 3;
     const a = weights[index], b = weights[index + 1];
-    const controls = [move(first, a.value + a.slope * span), move(second, b.value - b.slope * span), move(end, b.value)];
-    return controls.flatMap((point, control) => {
-      const reference = between(from, to, (index + (control + 1) / 3) / segments.length);
-      return [point.x - reference.x, point.y - reference.y];
-    });
+    return [move(first, a.value + a.slope * span), move(second, b.value - b.slope * span), move(end, b.value)];
   });
-  return { segments: offsets };
+  smoothTurns(from, curve);
+  return { segments: curve.map((segment, index) => segment.flatMap((point, control) => {
+    const reference = between(from, to, (index + (control + 1) / 3) / curve.length);
+    return [point.x - reference.x, point.y - reference.y];
+  })) };
 }
 
 export function restoreWorkflowLine(from, to, curve) {
