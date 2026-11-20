@@ -51,7 +51,9 @@ Agent 状态分三层：「已发现」代表存在配置、安装目录、桌�
 
 Windows 用户可双击 `Autoloop-Setup-版本-x64.exe`，在安装向导中选择目录。开始菜单提供 Autoloop 快捷方式，桌面图标可选。安装包自带调度核心、Node.js 和 LangGraph 环境，启动时沿用已有的本机数据，卸载后任务和配置仍在 `%USERPROFILE%\.agent-autoloop`。连接外部 Agent 时需要先安装并登录该 Agent。
 
-构建 Windows 安装包用 `npm run package:win`，产物在 `artifacts/installer/`。构建需要 Node.js 24 x64、嵌入式 Python 3.13 x64、uv、Inno Setup 和原调度项目的 Git 检出。构建脚本中的路径可通过 `AUTOLOOP_PACKAGE_CORE`、`AUTOLOOP_PACKAGE_PYTHON`、`AUTOLOOP_PACKAGE_UV`、`AUTOLOOP_PACKAGE_ISCC`、`AUTOLOOP_PACKAGE_GIT` 指定。
+构建 Windows 安装包用 `npm run package:win`，产物在 `artifacts/installer/`。构建需要 Node.js 24 x64、Git、嵌入式 Python 3.13 x64、uv 和 Inno Setup。默认从当前 Git 提交的 `core/` 打包调度核心，克隆桌面仓库即可取得这份源码。构建脚本中的工具路径可通过 `AUTOLOOP_PACKAGE_PYTHON`、`AUTOLOOP_PACKAGE_UV`、`AUTOLOOP_PACKAGE_ISCC`、`AUTOLOOP_PACKAGE_GIT` 指定。如需使用独立的核心检出，可以用 `AUTOLOOP_PACKAGE_CORE` 指向含固定上游提交的仓库。
+
+`core/` 通过 Git subtree 导入上游 `KKKKhazix/agent-autoloop`。同步时先拉取需要的上游提交，再用 `git subtree merge --prefix=core --squash <上游提交>` 导入，同步更新 `scripts/package-win.mjs` 的核心版本并运行集成测试。
 
 每次发布先同步更新 `package.json` 和 `package-lock.json` 的版本，构建并验证安装包，然后在私有分发仓库上传同版本的安装包。Git 标签、Release 和安装包使用同一个版本。以下以 0.2.18 为例，`$releaseCommit` 是已推送的提交 SHA，`$releaseNotes` 是发布说明文件的路径。
 
@@ -82,7 +84,9 @@ npm run build
 npm start
 ```
 
-需要 Node.js 24、已安装并启动的 Agent Autoloop、Python 3.13，以及 `runtime/requirements.txt` 中的依赖。本机已在 `F:\env\agent-autoloop` 配好独立 Python 环境，可用下面的命令补装依赖：
+需要 Node.js 24、Python 3.13 和 `runtime/requirements.txt` 中的依赖。开发版可连接已启动的调度服务。首次开发时，可从仓库根目录用 `node core/bin/agent-autoloop.ts init --command "node --version" --no-service` 初始化，再运行 `node core/bin/agent-autoloop.ts up`，并在启动桌面的终端把 `AUTOLOOP_DESK_CORE` 指向本仓库的 `core` 目录。测试和集成验收默认用这份核心。
+
+本机已在 `F:\env\agent-autoloop` 配好独立 Python 环境，可用下面的命令补装依赖：
 
 ```powershell
 F:\tool\uv\uv.exe pip install --python F:\env\agent-autoloop\Scripts\python.exe -r runtime/requirements.txt

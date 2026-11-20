@@ -10,10 +10,12 @@ import {
   utimes,
 } from "node:fs/promises";
 import path from "node:path";
-import { tmpdir, homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { DeskService } from "../backend/service.mjs";
 import { backupConfiguration } from "../backend/config-backups.mjs";
+
+const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
 
 // Protect saved rules from concurrent edits, broken drafts, and destructive operations on live work.
 async function fixture(t, options = {}) {
@@ -316,15 +318,13 @@ test("slimming removes only the recognized demo and preserves real tasks and age
 test(
   "actual Autoloop validator accepts supported schedules and rejects an invalid cron",
   {
-    skip: !existsSync(
-      path.join(homedir(), ".agent-autoloop/app/protocol/rules.ts"),
-    ),
+    skip: !existsSync(path.join(core, "protocol/rules.ts")),
   },
   async (t) => {
     const f = await fixture(t);
     const actual = new DeskService({
       home: f.home,
-      root: path.join(homedir(), ".agent-autoloop/app"),
+      root: core,
       node: process.execPath,
       fetch: f.service.fetch,
     });

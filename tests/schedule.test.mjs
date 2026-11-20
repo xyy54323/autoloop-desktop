@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { scheduleOf, scheduleCron } from "../shared/schedule.mjs";
 
@@ -35,7 +34,7 @@ test("invalid picker values fail instead of silently choosing another day", () =
     assert.throws(() => scheduleCron(input), /请选择/);
 });
 
-const core = path.join(homedir(), ".agent-autoloop/app");
+const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
 test(
   "picked times reach the intended day in the actual scheduler, including short months",
   { skip: !existsSync(path.join(core, "kernel/cron.ts")) },
