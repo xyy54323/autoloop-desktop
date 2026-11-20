@@ -849,10 +849,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         const edge = workflow.edges.find(item => item.id === edgeId);
         const property = edgeLabel ? "labelOffset" : "bendOffset";
         const origin = svg.viewBox.baseVal;
-        const offset = edgeLabel ? { x: route.labelX - route.labelAnchor.x, y: route.labelY - route.labelAnchor.y }
-          : { x: route.bend.x - route.center.x, y: route.bend.y - route.center.y };
+        const at = point(event);
+        const anchor = edgeLabel
+          ? { x: at.x - route.labelX + route.labelAnchor.x, y: at.y - route.labelY + route.labelAnchor.y }
+          : route.center;
         clearTimeout(saveTimer);
-        drag = { edge, property, offset, start: point(event), clientX: event.clientX, clientY: event.clientY,
+        drag = { edge, property, anchor, clientX: event.clientX, clientY: event.clientY,
           moved: false, before: structuredClone(workflow), left: origin.x, top: origin.y };
         canvas.setPointerCapture(event.pointerId); event.preventDefault(); return;
       }
@@ -882,11 +884,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         const at = point(event);
         if (Math.abs(event.clientX - drag.clientX) + Math.abs(event.clientY - drag.clientY) > 4) drag.moved = true;
         if (drag.moved) {
-          const moveX = at.x - drag.start.x, moveY = at.y - drag.start.y;
           if (drag.edge) {
-            drag.edge[drag.property] = { x: Math.round(drag.offset.x + moveX), y: Math.round(drag.offset.y + moveY) };
+            setEdgeDragPosition(drag, at);
             drawGraph(); return;
           }
+          const moveX = at.x - drag.start.x, moveY = at.y - drag.start.y;
           const dx = Math.max(20 - Math.min(...drag.nodes.map(node => node.x)), moveX);
           const dy = Math.max(25 - Math.min(...drag.nodes.map(node => node.y)), moveY);
           for (const system of drag.all.filter(node => node.system)) setPosition(system.id, system.x, system.y);
@@ -904,6 +906,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     canvas.onpointerup = event => {
       if (linking) { const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-in]")?.dataset.in; if (target && target !== "__start__") { workflow.edges.push({ id: crypto.randomUUID(), source: linking.source, target }); change(); } linking = null; drawGraph(); }
       if (drag) {
+        if (drag.edge && drag.moved) setEdgeDragPosition(drag, point(event));
         const completed = drag; drag = null;
         if (completed.moved) change();
         else if (completed.edge) selectEdge(completed.edge);
@@ -923,6 +926,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     };
     canvas.ondblclick = event => { const node = event.target.closest("[data-node]"); if (node) enterModule(node.dataset.node); };
     drawGraph();
+  }
+  function setEdgeDragPosition({ edge, property, anchor }, at) {
+    const x = at.x - anchor.x, y = at.y - anchor.y;
+    edge[property] = property === "labelOffset" ? { x: Math.round(x), y: Math.round(y) } : { x, y };
   }
   function selectionBox() { const x = Math.min(marquee.start.x, marquee.end.x), y = Math.min(marquee.start.y, marquee.end.y); return { x, y, width: Math.abs(marquee.end.x - marquee.start.x), height: Math.abs(marquee.end.y - marquee.start.y) }; }
   function point(event) { const svg = $("#workflow-graph"); return new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse()); }

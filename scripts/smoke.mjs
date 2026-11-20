@@ -1945,6 +1945,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   const summaryLabel = page.locator('[data-edge-label="summary"] .edge-label-hit');
   const translationLabel = page.locator('[data-edge-label="translation"] .edge-label-hit');
   await summaryLabel.waitFor();
+  await page.locator("#zoom-out").click();
   const labelBefore = await summaryLabel.boundingBox(), otherLabel = await translationLabel.boundingBox();
   assert(labelBefore && otherLabel);
   assert(labelBefore.x + labelBefore.width <= otherLabel.x || otherLabel.x + otherLabel.width <= labelBefore.x ||
@@ -1965,11 +1966,26 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     return [from.x, from.y, to.x, to.y];
   });
   const beforePorts = await endpoints();
-  const mid = await summaryLine.evaluate(line => {
-    const p = line.getPointAtLength(line.getTotalLength() / 2);
+  const grab = await summaryLine.evaluate(line => {
+    const p = line.getPointAtLength(line.getTotalLength() * .28);
     return new DOMPoint(p.x, p.y).matrixTransform(line.getScreenCTM()).toJSON();
   });
-  await dragEdge(mid.x, mid.y, 0, 75);
+  const pullSummaryLine = async () => {
+    await page.mouse.move(grab.x, grab.y);
+    await page.mouse.down();
+    for (const [dx, dy] of [[7, 36], [19, 75]]) {
+      const pointer = { x: grab.x + dx, y: grab.y + dy };
+      await page.mouse.move(pointer.x, pointer.y, { steps: 6 });
+      const distance = await summaryLine.evaluate((line, pointer) => {
+        const [x, y] = line.getAttribute("d").split(" C")[1].split(" ").at(-1).split(",").map(Number);
+        const bend = new DOMPoint(x, y).matrixTransform(line.getScreenCTM());
+        return Math.hypot(bend.x - pointer.x, bend.y - pointer.y);
+      }, pointer);
+      assert(distance <= 1.5, `the curve should pass through the pointer, distance ${distance}`);
+    }
+    await page.mouse.up();
+  };
+  await pullSummaryLine();
   await waitForAsync(async id => {
     const data = await window.desk.call("getPlatform");
     const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
@@ -1984,7 +2000,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.equal(await summaryLine.getAttribute("d"), originalLine);
   assert.equal(await summaryLabel.getAttribute("y"), labelMoved);
   assert.equal(await summaryLabel.getAttribute("x"), labelX);
-  await dragEdge(mid.x, mid.y, 0, 75);
+  await pullSummaryLine();
   await waitForAsync(async id => {
     const data = await window.desk.call("getPlatform");
     const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
@@ -2003,7 +2019,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   }, routeFlow.id);
   await page.keyboard.press("Control+z");
   assert.equal(await summaryLine.getAttribute("d"), draggedLine);
-  console.log("PASS separated workflow labels, independent label and line drag, undo, reload and automatic reset");
+  console.log("PASS workflow labels, curve following an off-center pointer at 90%, undo, reload and automatic reset");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
