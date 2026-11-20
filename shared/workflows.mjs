@@ -93,8 +93,12 @@ export function validateWorkflow(workflow, agents = [], ancestors = []) {
     if (node.type === "module") {
       const label = `模块「${node.name}」`;
       const child = Object.hasOwn(workflow.modules || {}, node.id) ? workflow.modules[node.id] : null;
-      if (!child?.modulePorts || child.id !== node.moduleId || child.publishedAt !== node.moduleVersion) {
+      if (!child || child.id !== node.moduleId || child.publishedAt !== node.moduleVersion) {
         errors.push(`${label}请选择已发布的工作流版本`);
+        continue;
+      }
+      if (!child.modulePorts) {
+        errors.push(`${label}的源工作流未开放模块调用`);
         continue;
       }
       const childErrors = validateWorkflow(child, agents, [...ancestors, workflow.id]);
@@ -105,15 +109,19 @@ export function validateWorkflow(workflow, agents = [], ancestors = []) {
       for (const direction of ["inputs", "outputs"]) {
         const mapping = node[direction] || {};
         const ports = child.modulePorts[direction];
-        if (typeof mapping !== "object" || Array.isArray(mapping) || Object.keys(mapping).some(port => !ports.includes(port))) {
-          errors.push(`${label}的输入输出映射无效`);
+        const kind = direction === "inputs" ? "输入" : "输出";
+        if (typeof mapping !== "object" || Array.isArray(mapping)) {
+          errors.push(`${label}的${kind}映射无效`);
           continue;
+        }
+        for (const port of Object.keys(mapping).filter(port => !ports.includes(port))) {
+          errors.push(`${label}的${kind}字段 ${port} 已移除，请删除该映射`);
         }
         const mapped = [];
         for (const port of ports) {
           const parent = fields.get(Object.hasOwn(mapping, port) ? mapping[port] : undefined);
           if (!parent || parent.name === "messages" || parent.system || parent.type !== targetFields.get(port)?.type)
-            errors.push(`${label}的字段 ${port} 需要映射到同类型的 State 字段`);
+            errors.push(`${label}的${kind}字段 ${port} 需要映射到同类型的 State 字段`);
           else mapped.push(parent.name);
         }
         if (direction === "outputs" && new Set(mapped).size !== mapped.length) errors.push(`${label}的多个输出不能写入同一个字段`);

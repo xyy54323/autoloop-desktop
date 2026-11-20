@@ -2,17 +2,18 @@ export function moduleFields(workflow) {
   return (workflow?.fields || []).filter(field => field.name !== "messages" && !field.system);
 }
 
-export function resolveWorkflowModules(workflow, entries, snapshots = {}) {
+export function resolveWorkflowModules(workflow, entries) {
+  const published = new Map(entries.map(entry => [entry.id, entry.published]));
   const modules = [];
-  for (const node of workflow.nodes || []) {
-    if (node.type !== "module" || !node.moduleId || !node.moduleVersion) continue;
-    const saved = Object.hasOwn(snapshots, node.id) ? snapshots[node.id] : null;
-    const latest = entries.find(entry => entry.id === node.moduleId)?.published;
-    const child = saved?.id === node.moduleId && saved.publishedAt === node.moduleVersion ? saved
-      : latest?.id === node.moduleId && latest.publishedAt === node.moduleVersion ? latest : null;
-    if (child?.modulePorts) modules.push([node.id, child]);
-  }
-  return modules.length ? { ...workflow, modules: Object.fromEntries(modules) } : workflow;
+  const { modules: _snapshots, ...definition } = workflow;
+  if (!Array.isArray(workflow.nodes)) return definition;
+  const nodes = workflow.nodes.map(node => {
+    const child = node.type === "module" && published.get(node.moduleId);
+    if (!child?.publishedAt) return node;
+    modules.push([node.id, child]);
+    return { ...node, moduleVersion: child.publishedAt };
+  });
+  return { ...definition, nodes, ...(modules.length && { modules: Object.fromEntries(modules) }) };
 }
 
 export function usesWorkflowSharedContext(workflow) {

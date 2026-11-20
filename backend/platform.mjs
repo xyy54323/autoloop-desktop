@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { detectAgents, AGENT_CATALOG, inspectProgram } from "./external-agents.mjs";
 import { agentStatus, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
@@ -23,6 +23,18 @@ const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = value => createHash("sha256").update(value).digest("hex");
 const validId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(id);
+function moduleReferences(workflow) {
+  if (!Array.isArray(workflow?.nodes)) return [];
+  return new Set(workflow.nodes.filter(node => node.type === "module" && node.moduleId).map(node => node.moduleId));
+}
+
+function publishVersion(workflow, previous) {
+  const { publishedAt: _current, ...definition } = workflow.modulePorts ? withApprovalComments(workflow) : workflow;
+  const { publishedAt, ...oldDefinition } = previous || {};
+  if (publishedAt && isDeepStrictEqual(definition, oldDefinition)) return previous;
+  const next = Math.max(Date.now(), (Date.parse(publishedAt) || 0) + 1);
+  return { ...definition, publishedAt: new Date(next).toISOString() };
+}
 
 export class Platform {
   runSummaries = new Map();
@@ -166,13 +178,14 @@ export class Platform {
   }
   saveWorkflow(input) {
     return this.update(input.revision, async data => {
+      const before = data.workflows.slice();
       const workflow = structuredClone(input.workflow);
       if (!validId(workflow?.id) || typeof workflow.name !== "string" || workflow.name.length > 120) throw new Error("工作流名称或 ID 无效");
       delete workflow.modules;
       if (JSON.stringify(workflow).length > 1000000) throw new Error("工作流过大");
       const index = data.workflows.findIndex(entry => entry.id === workflow.id);
       const previous = data.workflows[index];
-      const resolved = resolveWorkflowModules(workflow, data.workflows, { ...previous?.published?.modules, ...previous?.draftModules });
+      const resolved = resolveWorkflowModules(workflow, data.workflows);
       if (JSON.stringify(resolved).length > 1000000) throw new Error("工作流及模块快照过大");
       const errors = validateWorkflow(resolved, data.agents);
       if (input.publish && errors.length) throw new Error(errors.join("\n"));
@@ -187,10 +200,57 @@ export class Platform {
           errors.push(error.message);
         }
       }
-      const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published: ready ? { ...(resolved.modulePorts ? withApprovalComments(resolved) : resolved), publishedAt: new Date().toISOString() } : previous?.published || null, errors, updatedAt: new Date().toISOString() };
-      if (resolved.modules) entry.draftModules = resolved.modules;
+      const published = ready ? publishVersion(resolved, previous?.published) : previous?.published || null;
+      const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published, errors, updatedAt: new Date().toISOString() };
+      if (!ready && previous?.moduleSyncErrors) entry.moduleSyncErrors = previous.moduleSyncErrors;
       if (previous?.folderId && workflowGroup(previous.draft) === workflowGroup(workflow)) entry.folderId = previous.folderId;
       if (index < 0) data.workflows.push(entry); else data.workflows[index] = entry;
+      if (published !== previous?.published && published) await this.syncPublishedModules(data, before, entry.id);
+    });
+  }
+  async syncPublishedModules(data, before, sourceId) {
+    const entries = new Map(data.workflows.map(entry => [entry.id, entry]));
+    const changed = new Map([[sourceId, true]]);
+    const refresh = async id => {
+      if (changed.has(id)) return changed.get(id);
+      changed.set(id, false);
+      const entry = entries.get(id);
+      if (!entry?.published) return false;
+      let dependencyChanged = false;
+      for (const childId of moduleReferences(entry.published)) {
+        if (await refresh(childId)) dependencyChanged = true;
+      }
+      if (!dependencyChanged) return false;
+
+      const workflows = [...entries.values()];
+      const candidate = resolveWorkflowModules(entry.published, workflows);
+      const errors = validateWorkflow(candidate, data.agents);
+      if (JSON.stringify(candidate).length > 1000000) errors.push("工作流及模块快照过大");
+      if (!errors.length && generateWorkflowCode(candidate) !== generateWorkflowCode(entry.published)) {
+        try { await this.checkWorkflow(candidate, data.agents); }
+        catch (error) { errors.push(error.message); }
+      }
+
+      const updated = { ...entry };
+      if (errors.length) updated.moduleSyncErrors = errors;
+      else {
+        updated.published = publishVersion(candidate, entry.published);
+        delete updated.moduleSyncErrors;
+      }
+      entries.set(id, updated);
+      const publishedChanged = updated.published !== entry.published;
+      changed.set(id, publishedChanged);
+      return publishedChanged;
+    };
+    for (const id of entries.keys()) await refresh(id);
+
+    const workflows = [...entries.values()];
+    data.workflows = workflows.map(entry => {
+      if (entry.id === sourceId || ![...moduleReferences(entry.draft)].some(id => changed.get(id))) return entry;
+      const beforeErrors = new Set(validateWorkflow(resolveWorkflowModules(entry.draft, before), data.agents));
+      const errors = validateWorkflow(resolveWorkflowModules(entry.draft, workflows), data.agents);
+      for (const error of entry.errors || []) if (!beforeErrors.has(error)) errors.push(error);
+      return { ...entry, errors: [...new Set(errors)] };
     });
   }
   organizeWorkflows(input) {
@@ -232,13 +292,16 @@ export class Platform {
     if (data.workflows.some(item => item.id !== id && [item.draft.name, item.published?.name].some(value => value?.trim().toLowerCase() === name.trim().toLowerCase()))) throw new Error("工作流名称已存在");
   }
   renameWorkflow(input) {
-    return this.update(input.revision, data => {
-      const entry = data.workflows.find(item => item.id === input.id);
+    return this.update(input.revision, async data => {
+      const index = data.workflows.findIndex(item => item.id === input.id);
+      const entry = data.workflows[index];
       if (!entry) throw new Error("工作流不存在");
       this.checkName(data, input.id, input.name);
-      entry.draft.name = input.name.trim();
-      if (entry.published) entry.published.name = entry.draft.name;
-      entry.updatedAt = new Date().toISOString();
+      const before = data.workflows.slice();
+      const name = input.name.trim();
+      const published = entry.published ? publishVersion({ ...entry.published, name }, entry.published) : null;
+      data.workflows[index] = { ...entry, draft: { ...entry.draft, name }, published, updatedAt: new Date().toISOString() };
+      if (published && published !== entry.published) await this.syncPublishedModules(data, before, entry.id);
     });
   }
   async setWorkflowEnabled(input) {
@@ -333,7 +396,7 @@ export class Platform {
     const entry = data.workflows.find(workflow => workflow.id === input.id);
     const testing = input.test === true;
     if (!entry || (!testing && !isWorkflowEnabled(entry))) throw new Error("请先启用工作流");
-    const workflow = testing ? resolveWorkflowModules(entry.draft, data.workflows, entry.draftModules) : entry.published;
+    const workflow = testing ? resolveWorkflowModules(entry.draft, data.workflows) : entry.published;
     const cwd = input.cwd || workflow.cwd;
     if (!path.isAbsolute(cwd || "") || !(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error("请选择工作目录");
     let testId;
@@ -350,7 +413,7 @@ export class Platform {
     await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
     return this.desk.taskAction({ name, action: "run" });
   }
-  async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(resolveWorkflowModules(entry.draft, data.workflows, entry.draftModules)); }
+  async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(resolveWorkflowModules(entry.draft, data.workflows)); }
   async runRecord(id) {
     if (!validId(id)) throw new Error("运行编号无效");
     return JSON.parse(await readFile(path.join(this.directory, "runs", id, "run.json"), "utf8"));

@@ -80,8 +80,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function disposeEditor() { codeEditor?.destroy(); codeEditor = null; }
   function entry() { return data?.workflows.find(item => item.id === selectedId); }
   function resolvedDraft() {
-    const current = entry();
-    return resolveWorkflowModules(workflow, data?.workflows || [], { ...current?.published?.modules, ...current?.draftModules });
+    return resolveWorkflowModules(workflow, data?.workflows || []);
   }
   async function load() { data = await call("getPlatform"); return data; }
   async function flush({ allowDraft = false, force = false } = {}) {
@@ -579,7 +578,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function hasWorkflowChanges(item) {
     if (!item.published) return false;
     const { publishedAt, modules, ...published } = item.published;
-    return JSON.stringify(published) !== JSON.stringify(item.draft.modulePorts ? withApprovalComments(item.draft) : item.draft);
+    const { modules: _draftModules, ...resolved } = resolveWorkflowModules(item.draft, data.workflows);
+    return JSON.stringify(published) !== JSON.stringify(resolved.modulePorts ? withApprovalComments(resolved) : resolved);
   }
   async function switchWorkflow(id, enabled) {
     if (workflowActionBusy || deleting) return;
@@ -644,9 +644,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const box = $("#flow-issues"); if (!box || !workflow) return;
     const current = entry();
     const savedErrors = current && JSON.stringify(current.draft) === JSON.stringify(workflow) ? current.errors || [] : [];
-    const errors = monitoring ? [] : [...new Set([...validateWorkflow(resolvedDraft(), data.agents), ...savedErrors])];
+    const syncErrors = current?.moduleSyncErrors || [];
+    const errors = monitoring ? [] : [...new Set([...syncErrors, ...validateWorkflow(resolvedDraft(), data.agents), ...savedErrors])];
     box.hidden = !errors.length;
-    box.innerHTML = `<details><summary>${errors.length} 项${isWorkflowEnabled(current) ? "需要完善，当前修改未生效" : "需要完善后才能启用"}</summary>${errors.map(error => `<div>${e(error)}</div>`).join("")}</details>`;
+    const summary = syncErrors.length ? "子流程同步失败，当前继续使用上一个可运行版本"
+      : isWorkflowEnabled(current) ? `${errors.length} 项需要完善，当前修改未生效` : `${errors.length} 项需要完善后才能启用`;
+    updateMarkup(box, `<details${syncErrors.length ? " open" : ""}><summary>${summary}</summary>${errors.map(error => `<div>${e(error)}</div>`).join("")}</details>`);
   }
   function renderWorkflow() {
     if (getView() !== "workflows") return;
@@ -993,28 +996,36 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const name = [workflowFolderPath(folders, item.folderId), item.draft.name].filter(Boolean).join(" / ");
       return `<option value="${e(item.id)}" ${node.moduleId === item.id ? "selected" : ""}>${e(name)}</option>`;
     }).join("");
-    const mappings = (direction, title) => (target?.modulePorts[direction] || []).map(port => {
-      const field = target.fields.find(field => field.name === port);
-      const available = moduleFields(workflow).filter(option => option.type === field.type);
-      return `<div class="form-field"><label>${e(title)} · ${e(port)}</label><select data-module-map="${direction}" data-module-field="${e(port)}" aria-label="${e(title)} ${e(port)}"><option value="">请选择 State 字段</option>${available.map(option => `<option value="${e(option.name)}" ${node[direction]?.[port] === option.name ? "selected" : ""}>${e(option.name)}</option>`).join("")}</select></div>`;
-    }).join("");
+    const mappings = (direction, title) => {
+      const ports = target?.modulePorts?.[direction];
+      if (!ports) return "";
+      const fields = ports.map(port => {
+        const field = target.fields.find(field => field.name === port);
+        const available = moduleFields(workflow).filter(option => option.type === field?.type);
+        return `<div class="form-field"><label>${e(title)} · ${e(port)}</label><select data-module-map="${direction}" data-module-field="${e(port)}" aria-label="${e(title)} ${e(port)}"><option value="">请选择 State 字段</option>${available.map(option => `<option value="${e(option.name)}" ${node[direction]?.[port] === option.name ? "selected" : ""}>${e(option.name)}</option>`).join("")}</select></div>`;
+      });
+      for (const port of Object.keys(node[direction] || {}).filter(port => !ports.includes(port))) {
+        fields.push(`<div class="form-field"><label>${e(title)} · ${e(port)}（已移除）</label><button type="button" class="button subtle" data-remove-module-map="${direction}" data-module-field="${e(port)}" aria-label="删除 ${e(title)} ${e(port)} 的映射">删除映射</button></div>`);
+      }
+      return fields.join("");
+    };
     $("#node-type").parentElement.insertAdjacentHTML("afterend", `<div class="form-field"><label for="node-module">调用工作流</label>
       <select id="node-module"><option value="">请选择已发布的工作流</option>${options}</select>
-      ${node.moduleId && !latest ? `<span class="small-note">${e(target?.name || "引用的工作流暂不可用")}</span>` : ""}
+      ${node.moduleId && !latest ? `<span class="small-note">${e(target ? `「${target.name}」未开放模块调用` : "引用的工作流暂不可用")}</span>` : ""}
     </div>
-    ${node.moduleId ? `<div class="module-actions"><button type="button" class="button subtle" id="open-module-editor">打开源工作流</button>${latest && node.moduleVersion !== latest.publishedAt ? '<button type="button" class="button" id="update-module-version">更新到已发布版本</button>' : ""}</div>` : ""}
+    ${node.moduleId ? '<div class="module-actions"><button type="button" class="button subtle" id="open-module-editor">打开源工作流</button></div>' : ""}
     ${mappings("inputs", "模块输入")}${mappings("outputs", "模块输出")}`);
-    function selectModule(child, keepName = false) {
+    function selectModule(child) {
       if (!child) {
         delete node.moduleId; delete node.moduleVersion; delete node.inputs; delete node.outputs;
       } else {
         node.moduleId = child.id;
         node.moduleVersion = child.publishedAt;
-        if (!keepName) node.name = child.name;
+        node.name = child.name;
         for (const direction of ["inputs", "outputs"]) {
           node[direction] = Object.fromEntries(child.modulePorts[direction].flatMap(port => {
             const type = child.fields.find(field => field.name === port)?.type;
-            const parent = moduleFields(workflow).find(field => field.name === (keepName ? node[direction]?.[port] ?? port : port) && field.type === type);
+            const parent = moduleFields(workflow).find(field => field.name === port && field.type === type);
             return parent ? [[port, parent.name]] : [];
           }));
         }
@@ -1023,11 +1034,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     }
     $("#node-module").onchange = event => selectModule(candidates.find(item => item.id === event.target.value)?.published);
     if ($("#open-module-editor")) $("#open-module-editor").onclick = () => enterModule(node.id);
-    if ($("#update-module-version")) $("#update-module-version").onclick = () => selectModule(latest, true);
     $("#flow-drawer").querySelectorAll("[data-module-map]").forEach(input => input.onchange = () => {
       const direction = input.dataset.moduleMap;
       node[direction] = { ...node[direction], [input.dataset.moduleField]: input.value };
       change();
+    });
+    $("#flow-drawer").querySelectorAll("[data-remove-module-map]").forEach(button => button.onclick = () => {
+      delete node[button.dataset.removeModuleMap][button.dataset.moduleField];
+      change(); renderDrawer();
     });
   }
   function bindDrawer() {
@@ -1150,10 +1164,20 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const epoch = readEpoch, requestedId = selectedId;
       const next = await call("getPlatform");
       if (epoch !== readEpoch || deleting || getView() !== "workflows" || selectedId !== requestedId) return;
-      const changed = JSON.stringify(next.runs) !== JSON.stringify(data?.runs); data = next;
+      const previous = data;
+      const changed = JSON.stringify(next.runs) !== JSON.stringify(previous?.runs);
+      data = next;
       await syncRun();
       if (epoch !== readEpoch || deleting || getView() !== "workflows" || selectedId !== requestedId) return;
       if (changed && tab === "runs") renderRuns();
+      if (!monitoring && workflow) {
+        const revisionOf = (snapshot, id) => snapshot?.workflows.find(item => item.id === id)?.published?.publishedAt;
+        const updatedModules = workflow.nodes.filter(node => node.type === "module" && revisionOf(previous, node.moduleId) !== revisionOf(next, node.moduleId));
+        if (updatedModules.length || JSON.stringify(entry()?.moduleSyncErrors) !== JSON.stringify(previous?.workflows.find(item => item.id === selectedId)?.moduleSyncErrors)) {
+          renderIssues();
+          if (drawer?.type === "node" && !drawer.code && updatedModules.some(node => node.id === drawer.id)) renderDrawer();
+        }
+      }
       if (activeRun && drawer?.type === "run-detail" && $("#flow-run-detail")) updateMarkup($("#flow-run-detail"), runDetailMarkup());
       if (monitoring && tab === "graph") { drawGraph(); renderWatch(); }
       if (monitoring && tab === "state") updateMarkup($("#flow-primary"), `<div class="state-editor">${stateMarkup(runDetail?.state)}</div>`);

@@ -1824,6 +1824,33 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   console.log("PASS task draft deletion, sidebar task deletion and completed task line-through");
   await page.locator("#new-task").click();
 
+  const moduleSource = createWorkflow("", "code");
+  moduleSource.name = "模块同步源";
+  moduleSource.modulePorts = { inputs: ["input"], outputs: ["output"] };
+  const moduleParent = createWorkflow("", "code");
+  moduleParent.name = "模块同步验收";
+  moduleParent.nodes[0] = { ...moduleParent.nodes[0], type: "module", name: "调用源流程", moduleId: moduleSource.id, inputs: { input: "input" }, outputs: { output: "output" } };
+  const publish = workflow => page.evaluate(workflow => window.desk.call("saveWorkflow", { workflow, publish: true }), workflow);
+  await publish(moduleSource);
+  await publish(moduleParent);
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${moduleParent.id}"]`).click();
+  await page.locator('[data-node="process"] rect').click();
+  moduleSource.fields.push({ name: "translated", type: "string", default: "", reducer: "replace" });
+  moduleSource.modulePorts.outputs = ["translated"];
+  const blocked = (await publish(moduleSource)).workflows.find(item => item.id === moduleParent.id);
+  assert.deepEqual(blocked.published.modules.process.modulePorts.outputs, ["output"]);
+  await page.getByText("子流程同步失败，当前继续使用上一个可运行版本", { exact: true }).waitFor();
+  await page.getByText("模块「调用源流程」的输出字段 output 已移除，请删除该映射", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "删除 模块输出 output 的映射" }).click();
+  await page.getByRole("combobox", { name: "模块输出 translated" }).selectOption("output");
+  await waitForAsync(async id => {
+    const parent = (await window.desk.call("getPlatform")).workflows.find(item => item.id === id);
+    return !parent.moduleSyncErrors && parent.published.nodes[0].outputs.translated === "output";
+  }, moduleParent.id);
+  await page.locator("#flow-issues").waitFor({ state: "hidden" });
+  console.log("PASS published module mismatch warning and repairing a removed output mapping");
+
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await page.waitForFunction(

@@ -170,7 +170,7 @@ console.log(JSON.stringify({type:'final',text:'测试处理结果',reason:{kind:
   };
   return { home, workflow, agent, settings, save, options, events, invoke };
 }
-test("workflow modules preserve folders and published versions, isolate State and resume an internal failed step", { skip: !runtimeAvailable }, async t => {
+test("new module runs sync automatically while approval and retry keep their execution snapshot", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const desk = new DeskService({ home: f.home, root: core, node: process.execPath });
   const previousRun = process.env.AGENT_AUTOLOOP_RUN;
@@ -207,14 +207,6 @@ test("workflow modules preserve folders and published versions, isolate State an
   assert.equal(workflowGroup(source), "basic");
   assert.equal(workflowGroup(parent), "module");
   await desk.platform.saveWorkflow({ workflow: parent, publish: true });
-  source.nodes[0].code = 'return {"output": "新版"}';
-  const newer = await desk.platform.saveWorkflow({ workflow: source });
-  assert.equal(newer.workflows.find(item => item.id === source.id).folderId, folder.id);
-  assert.notEqual(newer.workflows.find(item => item.id === source.id).published.publishedAt, first.publishedAt);
-  await assert.rejects(desk.platform.deleteWorkflow({ id: source.id }), /模块引用/);
-  const parentAgain = (await desk.platform.saveWorkflow({ workflow: parent, publish: true })).workflows.find(item => item.id === parent.id).published;
-  assert.equal(parentAgain.modules.extract.publishedAt, first.publishedAt);
-
   process.env.AGENT_AUTOLOOP_RUN = "80";
   await f.invoke({ session: "module-attempt" });
   const waiting = await desk.platform.runRecord("module-attempt");
@@ -222,8 +214,20 @@ test("workflow modules preserve folders and published versions, isolate State an
   assert.equal(waiting.interrupt.node, "review/approve");
   assert.equal(waiting.state.prepared, "中文输入-第一版");
   assert.equal(waiting.state.internal, undefined);
+
+  source.nodes[0].code = 'return {"output": "新版"}';
+  const newer = await desk.platform.saveWorkflow({ workflow: source });
+  const newSource = newer.workflows.find(item => item.id === source.id);
+  assert.equal(newSource.folderId, folder.id);
+  assert.notEqual(newSource.published.publishedAt, first.publishedAt);
+  assert.equal(newer.workflows.find(item => item.id === parent.id).published.modules.extract.publishedAt, newSource.published.publishedAt);
+  await assert.rejects(desk.platform.deleteWorkflow({ id: source.id }), /模块引用/);
+  process.env.AGENT_AUTOLOOP_RUN = "82";
+  await f.invoke({ session: "module-updated" });
+  assert.equal((await desk.platform.runRecord("module-updated")).state.prepared, "新版");
   const answer = path.join(f.home, "module-answer.json");
   await writeFile(answer, JSON.stringify({ answers: [{ about: workflowApprovalIdentity(waiting.id, waiting.interrupt.id).about, choice: 0, text: "审核意见" }] }));
+  process.env.AGENT_AUTOLOOP_RUN = "80";
   await f.invoke({ session: "module-attempt", context: answer });
   const failed = await desk.platform.runRecord("module-attempt");
   assert.equal(failed.status, "failed");
@@ -238,7 +242,67 @@ test("workflow modules preserve folders and published versions, isolate State an
   process.env.AGENT_AUTOLOOP_RUN = "81";
   const result = await f.invoke({ session: "module-retry", context });
   assert.equal(result.text, "中文输入-第一版 · 审核意见", result.error);
-  assert.equal(await readFile(path.join(f.home, "module-start.txt"), "utf8"), "x");
+  assert.equal(await readFile(path.join(f.home, "module-start.txt"), "utf8"), "xx");
+});
+
+test("module synchronization updates repeated and nested calls and recovers from incompatible ports", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const desk = new DeskService({ home: f.home });
+  const save = (workflow, publish = false) => desk.platform.saveWorkflow({ workflow, publish });
+  const inSnapshot = (state, workflow) => state.workflows.find(entry => entry.id === workflow.id);
+  const moduleFlow = name => ({
+    ...createWorkflow("", "code"), name, modulePorts: { inputs: ["input"], outputs: ["output"] },
+  });
+  const call = (id, name, moduleId, input) => ({ id, name, type: "module", moduleId, inputs: { input }, outputs: { output: "output" } });
+  const chain = (workflow, ...nodes) => {
+    workflow.nodes = nodes;
+    const ids = ["__start__", ...nodes.map(node => node.id), "__end__"];
+    workflow.edges = ids.slice(1).map((target, index) => ({ id: String(index), source: ids[index], target }));
+    return workflow;
+  };
+
+  const source = moduleFlow("论文翻译模拟");
+  const intermediate = chain(moduleFlow("论文处理模拟"),
+    call("first", "论文翻译第一批", source.id, "input"),
+    call("second", "论文翻译第二批", source.id, "output"));
+  const outer = chain(f.workflow, call("papers", "论文处理", intermediate.id, "input"));
+  await save(source, true);
+  await save(intermediate, true);
+  await save(outer, true);
+  const beforeDraft = structuredClone(intermediate);
+  beforeDraft.nodes[0].inputs.input = "missing";
+  await save(beforeDraft);
+
+  source.nodes[0].code = 'return {"output": state["input"] + "新版"}';
+  const compatible = await save(source);
+  const active = inSnapshot(compatible, intermediate);
+  assert.deepEqual(active.draft, beforeDraft);
+  assert.equal(active.published.nodes[0].inputs.input, "input");
+  assert.equal(active.published.modules.first.publishedAt, inSnapshot(compatible, source).published.publishedAt);
+  assert.deepEqual(active.published.modules.first, active.published.modules.second);
+  assert.deepEqual(inSnapshot(compatible, outer).published.modules.papers, active.published);
+  await save(intermediate);
+
+  source.fields.push({ name: "translated", type: "string", default: "", reducer: "replace" });
+  source.modulePorts.outputs = ["translated"];
+  const incompatible = await save(source);
+  const blocked = inSnapshot(incompatible, intermediate);
+  assert.deepEqual(blocked.published, active.published);
+  assert.deepEqual(inSnapshot(incompatible, outer).published.modules.papers, active.published);
+  assert.deepEqual(blocked.moduleSyncErrors, [
+    "模块「论文翻译第一批」的输出字段 output 已移除，请删除该映射",
+    "模块「论文翻译第一批」的输出字段 translated 需要映射到同类型的 State 字段",
+    "模块「论文翻译第二批」的输出字段 output 已移除，请删除该映射",
+    "模块「论文翻译第二批」的输出字段 translated 需要映射到同类型的 State 字段",
+  ]);
+  await save(intermediate);
+  source.modulePorts.outputs = ["output"];
+  const recovered = await save(source);
+  const updated = inSnapshot(recovered, intermediate);
+  assert.equal(updated.moduleSyncErrors, undefined);
+  assert.deepEqual(updated.errors, []);
+  assert.notEqual(updated.published.publishedAt, active.published.publishedAt);
+  assert.deepEqual(inSnapshot(recovered, outer).published.modules.papers, updated.published);
 });
 test("paper processing transfers exact attachment links in groups of five and skips empty batches", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
