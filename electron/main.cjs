@@ -8,6 +8,7 @@ const {
   safeStorage,
   desktopCapturer,
   screen,
+  Tray,
 } = require("electron");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -16,20 +17,40 @@ app.setName("Autoloop");
 if (process.platform === "win32") app.setAppUserModelId("AutoloopDesk");
 let window;
 let service;
+let tray;
+let quitting = false;
+const backgroundFlag = "--autoloop-background";
 const html = path.join(__dirname, "../dist/index.html");
 const pageUrl = pathToFileURL(html).href;
 const home = process.env.AUTOLOOP_DESK_HOME;
 if (home) app.setPath("userData", path.join(home, "desktop-data"));
 
+function showWindow() {
+  if (!window || window.isDestroyed()) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+
+function backgroundSettings({ openAtLogin } = {}) {
+  if (!tray) return { supported: false };
+  const args = process.defaultApp ? [`"${app.getAppPath()}"`, backgroundFlag] : [backgroundFlag];
+  const options = { path: process.execPath, args };
+  if (openAtLogin !== undefined) {
+    if (typeof openAtLogin !== "boolean") throw new Error("登录启动设置无效。");
+    app.setLoginItemSettings({ ...options, openAtLogin });
+  }
+  const login = app.getLoginItemSettings(options);
+  return { supported: true, openAtLogin: login.openAtLogin && login.executableWillLaunchAtLogin };
+}
+
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on("second-instance", () => {
-    if (window) {
-      if (window.isMinimized()) window.restore();
-      window.show();
-      window.focus();
-    }
+  app.on("second-instance", (_event, argv) => {
+    if (!argv.includes(backgroundFlag)) showWindow();
   });
+  app.once("before-quit", () => { quitting = true; });
+  app.once("will-quit", () => tray?.destroy());
   app
     .whenReady()
     .then(async () => {
@@ -144,6 +165,7 @@ else {
           return { ok: false, error: "不允许的来源。" };
         try {
           if (method === "undoText") { window.webContents.undo(); return { ok: true, data: null }; }
+          if (method === "backgroundSettings") return { ok: true, data: backgroundSettings(input) };
           if (feishuActions.has(method)) return { ok: true, data: await feishuActions.get(method)(input) };
           const methods = [
             "snapshot", "editStatus", "saveTool",
@@ -212,6 +234,27 @@ else {
           spellcheck: false,
         },
       });
+      if (process.platform === "win32") {
+        try {
+          tray = new Tray(await app.getFileIcon(process.execPath, { size: "small" }));
+          tray.setToolTip("Autoloop");
+          tray.setContextMenu(Menu.buildFromTemplate([
+            { label: "打开 Autoloop", click: showWindow },
+            { label: "退出", click: () => app.quit() },
+          ]));
+          tray.on("click", showWindow);
+          window.on("close", event => {
+            if (quitting) return;
+            event.preventDefault();
+            window.hide();
+          });
+          window.on("query-session-end", () => { quitting = true; });
+        } catch (error) {
+          tray?.destroy();
+          tray = undefined;
+          console.error("Autoloop 托盘启动失败：", error.message);
+        }
+      }
       window.on("focus", scanAutomatically);
       window.webContents.on("before-input-event", (event, input) => {
         const action = { z: "undo", s: "save" }[input.key.toLowerCase()];
@@ -222,9 +265,8 @@ else {
       });
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       window.webContents.on("will-navigate", (event) => event.preventDefault());
-      window.once("ready-to-show", () => window.show());
       await window.loadFile(html);
-      window.show();
+      if (!tray || !process.argv.includes(backgroundFlag)) window.show();
     })
     .catch((error) => {
       dialog.showErrorBox("Autoloop 启动失败", error.message);

@@ -7,11 +7,13 @@ import {
   mkdir,
   readdir,
   rm,
+  utimes,
 } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { existsSync } from "node:fs";
 import { DeskService } from "../backend/service.mjs";
+import { backupConfiguration } from "../backend/config-backups.mjs";
 
 // Protect saved rules from concurrent edits, broken drafts, and destructive operations on live work.
 async function fixture(t, options = {}) {
@@ -72,7 +74,7 @@ test("saving a task preserves settings, backs up old rules, and never returns th
   const stored = (await f.service.configuration()).rules;
   assert.deepEqual(stored.askFirst, ["删数据"]);
   assert.equal(stored.agents.dsh.program, "C:/trusted/harness.cmd");
-  assert.equal((await readdir(path.join(f.home, "backups/desk"))).length, 1);
+  assert.equal((await readdir(path.join(f.home, "backups/desk/rolling"))).length, 1);
   assert(!JSON.stringify(saved).includes("test-owner-secret"));
   assert.equal(
     f.calls[0].init.headers.Authorization,
@@ -89,6 +91,44 @@ test("unchanged platform updates do not create repeated files or backups during 
   assert.equal(second.revision, first.revision);
   assert.equal(await readFile(file, "utf8"), original);
   assert.deepEqual(await readdir(path.join(f.home, "desk/backups")).catch(() => []), []);
+});
+
+test("configuration backups replace only the oldest rolling copy", async t => {
+  const { home } = await fixture(t);
+  const root = path.join(home, "desk/backups");
+  await mkdir(root, { recursive: true });
+  const legacy = path.join(root, "platform-123-legacy.json");
+  await writeFile(legacy, "原有备份");
+  for (let i = 1; i <= 64; i++) {
+    await backupConfiguration(root, JSON.stringify({ version: i }));
+    const timestamp = new Date(Date.UTC(2025, 0, i));
+    await utimes(path.join(root, "rolling", `${String(i).padStart(2, "0")}.json`), timestamp, timestamp);
+  }
+  await backupConfiguration(root, JSON.stringify({ version: 65 }));
+  const directory = path.join(root, "rolling");
+  assert.equal((await readdir(directory)).length, 64);
+  assert.equal(JSON.parse(await readFile(path.join(directory, "01.json"), "utf8")).version, 65);
+  assert.equal(JSON.parse(await readFile(path.join(directory, "02.json"), "utf8")).version, 2);
+  assert.equal(await readFile(legacy, "utf8"), "原有备份");
+});
+
+test("workflow snapshots reuse unchanged records and refresh changes and scheduler stops", async t => {
+  const { home, service } = await fixture(t);
+  const directory = path.join(home, "desk", "runs", "cached-workflow");
+  const file = path.join(directory, "run.json");
+  await mkdir(directory, { recursive: true });
+  const run = { status: "running", summary: "步骤一", autoloopRun: 123 };
+  await writeFile(file, JSON.stringify(run));
+  const [initial] = (await service.platform.snapshot()).runs;
+  assert.equal((await service.platform.snapshot()).runs[0], initial);
+  await writeFile(file, JSON.stringify({ ...run, summary: "新步骤内容" }));
+  const [changed] = (await service.platform.snapshot()).runs;
+  assert.equal(changed.summary, "新步骤内容");
+  const [stopped] = (await service.platform.snapshot({ state: { runs: [{ id: 123, state: "cancelled" }] } })).runs;
+  assert.equal(stopped.state, "cancelled");
+  assert.equal(JSON.parse(await readFile(file, "utf8")).status, "cancelled");
+  await rm(file);
+  assert.deepEqual((await service.platform.snapshot()).runs, []);
 });
 
 test("two saves based on the same revision cannot silently overwrite one another", async (t) => {

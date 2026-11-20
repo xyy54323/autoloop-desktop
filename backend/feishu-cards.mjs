@@ -1,10 +1,11 @@
 import { approvalCommentLimit } from "../shared/approval-card.mjs";
 import { taskNumber } from "../shared/task-identity.mjs";
 import { workspaceAccessLabels } from "../shared/workspace-access.mjs";
+import { fencedCodeRanges, transformMarkdownProse } from "./feishu-markdown.mjs";
 
 const plain = content => ({ tag: "plain_text", content });
 const paragraph = content => ({ tag: "div", text: plain(content) });
-const formatted = content => ({ tag: "markdown", content: content.replace(/</g, "&lt;") });
+const formatted = content => ({ tag: "markdown", content: transformMarkdownProse(content, text => text.replace(/</g, "&lt;")) });
 const graphImage = img_key => ({ tag: "img", img_key, alt: plain("工作流进度图"), preview: true });
 const accessOptions = Object.entries(workspaceAccessLabels).map(([value, label]) => ({ value, text: plain(label) }));
 export const cardInputLimit = 1000;
@@ -17,37 +18,64 @@ const card = (title, color, elements) => ({
 const resultContinuesLabel = "结果 · 第 1 部分。其余内容见此卡片的回复。";
 const fitsMessageCard = card => Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) })) <= 28_000;
 
-export function paginateResult(summary, renderFirst, taskId) {
+export function paginateResult(summary, renderFirst, taskId, titlePrefix = "任务结果") {
   const whole = renderFirst(summary, false);
   if (fitsMessageCard(whole)) return { first: whole, preview: summary, following: [] };
 
-  const chars = Array.from(summary);
+  const fences = fencedCodeRanges(summary);
+  const bodyFence = position => fences.find(fence => position >= fence.bodyStart && position <= fence.bodyEnd);
+  const markerStart = position => {
+    const fence = fences.find(fence => position > fence.start && position < fence.end);
+    if (fence && position < fence.bodyStart) return fence.start;
+    if (fence && position > fence.bodyEnd) return fence.bodyEnd;
+    return position;
+  };
   let offset = 0;
+  const pageText = end => {
+    let text = (bodyFence(offset)?.opener || "") + summary.slice(offset, end);
+    const closing = end < summary.length && bodyFence(end);
+    if (closing) text += (text.endsWith("\n") ? "" : "\n") + closing.marker;
+    return text;
+  };
   const take = render => {
-    let lower = 0, upper = Math.min(chars.length - offset, 28_000);
+    let lower = offset, upper = Math.min(summary.length, offset + 28_000);
     while (lower < upper) {
-      const length = Math.ceil((lower + upper) / 2);
-      const candidate = chars.slice(offset, offset + length).join("");
-      if (fitsMessageCard(render(candidate))) lower = length;
-      else upper = length - 1;
+      const end = Math.ceil((lower + upper) / 2);
+      if (fitsMessageCard(render(pageText(end)))) lower = end;
+      else upper = end - 1;
     }
-    if (!lower && offset < chars.length) throw new Error("飞书结果卡片的标题或附加内容过长");
-
-    let text = chars.slice(offset, offset + lower).join("");
-    if (offset + lower < chars.length) {
+    if (lower === offset) throw new Error("飞书结果卡片的标题或附加内容过长");
+    let end = lower;
+    if (end < summary.length) {
+      const text = summary.slice(offset, end);
       const paragraph = text.lastIndexOf("\n\n") + 2;
       const line = text.lastIndexOf("\n") + 1;
       const boundary = paragraph > text.length / 2 ? paragraph : line;
-      if (boundary > text.length / 2) text = text.slice(0, boundary);
+      const fence = bodyFence(end);
+      if (fence && fence.start > offset + text.length / 2) end = fence.start;
+      else if (boundary > text.length / 2) end = offset + boundary;
+      const marker = markerStart(end);
+      if (marker > offset) end = marker;
+      if (/^[\uDC00-\uDFFF]$/u.test(summary[end])) end--;
     }
-    offset += Array.from(text).length;
+    if (end <= offset) throw new Error("飞书结果卡片的可用空间不足");
+    let text = pageText(end);
+    // Closing a split fence adds a small suffix that a paragraph boundary can introduce.
+    if (!fitsMessageCard(render(text))) {
+      end = markerStart(lower);
+      if (/^[\uDC00-\uDFFF]$/u.test(summary[end])) end--;
+      if (end <= offset) throw new Error("飞书结果卡片的可用空间不足");
+      text = pageText(end);
+      if (!fitsMessageCard(render(text))) throw new Error("飞书结果卡片的可用空间不足");
+    }
+    offset = end;
     return text;
   };
 
   const preview = take(text => renderFirst(text, true));
   const following = [];
-  while (offset < chars.length) {
-    const title = `任务结果 · 第 ${following.length + 2} 部分`;
+  while (offset < summary.length) {
+    const title = `${titlePrefix} · 第 ${following.length + 2} 部分`;
     const render = text => card(title, "green", [
       ...(taskId ? [paragraph(`任务编号 · #${taskId}`)] : []),
       formatted(text),
@@ -168,11 +196,12 @@ export function resultCard({ task, taskId, workspace, summary, success, stopped,
   ]);
 }
 
-export function approvalCard({ id, workflow, title, text, options, resolution }) {
+export function approvalCard({ id, workflow, title, text, options, resolution, resultContinues }) {
   return card(resolution ? "审核已处理" : "工作流待审核", resolution ? "grey" : "orange", [
     paragraph(`工作流 · ${workflow}\n${title}`),
     ...(resolution ? [paragraph(resolution)] : [
-      paragraph(text),
+      ...(resultContinues ? [paragraph("审核正文 · 第 1 部分。其余内容见此卡片的回复。")] : []),
+      formatted(text),
       {
         tag: "form", name: "approval_form", elements: [
           { tag: "input", name: "comment", input_type: "multiline_text", required: false,

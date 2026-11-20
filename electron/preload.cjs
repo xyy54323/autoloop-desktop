@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer } = require("electron");
 const allowed = new Set([
-  "undoText",
+  "undoText", "backgroundSettings",
   "snapshot", "editStatus", "saveTool",
   "saveTask",
   "sendTestEvent",

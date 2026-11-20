@@ -1,6 +1,7 @@
 import path from "node:path";
 import { feishuSource, feishuWorkspace } from "../shared/feishu.mjs";
 import { followupId, followupSource } from "../shared/task-identity.mjs";
+import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 
 const terminal = new Set(["done", "nothing", "failed", "cancelled"]);
 const active = new Set(["routing", "running", "waiting"]);
@@ -10,9 +11,12 @@ export function taskRunResult(run, flow) {
   if (run.state === "cancelled" && ["running", "routing"].includes(flow?.state)) return null;
   if (run.state === "cancelled" || flow?.state === "cancelled")
     return { stopped: true, summary: "任务已停止。" };
-  if (flow && !["done", "failed"].includes(flow.state)) return null;
-  if (run.state === "failed" || flow?.state === "failed")
+  if (run.state === "failed")
     return { summary: flow ? "工作流执行失败，请在 Autoloop 查看详情。" : "任务执行失败，请在 Autoloop 查看详情。" };
+  if (flow && !["done", "failed"].includes(flow.state)) return null;
+  if (flow?.state === "failed")
+    return { summary: flow.summary === unavailableFollowupWorkflow
+      ? unavailableFollowupWorkflow : "工作流执行失败，请在 Autoloop 查看详情。" };
   return {
     success: !flow || flow.state === "done",
     summary: (run.summary !== null && (flow?.summary || run.summary)) || "任务已结束，可以在 Autoloop 查看详情。",

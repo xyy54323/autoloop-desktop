@@ -1308,10 +1308,27 @@ function renderSettings() {
   $("#toolbar-actions").innerHTML = "";
   $("#document-title").textContent = "设置";
   $("#status-left").textContent = "";
-  setPageContent(`<article class="document"><h1>设置</h1><div class="preference-row"><label for="preference-autosave">自动保存</label><input id="preference-autosave" type="checkbox" role="switch" ${autoSaveEnabled() ? "checked" : ""}></div><p class="help">关闭后用“保存”或 Ctrl+S。</p></article>`);
+  setPageContent(`<article class="document"><h1>设置</h1><div class="preference-row"><label for="preference-autosave">自动保存</label><input id="preference-autosave" type="checkbox" role="switch" ${autoSaveEnabled() ? "checked" : ""}></div><p class="help">关闭后用“保存”或 Ctrl+S。</p><section id="background-settings" hidden><div class="preference-row"><label for="preference-background">登录 Windows 后在后台启动</label><input id="preference-background" type="checkbox" role="switch"></div><p class="help">关闭窗口会收起到托盘。从托盘菜单选择「退出」可停止后台接收。</p></section></article>`);
   $("#preference-autosave").onchange = event => {
     try { setAutoSave(event.target.checked); clearTimeout(autoSaveTimer); platformUI.preferencesChanged(); }
     catch (error) { event.target.checked = autoSaveEnabled(); toast(error.message, true); }
+  };
+  const settings = $("#background-settings");
+  const startup = $("#preference-background");
+  void window.desk.call("backgroundSettings").then(({ supported, openAtLogin }) => {
+    if (!supported || !settings.isConnected) return;
+    startup.checked = openAtLogin;
+    settings.hidden = false;
+  }).catch(error => toast(error.message, true));
+  startup.onchange = async () => {
+    const requested = startup.checked;
+    startup.disabled = true;
+    try {
+      const { openAtLogin } = await window.desk.call("backgroundSettings", { openAtLogin: requested });
+      startup.checked = openAtLogin;
+      if (openAtLogin !== requested) toast("Windows 未应用登录启动设置。", true);
+    } catch (error) { startup.checked = !requested; toast(error.message, true); }
+    finally { startup.disabled = false; }
   };
 }
 

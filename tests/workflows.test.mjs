@@ -11,16 +11,62 @@ import { executeAgent } from "../runtime/agent-call.mjs";
 import { resolveLaunch } from "../backend/external-agents.mjs";
 import { DeskService } from "../backend/service.mjs";
 import { statusCard } from "../backend/feishu-cards.mjs";
+import { syncFeishuApprovals } from "../backend/feishu-approvals.mjs";
 import { taskRunResult } from "../backend/feishu-run-results.mjs";
 import { addExecutionApproval, prepareBasicDevelopment } from "../scripts/basic-development-approval.mjs";
 import { followupSource, followupType } from "../shared/task-identity.mjs";
 import { followupFile, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
+import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
 const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
 const runtimeAvailable = existsSync(python);
+test("continuations reject unavailable workflows and settle requests queued before removal", async t => {
+  const f = await fixture(t);
+  const desk = new DeskService({ home: f.home });
+  const taskId = 70, id = "af".repeat(20);
+  const historical = path.join(f.home, "desk", "runs", "original-task");
+  await mkdir(historical, { recursive: true });
+  await writeFile(path.join(historical, "run.json"), JSON.stringify({
+    id: "original-task", status: "done", taskId, cwd: f.home, workflow: f.workflow,
+  }));
+  const request = { id, taskId, text: "继续这条任务" };
+  const entry = f.settings.workflows[0];
+  entry.enabled = false;
+  await f.save();
+  await assert.rejects(desk.taskFollowups.enqueue(request), { message: unavailableFollowupWorkflow });
+  await assert.rejects(desk.taskFollowups.read(id), { code: "ENOENT" });
+
+  entry.enabled = true;
+  await f.save();
+  assert.deepEqual(await desk.taskFollowups.enqueue(request), { taskId, queued: true });
+  f.settings.workflows = [];
+  await f.save();
+  await assert.rejects(desk.taskFollowups.enqueue({ ...request, id: "bf".repeat(20) }), { message: unavailableFollowupWorkflow });
+
+  const context = path.join(f.home, "followup.json");
+  await writeFile(context, JSON.stringify({
+    events: [{ source: followupSource, type: followupType(await workspaceIdentity(f.home)), subject: id, detail: id }],
+  }));
+  const previous = process.env.AGENT_AUTOLOOP_RUN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENT_AUTOLOOP_RUN;
+    else process.env.AGENT_AUTOLOOP_RUN = previous;
+  });
+  process.env.AGENT_AUTOLOOP_RUN = "72";
+  const options = { session: "removed-workflow", context };
+  const first = await f.invoke(options);
+  assert.equal(first.error, undefined);
+  assert.equal(first.text, unavailableFollowupWorkflow);
+  const again = await f.invoke(options);
+  assert.equal(again.cached, true);
+  const { runs } = await desk.platform.snapshot({ all: true });
+  const flow = runs.find(run => run.id === options.session);
+  assert.equal(flow.state, "failed");
+  assert.deepEqual(taskRunResult({ state: "done", summary: first.text }, flow), { summary: unavailableFollowupWorkflow });
+});
 test("workflow names and enabled state persist without changing running snapshots; disabled workflows cannot be newly selected", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const desk = new DeskService({ home: f.home });
@@ -574,6 +620,36 @@ test("approval protocol handles empty output, rendered long titles and long sess
   f.workflow.edges = [{ id: "start", source: "__start__", target: "confirm" }, { id: "end", source: "confirm", target: "__end__" }];
   await f.save();
   assert.equal((await f.invoke({ input: "长内容".repeat(1000), session: "s".repeat(80) })).error, undefined);
+});
+test("desktop and Feishu reviewers receive the entire workflow output", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const { workflow } = f;
+  workflow.fields.push({ name: "approved", type: "boolean", default: false, reducer: "replace" });
+  workflow.nodes.push({ id: "review", type: "approval", question: "请审核", options: ["继续", "取消"], outputField: "approved" });
+  workflow.edges[1].target = "review";
+  workflow.edges.push({ id: "review-end", source: "review", target: "__end__" });
+  await f.save();
+  const text = "段落内容。\n\n".repeat(2400) + "审核正文末尾";
+  const result = await f.invoke({ input: text });
+  const [ask] = JSON.parse(result.text.match(/```agent-autoloop\n([\s\S]*?)\n```/)[1]).ask;
+  assert.equal(ask.text.length, 4000);
+  const sent = [];
+  const card = { ...ask, id: 1, kind: "ask", createdAt: new Date().toISOString() };
+  const native = { cards: [card], runs: [] };
+  const desk = new DeskService({ home: f.home });
+  await writeFile(path.join(f.home, "config.json"), "{}");
+  desk.configuration = async () => ({ rules: { rules: [], agents: {}, sources: {} } });
+  desk.request = async () => native;
+  assert.equal((await desk.snapshot()).state.cards[0].text, text);
+  const sentApproval = await syncFeishuApprovals({
+    desk, settings: { appId: "cli_test", chat: "oc_test" }, state: native, offset: 0,
+    transport: { async sendCard(_chat, first) { sent.push(first); return { message_id: "om_review" }; } },
+  });
+  assert.equal(sentApproval.failed, false);
+  assert.equal(sentApproval.pages[0].parent, "om_review");
+  const pages = sent.concat(sentApproval.pages[0].following);
+  assert.equal(pages.map(page => page.body.elements.find(element => element.tag === "markdown").content).join(""), text);
+  assert(sent[0].body.elements.some(element => element.name === "approval_form"));
 });
 test("router only dispatches a published workflow and refuses invented ids", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t); f.settings.router.mode = "agent"; await f.save();

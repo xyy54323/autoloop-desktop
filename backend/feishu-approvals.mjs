@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { approvalSession } from "../shared/approval-card.mjs";
-import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
-import { approvalCard } from "./feishu-cards.mjs";
+import { approvalCard, paginateResult } from "./feishu-cards.mjs";
+import { pendingWorkflowApproval, workflowApprovalText } from "./workflow-approval.mjs";
 
 // Feishu JSON 2.0 cards can be answered and updated for 14 days.
 const cardLifetime = 14 * 24 * 60 * 60 * 1000;
-const approvalFormVersion = 1;
+const approvalFormVersion = 2;
 export const isFeishuMessageId = id => typeof id === "string" && /^om_[a-zA-Z0-9_-]{1,100}$/.test(id);
 
 export function sameApproval(card, delivery) {
@@ -23,6 +23,7 @@ export async function syncFeishuApprovals({ desk, transport, settings, offset, s
   const open = new Map(cards.filter(card => approvalSession(card)).map(card => [String(card.id), card]));
   const recent = new Map(recentCards.map(card => [String(card.id), card]));
   const approvals = { ...settings.approvals };
+  const pages = [];
   const now = Date.now();
   const due = [...new Set([...open.keys(), ...Object.keys(approvals)])].filter(id => {
     const existing = approvals[id];
@@ -48,14 +49,14 @@ export async function syncFeishuApprovals({ desk, transport, settings, offset, s
       return;
     }
     if (!card) return;
-    const session = approvalSession(card);
-    const run = await desk.platform.runRecord(session).catch(() => null);
-    if (run?.status !== "waiting" || !run.interrupt ||
-      workflowApprovalIdentity(session, run.interrupt.id).about !== card.about ||
-      !run.workflow?.nodes.some(node => node.type === "approval" && node.id === run.interrupt.node)) return;
+    const run = await pendingWorkflowApproval(desk.platform, card);
+    if (!run) return;
     const delivery = { title: card.title, workflow: run.workflow.name, createdAt: card.createdAt, about: card.about, sentAt: now, formVersion: approvalFormVersion };
+    const { first, following } = paginateResult(workflowApprovalText(run, card.text),
+      (text, resultContinues) => approvalCard({ ...card, ...delivery, text, resultContinues }), undefined, "审核正文");
     if (existing && now - existing.sentAt < cardLifetime) {
-      await transport.updateCard(existing.messageId, approvalCard({ ...card, ...delivery }));
+      await transport.updateCard(existing.messageId, first);
+      if (following.length) pages.push({ parent: existing.messageId, following });
       approvals[id] = { ...existing, formVersion: approvalFormVersion };
       changed = true;
       return;
@@ -63,10 +64,11 @@ export async function syncFeishuApprovals({ desk, transport, settings, offset, s
     const uuid = createHash("sha256")
       .update(JSON.stringify([settings.appId, settings.chat, id, card.createdAt, card.about, existing?.messageId]))
       .digest("hex").slice(0, 40);
-    const sent = await transport.sendCard(settings.chat, approvalCard({ ...card, ...delivery }), uuid);
+    const sent = await transport.sendCard(settings.chat, first, uuid);
     if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回审核卡片编号");
     approvals[id] = { ...delivery, messageId: sent.message_id };
+    if (following.length) pages.push({ parent: sent.message_id, following });
     changed = true;
   }));
-  return { approvals: changed ? approvals : undefined, offset: start + batch.length, failed: results.some(result => result.status === "rejected") };
+  return { approvals: changed ? approvals : undefined, pages, offset: start + batch.length, failed: results.some(result => result.status === "rejected") };
 }

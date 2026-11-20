@@ -3,13 +3,35 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { marked } from "marked";
 import { FeishuConnection } from "../backend/feishu.mjs";
+import { paginateResult, resultCard } from "../backend/feishu-cards.mjs";
 import { scanDesktopResults, taskRunResult } from "../backend/feishu-run-results.mjs";
 import { feishuSource } from "../shared/feishu.mjs";
 
 const task = (id, state, fields) => ({
   id, rule: "天气", agent: "weather", state, summary: "晴",
   events: [{ type: "run.manual", source: "local" }], ...fields,
+});
+
+test("long Feishu code blocks keep their language and exact code on every page", () => {
+  const script = Array.from({ length: 2300 }, (_, index) => `Write-Output "<第 ${index + 1} 行>"`).join("\n");
+  const text = "操作脚本\n\n```powershell\n" + script + "\n```\n\n正文末尾";
+  const publication = paginateResult(text, (summary, resultContinues) => resultCard({ summary, resultContinues, success: true }));
+  const pages = [publication.first, ...publication.following].map(page =>
+    page.body.elements.find(element => element.tag === "markdown").content);
+  assert(pages.length > 2);
+  const blocks = pages.flatMap(page => marked.lexer(page).filter(token => token.type === "code"));
+  assert.equal(blocks.length, pages.length);
+  assert(blocks.every(block => block.lang === "powershell"));
+  assert.equal(blocks.map(block => block.text).join("\n"), script);
+  assert(pages.at(-1).endsWith("正文末尾"));
+});
+
+test("Markdown image examples inside code are not extracted as attachments", async () => {
+  const text = "行内 `![示例](inline-missing.png)`\n\n~~~markdown\n![示意图](missing.png)\n~~~";
+  const result = await FeishuConnection.prototype.collectResultImages({}, { workspace: { cwd: process.cwd() } }, [], text, {});
+  assert.deepEqual(result, { text, keys: [] });
 });
 
 test("stop results wait for the workflow graph to reflect native cancellation", () => {

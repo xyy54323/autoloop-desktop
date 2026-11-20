@@ -1796,6 +1796,18 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   console.log(
     "PASS offline status, disabled execution and offline task saving",
   );
+  if (process.platform === "win32") {
+    assert.equal(await desktop.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.close();
+      return window.isVisible();
+    }), false);
+    assert.equal(await desktop.evaluate(({ app, BrowserWindow }) => {
+      app.emit("second-instance", {}, ["electron", "."], process.cwd(), {});
+      return BrowserWindow.getAllWindows()[0].isVisible();
+    }), true);
+    console.log("PASS closing to tray keeps the desktop active and allows reopening the window");
+  }
   console.log("PASS Electron interface checks; no model calls");
 } catch (error) {
   if (page)

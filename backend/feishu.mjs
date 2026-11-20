@@ -19,6 +19,7 @@ import { scanDesktopResults, taskRunResult } from "./feishu-run-results.mjs";
 import { taskIntent, taskNumber, taskOf } from "../shared/task-identity.mjs";
 import { feishuWorkspaceAccess, workspaceAccess, workspaceAccessLabels } from "../shared/workspace-access.mjs";
 import { workflowFailure } from "../shared/workflow-retry.mjs";
+import { transformMarkdownProse } from "./feishu-markdown.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
 const cardUpdateLifetime = 14 * lifetime;
@@ -1011,12 +1012,16 @@ export class FeishuConnection {
     if (this.settings.owner && this.settings.chat) {
       try {
         ownerState = await this.desk.request("/v1/state");
-        const { approvals, offset, failed } = await syncFeishuApprovals({
+        const { approvals, pages, offset, failed } = await syncFeishuApprovals({
           desk: this.desk, transport, settings: this.settings, offset: this.approvalOffset || 0, state: ownerState,
         });
         if (transport !== this.transport) return;
         this.approvalOffset = offset;
-        if (approvals) await this.save({ ...this.settings, approvals });
+        if (approvals) {
+          const resultPages = pages.reduce((queue, { parent, following }) =>
+            queueResultPages(queue, parent, following), this.settings.resultPages);
+          await this.save({ ...this.settings, approvals, resultPages });
+        }
         this.approvalProblem = failed ? "飞书审核卡片暂时无法发送或更新，稍后重试。" : "";
       } catch {
         this.approvalProblem = "暂时无法同步飞书审核卡片，稍后重试。";
@@ -1255,12 +1260,12 @@ export class FeishuConnection {
 
   async collectResultImages(transport, item, matching, text, knownState) {
     const files = [];
-    const summary = text.replace(/!\[[^\]\n]*\]\((?:<([^>\n]+)>|([^)\n]+))\)/g, (full, quoted, bare) => {
+    const summary = transformMarkdownProse(text, prose => prose.replace(/!\[[^\]\n]*\]\((?:<([^>\n]+)>|([^)\n]+))\)/g, (full, quoted, bare) => {
       const file = (quoted || bare).trim();
       if (/^(?:https?:\/\/|img_)/i.test(file)) return full;
       files.push(file);
       return "";
-    }).trim();
+    })).trim();
     if (knownState && Array.isArray(knownState.images)) files.push(...knownState.images.slice(0, 3));
     if (!knownState) {
       for (const flow of matching) {
