@@ -2002,7 +2002,11 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.deepEqual(await endpoints(), beforePorts);
   const draggedLine = await summaryLine.getAttribute("d");
   assert.notEqual(draggedLine, originalLine);
-  assert.notEqual(await translationLine.getAttribute("d"), originalBranch);
+  assert.equal(await translationLine.getAttribute("d"), originalBranch);
+  assert(await summaryLine.evaluate(() => {
+    const { points } = document.querySelector("#workflow-graph")._edgeRoutes.get("summary");
+    return points.some(point => point.x > 592 && point.x < 611 && point.y > 281);
+  }));
   assert.match(draggedLine, / C/);
   assert.doesNotMatch(draggedLine, / L/);
   assert.equal(await summaryLabel.getAttribute("y"), labelMoved);
@@ -2081,7 +2085,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await dragEdge(separatedGrab.x, separatedGrab.y, 14, 42);
   assert.notEqual(await summaryLine.getAttribute("d"), repositioned);
   assert.equal(await translationLine.getAttribute("d"), sibling);
-  console.log("PASS dynamic workflow sections, shared curves parting after node movement, overlapping text, undo and reload");
+  console.log("PASS dragging one whole arrow through an overlap, the other arrow stays in place, undo and reload");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

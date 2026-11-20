@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
 import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
-import { beginLineAdjustment, lineHit, lineSection, movedLineSection, sameLineSection, saveWorkflowLine, splitSegment } from "../shared/workflow-edge-edit.mjs";
+import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
 
 const start = "__start__", end = "__end__";
 const edge = (source, target, options) => ({ source, target, ...options });
@@ -125,7 +125,7 @@ test("paper processing labels clear adjacent branches and retain independently m
   assert(loop.points.at(-2).x < loop.points.at(-1).x);
 });
 
-test("the whole feedback lane stretches between its corners, including after saving and dragging again", () => {
+test("the selected arrow deforms across its turns while its two ports stay fixed", () => {
   const source = { id: "translate", x: 815, y: 60, ...size("translate") };
   const target = { id: "batch", x: 510, y: 220, ...size("batch") };
   const links = [edge(source, target, { label: "取下一批", feedback: true })];
@@ -134,93 +134,38 @@ test("the whole feedback lane stretches between its corners, including after sav
   const grab = { x: from.x + (to.x - from.x) * .27, y: from.y };
   const hit = lineHit(original, grab);
   assert.equal(hit.index, 2);
-  assert(Math.abs(hit.t - .27) < 1e-6);
-
-  const pointer = { x: grab.x + 18, y: grab.y - 24 };
-  const selected = beginLineAdjustment(original, hit);
-  links[0].manualCurve = saveWorkflowLine(original, selected, movedLineSection(selected, pointer));
+  const pointer = { x: grab.x + 18, y: grab.y - 32 };
+  links[0].manualCurve = moveWorkflowLine(beginLineAdjustment(original, hit), pointer);
   const [edited] = routeWorkflowEdges([source, target], links);
   const close = (actual, expected) => Math.hypot(actual.x - expected.x, actual.y - expected.y) < 1e-6;
   assert(edited.points.some(point => close(point, pointer)));
-  assert.deepEqual(edited.labelAnchor, original.labelAnchor);
-  for (const index of [0, 1]) {
-    assert(edited.segments[index].every((point, control) => close(point, original.segments[index][control])));
-  }
-  assert(edited.segments.at(-1).every((point, control) => close(point, original.segments.at(-1)[control])));
   assert.deepEqual(edited.points[0], original.points[0]);
   assert.deepEqual(edited.points.at(-1), original.points.at(-1));
-  assert.deepEqual(edited.sectionEnds, [1, 2, 4, 5, 6]);
-  const far = edited.points.find(point => point.x < from.x + (to.x - from.x) * .69 &&
-    point.x > from.x + (to.x - from.x) * .78);
-  assert(far && far.y < from.y - 4, "the far end of the same lane should also move");
-  const resumed = beginLineAdjustment(edited, lineHit(edited, far));
-  assert.deepEqual([resumed.start, resumed.end], [2, 4]);
-  links[0].manualCurve = saveWorkflowLine(edited, resumed, movedLineSection(resumed, { x: far.x, y: far.y - 18 }));
-  const [again] = routeWorkflowEdges([source, target], links);
-  assert.equal(again.sectionEnds.length, original.sectionEnds.length);
-  assert(close(again.segments[again.sectionEnds[2] - 1][2], to));
+  assert.deepEqual(edited.labelAnchor, original.labelAnchor);
+  assert(!close(edited.segments[0][2], original.segments[0][2]));
+  assert(!close(edited.segments.at(-2)[2], original.segments.at(-2)[2]));
 });
 
-test("a branch has a shared stem up to the actual split and separate sections past it", () => {
-  const split = { id: "batch", x: 320, y: 230, ...size("batch") };
-  const translate = { id: "translate", x: 625, y: 70, ...size("translate") };
-  const finish = { id: "summarize", x: 625, y: 230, ...size("summarize") };
-  const links = [edge(split, translate), edge(split, finish)];
-  const [branch, main] = routeWorkflowEdges([split, translate, finish], links);
-  assert.deepEqual(branch.sectionEnds, [1, 2, 3]);
-  assert.deepEqual(main.sectionEnds, [1, 2]);
-  const grab = { x: 530, y: 273 };
-  const a = beginLineAdjustment(branch, lineHit(branch, grab)), b = lineSection(main, lineHit(main, grab).index);
-  assert(sameLineSection(branch, a, main, b));
-  assert(!sameLineSection(branch, { start: 1, end: 2 }, main, { start: 1, end: 2 }));
-  const replacement = movedLineSection(a, { x: 530, y: 315 });
-  links[0].manualCurve = saveWorkflowLine(branch, a, replacement);
-  links[1].manualCurve = saveWorkflowLine(main, b, replacement);
-  const [editedBranch, editedMain] = routeWorkflowEdges([split, translate, finish], links);
-  assert(sameLineSection(editedBranch, { start: 0, end: 2 }, editedMain, { start: 0, end: 2 }));
-  assert.deepEqual(editedBranch.segments.at(-1), branch.segments.at(-1));
-  assert.deepEqual(editedMain.segments.at(-1), main.segments.at(-1));
-});
-
-test("a visually continuous curve ignores old section markers and small control seams", () => {
-  const source = { id: "source", x: 0, y: 100, ...size("source") };
-  const target = { id: "target", x: 1000, y: 100, ...size("target") };
-  const links = [edge(source, target)];
-  const [original] = routeWorkflowEdges([source, target], links);
-  const from = original.points[0];
-  const [first, rest] = splitSegment(from, original.segments[0], .2);
-  const [second, last] = splitSegment(first[2], rest, .6);
-  second[0].y += 1;
-  links[0].manualCurve = {
-    ...saveWorkflowLine(original, { start: 0, end: 1 }, [first, second, last]),
-    sectionEnds: [1, 2, 3],
-  };
-  const [visible] = routeWorkflowEdges([source, target], links);
-  assert.deepEqual(visible.sectionEnds, [3]);
-  const left = lineSection(visible, 0), right = lineSection(visible, 2);
-  assert.deepEqual(left, right);
-  assert.deepEqual(left, { start: 0, end: 3 });
-});
-
-test("shared curved geometry is detected anew after a connected node moves away", () => {
+test("two arrows can overlap while the selected arrow moves beyond that shared stretch", () => {
   const split = { id: "batch", x: 320, y: 230, ...size("batch") };
   const translate = { id: "translate", x: 625, y: 70, ...size("translate") };
   const finish = { id: "summarize", x: 625, y: 230, ...size("summarize") };
   const nodes = [split, translate, finish], links = [edge(split, translate), edge(split, finish)];
   const [branch, main] = routeWorkflowEdges(nodes, links);
   const grab = { x: 530, y: 273 };
-  const adjusted = beginLineAdjustment(branch, lineHit(branch, grab));
-  const replacement = movedLineSection(adjusted, { x: 530, y: 305 });
-  const parts = splitSegment(branch.points[0], replacement[0], .42);
-  links[0].manualCurve = saveWorkflowLine(branch, adjusted, [...parts, ...replacement.slice(1)]);
-  links[1].manualCurve = saveWorkflowLine(main, { start: 0, end: 1 }, replacement);
-  const [curvedBranch, curvedMain] = routeWorkflowEdges(nodes, links);
-  assert.deepEqual(lineSection(curvedBranch, 0), { start: 0, end: 3 });
-  assert.deepEqual(lineSection(curvedMain, 0), { start: 0, end: 2 });
-  assert(sameLineSection(curvedBranch, lineSection(curvedBranch, 0), curvedMain, lineSection(curvedMain, 0)));
+  assert(lineHit(branch, grab).distance < 1e-5 && lineHit(main, grab).distance < 1e-5);
+  links[1].manualCurve = moveWorkflowLine(beginLineAdjustment(main, lineHit(main, grab)), { x: 530, y: 326 });
+  const [untouched, moved] = routeWorkflowEdges(nodes, links);
+  assert.equal(untouched.d, branch.d);
+  assert.deepEqual(moved.points[0], main.points[0]);
+  assert.deepEqual(moved.points.at(-1), main.points.at(-1));
+  assert(moved.points.some(point => point.x > 592 && point.x < 611 && point.y > 281));
 
-  finish.y += 95;
-  const [newBranch, newMain] = routeWorkflowEdges(nodes, links);
-  assert(!sameLineSection(newBranch, lineSection(newBranch, 0), newMain, lineSection(newMain, 0)));
-  assert(!newMain.sectionEnds.includes(2), "the old split no longer divides the continuing curve");
+  links[1].manualCurve.sectionEnds = [1, 2];
+  const [, reopened] = routeWorkflowEdges(nodes, links);
+  const secondGrab = reopened.points[5];
+  assert.equal(reopened.d, moved.d);
+  const adjustment = beginLineAdjustment(reopened, lineHit(reopened, secondGrab));
+  assert.deepEqual(adjustment.from, main.points[0]);
+  assert.deepEqual(adjustment.to, main.points.at(-1));
 });

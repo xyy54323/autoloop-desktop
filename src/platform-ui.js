@@ -8,7 +8,7 @@ import { setPageContent } from "./page.js";
 import { bindWheelZoom } from "./canvas-zoom.js";
 import { bindWorkflowSidebarDrag } from "./workflow-sidebar-drag.js";
 import { routeWorkflowEdges, workflowEdgeLabel } from "../shared/workflow-edge.mjs";
-import { beginLineAdjustment, lineHit, lineSection, movedLineSection, sameLineSection, saveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
+import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { workflowFolderMoveError, workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
@@ -844,34 +844,22 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (event.target.closest("[data-in]")) return;
       const at = point(event);
       const svg = $("#workflow-graph");
-      let edgeLabel = event.target.closest("[data-edge-label]");
-      let edgeId = event.target.closest(".edge-hit")?.parentElement.dataset.edge;
-      let hit;
-      if (edgeLabel) {
-        for (const element of document.elementsFromPoint(event.clientX, event.clientY)) {
-          if (!element.matches(".edge-hit")) continue;
-          const id = element.parentElement.dataset.edge;
-          const candidate = lineHit(svg._edgeRoutes.get(id), at);
-          if (candidate && candidate.distance * zoom <= 3) {
-            edgeId = id; hit = candidate; edgeLabel = null; break;
-          }
-        }
-        edgeId ??= edgeLabel?.dataset.edgeLabel;
-      }
+      const label = event.target.closest("[data-edge-label]");
+      const stroke = event.target.closest(".edge-hit");
+      const wire = (label || stroke) && hitGraphLine(svg, event, at, Boolean(label));
+      const edgeId = wire?.id || label?.dataset.edgeLabel;
       if (edgeId) {
         const route = svg._edgeRoutes.get(edgeId);
         if (!route) return;
         const edge = workflow.edges.find(item => item.id === edgeId);
         const origin = svg.viewBox.baseVal;
-        hit ??= edgeLabel ? null : lineHit(route, at);
-        const labelAnchor = edgeLabel
+        const labelAnchor = !wire
           ? { x: at.x - route.labelX + route.labelAnchor.x, y: at.y - route.labelY + route.labelAnchor.y }
           : null;
-        const line = hit ? beginLineAdjustment(route, hit) : null;
+        const line = wire ? beginLineAdjustment(route, wire.hit) : null;
         if (!labelAnchor && !line) { selectEdge(edge); return; }
-        const shared = line ? sharedLineSections(edge, line, svg._edgeRoutes, at) : [];
         clearTimeout(saveTimer);
-        drag = { edge, labelAnchor, line, shared, clientX: event.clientX, clientY: event.clientY,
+        drag = { edge, labelAnchor, line, clientX: event.clientX, clientY: event.clientY,
           moved: false, before: structuredClone(workflow), left: origin.x, top: origin.y };
         canvas.setPointerCapture(event.pointerId); event.preventDefault(); return;
       }
@@ -943,23 +931,23 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     canvas.ondblclick = event => { const node = event.target.closest("[data-node]"); if (node) enterModule(node.dataset.node); };
     drawGraph();
   }
-  function sharedLineSections(edge, line, routes, point) {
-    return workflow.edges.flatMap(other => {
-      if (other === edge || (other.source !== edge.source && other.target !== edge.target)) return [];
-      const route = routes.get(other.id), hit = lineHit(route, point);
-      if (!hit || hit.distance * zoom > 3) return [];
-      const section = lineSection(route, hit.index);
-      return sameLineSection(line.route, line, route, section) ? [{ edge: other, route, section }] : [];
-    });
-  }
-  function setEdgeDragPosition({ edge, labelAnchor, line, shared }, at) {
-    if (!line) {
-      edge.labelOffset = { x: Math.round(at.x - labelAnchor.x), y: Math.round(at.y - labelAnchor.y) };
-      return;
+  function hitGraphLine(svg, event, point, onLabel) {
+    const selectedEdge = drawer?.edge?.id;
+    let best;
+    for (const element of document.elementsFromPoint(event.clientX, event.clientY)) {
+      if (!element.matches(".edge-hit") || !svg.contains(element)) continue;
+      const id = element.parentElement.dataset.edge;
+      const hit = lineHit(svg._edgeRoutes.get(id), point);
+      if (!hit || (onLabel && hit.distance * zoom > 3)) continue;
+      const distance = hit.distance * zoom;
+      if (!best || distance < best.distance - .5 ||
+          (Math.abs(distance - best.distance) <= .5 && id === selectedEdge)) best = { id, hit, distance };
     }
-    const section = movedLineSection(line, at);
-    edge.manualCurve = saveWorkflowLine(line.route, line, section);
-    for (const other of shared) other.edge.manualCurve = saveWorkflowLine(other.route, other.section, section);
+    return best;
+  }
+  function setEdgeDragPosition({ edge, labelAnchor, line }, at) {
+    if (line) edge.manualCurve = moveWorkflowLine(line, at);
+    else edge.labelOffset = { x: Math.round(at.x - labelAnchor.x), y: Math.round(at.y - labelAnchor.y) };
   }
   function selectionBox() { const x = Math.min(marquee.start.x, marquee.end.x), y = Math.min(marquee.start.y, marquee.end.y); return { x, y, width: Math.abs(marquee.end.x - marquee.start.x), height: Math.abs(marquee.end.y - marquee.start.y) }; }
   function point(event) { const svg = $("#workflow-graph"); return new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse()); }

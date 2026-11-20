@@ -1,5 +1,5 @@
 import { OPERATORS } from "./workflows.mjs";
-import { markSharedPortBoundaries, restoreWorkflowLine, sectionEndsFor, straightSegment } from "./workflow-edge-edit.mjs";
+import { restoreWorkflowLine, straightSegment } from "./workflow-edge-edit.mjs";
 
 const clearance = 12;
 const elbow = 24;
@@ -35,7 +35,7 @@ function geometry(d, points, bend, center, labelGap = 10) {
 function polyline(points, bend, center) {
   const d = points.map(({ x, y }, index) => `${index ? "L" : "M"}${x},${y}`).join(" ");
   const segments = points.slice(1).map((to, index) => straightSegment(points[index], to));
-  return { ...geometry(d, points, bend, center), segments, sectionEnds: sectionEndsFor(points[0], segments) };
+  return { ...geometry(d, points, bend, center), segments };
 }
 
 function bezier(from, segments, bend, center, labelGap = 10) {
@@ -53,7 +53,7 @@ function bezier(from, segments, bend, center, labelGap = 10) {
     points.push(end);
     start = end;
   }
-  return { ...geometry(d, points, bend, center, labelGap), segments, sectionEnds: sectionEndsFor(from, segments) };
+  return { ...geometry(d, points, bend, center, labelGap), segments };
 }
 
 function horizontalCurve(from, to, direction = 1) {
@@ -175,7 +175,6 @@ export function routeWorkflowEdges(nodes, edges) {
     const segments = restoreWorkflowLine(from, to, manualCurve);
     if (segments) routes[index] = bezier(from, segments, route.bend, route.center, route.bend.y - route.labelAnchor.y);
   });
-  markSharedPortBoundaries(routes, edges);
   placeLabels(routes, edges, boxes);
   return routes;
 }
