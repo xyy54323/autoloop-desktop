@@ -1,6 +1,6 @@
 import { runVisuals } from "../shared/run-visuals.mjs";
-import { NODE_TYPES, OPERATORS } from "../shared/workflows.mjs";
-import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
+import { NODE_TYPES } from "../shared/workflows.mjs";
+import { routeWorkflowEdges, workflowEdgeLabel } from "../shared/workflow-edge.mjs";
 
 const palette = {
   pending: ["#ffffff", "#b7c1cc", "#536477"],
@@ -57,11 +57,9 @@ export function workflowProgressGraph(run, agents = []) {
     const source = byId.get(edge.source);
     const target = byId.get(edge.target);
     const taken = visual.edges.has(`${edge.source}:${edge.target}`);
-    const condition = edge.condition;
-    const label = edge.label || (condition
-      ? [condition.field, OPERATORS[condition.op], condition.op === "truthy" ? "" : JSON.stringify(condition.value)].filter(Boolean).join(" ")
-      : conditional.has(edge.source) ? "否则" : "");
-    return { source, target, feedback: edge.feedback, label: clip(label, 30), status: taken ? target.status === "running" ? "running" : "completed" : "pending" };
+    const label = clip(workflowEdgeLabel(edge, conditional.has(edge.source)), 30);
+    return { source, target, feedback: edge.feedback, bendOffset: edge.bendOffset, labelOffset: edge.labelOffset, label,
+      status: taken ? target.status === "running" ? "running" : "completed" : "pending" };
   });
   const current = nodes.filter(node => node.status === "running" || node.status === "waiting")
     .map(node => node.name).join("、");

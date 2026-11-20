@@ -1922,6 +1922,87 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.equal(await sidebarScroll.evaluate(element => element.classList.contains("workflow-dragging")), false);
   console.log("PASS workflow and folder drag with hover expansion, root drops, edge scrolling and cancellation");
 
+  const routeFlow = createWorkflow("", "code");
+  routeFlow.name = "论文分支排版验收";
+  routeFlow.positions = { start: { x: 50, y: 247 }, end: { x: 900, y: 247 } };
+  const step = { ...routeFlow.nodes[0], code: "return {}" };
+  routeFlow.nodes = [
+    { ...step, id: "batch", name: "取下一批论文", x: 320, y: 230 },
+    { ...step, id: "translate", name: "论文翻译", x: 625, y: 70 },
+    { ...step, id: "summarize", name: "汇总处理结果", x: 625, y: 230 },
+  ];
+  routeFlow.edges = [
+    { id: "start", source: "__start__", target: "batch" },
+    { id: "translation", source: "batch", target: "translate", label: "还有论文", condition: { field: "input", op: "truthy" } },
+    { id: "summary", source: "batch", target: "summarize", label: "处理完毕" },
+    { id: "repeat", source: "translate", target: "batch", label: "取下一批", feedback: true },
+    { id: "end", source: "summarize", target: "__end__" },
+  ];
+  await page.evaluate(workflow => window.desk.call("saveWorkflow", { workflow }), routeFlow);
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${routeFlow.id}"]`).click();
+  const summaryLabel = page.locator('[data-edge-label="summary"] .edge-label-hit');
+  const translationLabel = page.locator('[data-edge-label="translation"] .edge-label-hit');
+  await summaryLabel.waitFor();
+  const labelBefore = await summaryLabel.boundingBox(), otherLabel = await translationLabel.boundingBox();
+  assert(labelBefore && otherLabel);
+  assert(labelBefore.x + labelBefore.width <= otherLabel.x || otherLabel.x + otherLabel.width <= labelBefore.x ||
+    labelBefore.y + labelBefore.height <= otherLabel.y || otherLabel.y + otherLabel.height <= labelBefore.y);
+  const summaryLine = page.locator('[data-edge="summary"] .edge-hit');
+  const originalLine = await summaryLine.getAttribute("d");
+  const dragEdge = async (x, y, dx, dy) => {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy, { steps: 9 });
+    await page.mouse.up();
+  };
+  await dragEdge(labelBefore.x + labelBefore.width / 2, labelBefore.y + labelBefore.height / 2, 20, 60);
+  assert.equal(await summaryLine.getAttribute("d"), originalLine);
+  const labelMoved = await summaryLabel.getAttribute("y"), labelX = await summaryLabel.getAttribute("x");
+  const endpoints = () => summaryLine.evaluate(line => {
+    const from = line.getPointAtLength(0), to = line.getPointAtLength(line.getTotalLength());
+    return [from.x, from.y, to.x, to.y];
+  });
+  const beforePorts = await endpoints();
+  const mid = await summaryLine.evaluate(line => {
+    const p = line.getPointAtLength(line.getTotalLength() / 2);
+    return new DOMPoint(p.x, p.y).matrixTransform(line.getScreenCTM()).toJSON();
+  });
+  await dragEdge(mid.x, mid.y, 0, 75);
+  await waitForAsync(async id => {
+    const data = await window.desk.call("getPlatform");
+    const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
+    return edge.labelOffset && edge.bendOffset;
+  }, routeFlow.id);
+  assert.deepEqual(await endpoints(), beforePorts);
+  const draggedLine = await summaryLine.getAttribute("d");
+  assert.notEqual(draggedLine, originalLine);
+  await page.keyboard.press("Control+z");
+  assert.equal(await summaryLine.getAttribute("d"), originalLine);
+  assert.equal(await summaryLabel.getAttribute("y"), labelMoved);
+  assert.equal(await summaryLabel.getAttribute("x"), labelX);
+  await dragEdge(mid.x, mid.y, 0, 75);
+  await waitForAsync(async id => {
+    const data = await window.desk.call("getPlatform");
+    const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
+    return edge.labelOffset && edge.bendOffset;
+  }, routeFlow.id);
+  await page.reload();
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${routeFlow.id}"]`).click();
+  assert.equal(await summaryLine.getAttribute("d"), draggedLine);
+  assert.deepEqual(await endpoints(), beforePorts);
+  await page.locator("#auto-layout").click();
+  await waitForAsync(async id => {
+    const data = await window.desk.call("getPlatform");
+    const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
+    return !edge.labelOffset && !edge.bendOffset;
+  }, routeFlow.id);
+  await page.keyboard.press("Control+z");
+  assert.equal(await summaryLine.getAttribute("d"), draggedLine);
+  console.log("PASS separated workflow labels, independent label and line drag, undo, reload and automatic reset");
+
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await page.waitForFunction(

@@ -69,3 +69,44 @@ test("drafts with unmarked cycles and disconnected nodes still produce finite di
   assert.notEqual(routes[2].bottom, routes[3].bottom);
   routes.forEach((value, index) => assertClear(value, nodes, edges[index]));
 });
+
+test("paper processing labels clear adjacent branches and retain independently moved positions", () => {
+  const split = { id: "batch", x: 320, y: 230, ...size("batch") };
+  const translate = { id: "translate", x: 625, y: 70, ...size("translate") };
+  const finish = { id: "summarize", x: 625, y: 230, ...size("summarize") };
+  const nodes = [split, translate, finish];
+  const edges = [
+    edge(split, translate, { label: "还有论文" }),
+    edge(split, finish, { label: "处理完毕" }),
+    edge(translate, split, { label: "取下一批", feedback: true }),
+  ];
+  const routes = routeWorkflowEdges(nodes, edges);
+  assert(routes[0].labelY < routes[1].labelY - 25, "the branch label stays with the upper branch");
+  const intersects = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+  for (const [index, route] of routes.entries()) {
+    const label = route.labelBounds;
+    for (const other of routes.slice(0, index)) assert(!intersects(label, other.labelBounds));
+    for (const { x, y, width, height } of nodes) {
+      assert(!intersects(label, { left: x, right: x + width, top: y, bottom: y + height }));
+    }
+    for (const { points } of routes) {
+      points.slice(1).forEach((point, step) => {
+        const from = points[step];
+        assert(!intersects(label, { left: Math.min(from.x, point.x), right: Math.max(from.x, point.x),
+          top: Math.min(from.y, point.y), bottom: Math.max(from.y, point.y) }));
+      });
+    }
+  }
+
+  edges[1].labelOffset = { x: 36, y: 44 };
+  const labelMoved = routeWorkflowEdges(nodes, edges)[1];
+  assert.equal(labelMoved.d, routes[1].d);
+  assert.equal(labelMoved.labelX - labelMoved.labelAnchor.x, 36);
+  assert.equal(labelMoved.labelY - labelMoved.labelAnchor.y, 44);
+  edges[1].bendOffset = { x: 12, y: 25 };
+  const lineMoved = routeWorkflowEdges(nodes, edges)[1];
+  assert.notEqual(lineMoved.d, routes[1].d);
+  assert.deepEqual(lineMoved.points[0], routes[1].points[0]);
+  assert.deepEqual(lineMoved.points.at(-1), routes[1].points.at(-1));
+  assert.equal(lineMoved.labelY - lineMoved.labelAnchor.y, 44);
+});

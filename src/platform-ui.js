@@ -7,7 +7,7 @@ import { autoSaveEnabled } from "./preferences.js";
 import { setPageContent } from "./page.js";
 import { bindWheelZoom } from "./canvas-zoom.js";
 import { bindWorkflowSidebarDrag } from "./workflow-sidebar-drag.js";
-import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
+import { routeWorkflowEdges, workflowEdgeLabel } from "../shared/workflow-edge.mjs";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { workflowFolderMoveError, workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
@@ -113,15 +113,21 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     clearTimeout(saveTimer); if (autoSaveEnabled()) saveTimer = setTimeout(() => { act(saveWorkflow); }, 650);
     renderIssues(); if (tab === "graph") drawGraph();
   }
+  function cancelGraphGesture() {
+    if (drag?.moved) {
+      workflow = drag.before;
+      if (drawer?.type === "edge" && !drawer.fresh) drawer.edge = workflow.edges.find(edge => edge.id === drawer.edge.id);
+    }
+    if (marquee) selectedNodes = marquee.previous;
+    drag = null; marquee = null; linking = null; connecting = null; drawGraph();
+    if (dirty && autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650);
+  }
   function undo() {
     const focused = document.activeElement;
     if (getView() !== "workflows" || !workflow || !selectedId || monitoring || $(".app-confirm[open]") || focused?.closest("input:not([type=checkbox]):not([type=radio]), textarea, [contenteditable=true], .cm-editor")) return false;
     if (loading || deleting || workflowActionBusy) return true;
     if (drag || marquee || linking) {
-      if (drag?.moved) workflow = drag.before;
-      if (marquee) selectedNodes = marquee.previous;
-      drag = null; marquee = null; linking = null; connecting = null; drawGraph();
-      if (dirty && autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650);
+      cancelGraphGesture();
       return true;
     }
     const restored = editUndo.undo(workflow.id); if (!restored) return true;
@@ -815,6 +821,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#add-edge").onclick = () => { selectedNodes.clear(); selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); };
     $("#auto-layout").onclick = () => {
       for (const [id, { x, y }] of layoutWorkflow(workflow)) setPosition(id, x, y);
+      for (const edge of workflow.edges) { delete edge.bendOffset; delete edge.labelOffset; }
       change();
     };
     const stepZoom = direction => {
@@ -826,13 +833,29 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#zoom-in").onclick = () => stepZoom(1);
     $("#zoom-out").onclick = () => stepZoom(-1);
     const canvas = $("#graph-canvas");
+    canvas.classList.toggle("edge-editable", !monitoring);
     bindWheelZoom(canvas, { getZoom: () => zoom, stepZoom, isInteracting: () => drag || marquee || linking });
     canvas.onpointerdown = event => {
       if (monitoring || event.button !== 0) return;
       canvas.focus({ preventScroll: true });
       const handle = event.target.closest("[data-out]");
       if (handle) { linking = { source: handle.dataset.out, point: point(event) }; canvas.setPointerCapture(event.pointerId); event.preventDefault(); return; }
-      if (event.target.closest("[data-in], [data-edge]")) return;
+      if (event.target.closest("[data-in]")) return;
+      const edgeLabel = event.target.closest("[data-edge-label]");
+      const edgeId = edgeLabel?.dataset.edgeLabel || event.target.closest("[data-edge]")?.dataset.edge;
+      if (edgeId) {
+        const svg = $("#workflow-graph"), route = svg._edgeRoutes.get(edgeId);
+        if (!route) return;
+        const edge = workflow.edges.find(item => item.id === edgeId);
+        const property = edgeLabel ? "labelOffset" : "bendOffset";
+        const origin = svg.viewBox.baseVal;
+        const offset = edgeLabel ? { x: route.labelX - route.labelAnchor.x, y: route.labelY - route.labelAnchor.y }
+          : { x: route.bend.x - route.center.x, y: route.bend.y - route.center.y };
+        clearTimeout(saveTimer);
+        drag = { edge, property, offset, start: point(event), clientX: event.clientX, clientY: event.clientY,
+          moved: false, before: structuredClone(workflow), left: origin.x, top: origin.y };
+        canvas.setPointerCapture(event.pointerId); event.preventDefault(); return;
+      }
       const node = event.target.closest("[data-node]");
       const at = point(event);
       if (node) {
@@ -859,8 +882,13 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         const at = point(event);
         if (Math.abs(event.clientX - drag.clientX) + Math.abs(event.clientY - drag.clientY) > 4) drag.moved = true;
         if (drag.moved) {
-          const dx = Math.max(20 - Math.min(...drag.nodes.map(node => node.x)), at.x - drag.start.x);
-          const dy = Math.max(25 - Math.min(...drag.nodes.map(node => node.y)), at.y - drag.start.y);
+          const moveX = at.x - drag.start.x, moveY = at.y - drag.start.y;
+          if (drag.edge) {
+            drag.edge[drag.property] = { x: Math.round(drag.offset.x + moveX), y: Math.round(drag.offset.y + moveY) };
+            drawGraph(); return;
+          }
+          const dx = Math.max(20 - Math.min(...drag.nodes.map(node => node.x)), moveX);
+          const dy = Math.max(25 - Math.min(...drag.nodes.map(node => node.y)), moveY);
           for (const system of drag.all.filter(node => node.system)) setPosition(system.id, system.x, system.y);
           for (const node of drag.nodes) setPosition(node.id, node.x + dx, node.y + dy);
           drawGraph();
@@ -877,21 +905,22 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (linking) { const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-in]")?.dataset.in; if (target && target !== "__start__") { workflow.edges.push({ id: crypto.randomUUID(), source: linking.source, target }); change(); } linking = null; drawGraph(); }
       if (drag) {
         const completed = drag; drag = null;
-        if (completed.moved) change(); else if (selectedNodes.size === 1) selectNode(completed.id);
+        if (completed.moved) change();
+        else if (completed.edge) selectEdge(completed.edge);
+        else if (selectedNodes.size === 1) selectNode(completed.id);
         if (!completed.moved && dirty && autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650);
       }
       if (marquee) { marquee = null; drawGraph(); }
     };
-    const cancelGesture = () => {
-      if (drag?.moved) workflow = drag.before;
-      if (marquee) selectedNodes = marquee.previous;
-      drag = null; linking = null; marquee = null; connecting = null; drawGraph();
-      if (dirty && autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650);
+    canvas.onpointercancel = cancelGraphGesture;
+    canvas.onlostpointercapture = () => { if (drag || marquee || linking) cancelGraphGesture(); };
+    canvas.onkeydown = event => { if (event.key === "Escape") { event.preventDefault(); cancelGraphGesture(); } };
+    canvas.onclick = event => {
+      if (monitoring) { const node = event.target.closest("[data-node]"); if (node) selectNode(node.dataset.node); return; }
+      const from = event.target.closest("[data-out]"); if (from) connecting = from.dataset.out;
+      const to = event.target.closest("[data-in]");
+      if (to && connecting) { workflow.edges.push({ id: crypto.randomUUID(), source: connecting, target: to.dataset.in }); connecting = null; change(); }
     };
-    canvas.onpointercancel = cancelGesture;
-    canvas.onlostpointercapture = () => { if (drag || marquee || linking) cancelGesture(); };
-    canvas.onkeydown = event => { if (event.key === "Escape") { event.preventDefault(); cancelGesture(); } };
-    canvas.onclick = event => { if (monitoring) { const node = event.target.closest("[data-node]"); if (node) selectNode(node.dataset.node); return; } const edge = event.target.closest("[data-edge]"); if (edge) { selectedNodes.clear(); selected = null; drawer = { type: "edge", edge: workflow.edges.find(item => item.id === edge.dataset.edge) }; renderDrawer(); drawGraph(); } const from = event.target.closest("[data-out]"); if (from) connecting = from.dataset.out; const to = event.target.closest("[data-in]"); if (to && connecting) { workflow.edges.push({ id: crypto.randomUUID(), source: connecting, target: to.dataset.in }); connecting = null; change(); } };
     canvas.ondblclick = event => { const node = event.target.closest("[data-node]"); if (node) enterModule(node.dataset.node); };
     drawGraph();
   }
@@ -902,11 +931,13 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const svg = $("#workflow-graph"), graph = graphWorkflow(); if (!svg) return; if (!graph) { svg.innerHTML = ""; svg._markup = ""; return; }
     const nodes = positions();
     const byId = new Map(nodes.map(node => [node.id, node]));
+    const conditionalSources = new Set(graph.edges.filter(edge => edge.condition).map(edge => edge.source));
     const edges = graph.edges.flatMap(edge => {
       const source = byId.get(edge.source), target = byId.get(edge.target);
-      return source && target ? [{ ...edge, source, target }] : [];
+      return source && target ? [{ ...edge, source, target, label: workflowEdgeLabel(edge, conditionalSources.has(edge.source)) }] : [];
     });
     const routes = routeWorkflowEdges(nodes, edges);
+    svg._edgeRoutes = new Map(edges.map((edge, index) => [edge.id, routes[index]]));
     const left = drag?.left ?? Math.min(0, ...routes.map(route => route.left - 12));
     const top = drag?.top ?? Math.min(0, ...routes.map(route => route.top - 12));
     const width = Math.max(900, ...nodes.map(node => node.x + node.width + 60), ...routes.map(route => route.right + 40)) - left;
@@ -916,23 +947,27 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const states = new Map(nodes.map(node => [node.id, visual.nodes.get(tracePath(node.id))?.status]));
     if (monitoring && edges.some(edge => edge.source.id === "__start__" && visual.edges.has(`${tracePath("__start__")}:${tracePath(edge.target.id)}`))) states.set("__start__", "completed");
     if (monitoring && (runModulePath.length ? visual.nodes.get(runModulePath.join("/"))?.status === "completed" : runDetail?.status === "done")) states.set("__end__", "completed");
-    const conditionalSources = new Set(edges.filter(edge => edge.condition).map(edge => edge.source.id));
     const edgeMarkup = edges.map((edge, index) => {
       const { source, target } = edge;
-      const condition = edge.condition;
-      const label = edge.label || (condition
-        ? `${condition.field} ${OPERATORS[condition.op] || ""} ${condition.op === "truthy" ? "" : JSON.stringify(condition.value)}`
-        : conditionalSources.has(source.id) ? "否则" : "");
-      const { d, labelX, labelY } = routes[index];
+      const { d } = routes[index];
       const selectedClass = drawer?.edge?.id === edge.id ? "selected" : "";
       const stateClass = visual.edges.has(`${tracePath(source.id)}:${tracePath(target.id)}`) ? (states.get(target.id) === "running" ? "running" : "traversed") : "";
-      return `<g class="graph-edge ${selectedClass} ${stateClass}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" stroke-linejoin="round" marker-end="url(#flow-arrow)"/>${label ? `<text x="${labelX}" y="${labelY}" text-anchor="middle">${e(label)}</text>` : ""}</g>`;
+      return `<g class="graph-edge ${selectedClass} ${stateClass}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" stroke-linejoin="round" marker-end="url(#flow-arrow)"/></g>`;
     }).join("");
-    const markup = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${edgeMarkup}${linking ? `<path class="edge-draft" d="M${nodes.find(node => node.id === linking.source).x + nodes.find(node => node.id === linking.source).width},${nodes.find(node => node.id === linking.source).y + nodes.find(node => node.id === linking.source).height / 2} L${linking.point.x},${linking.point.y}"/>` : ""}${nodes.map(node => `<g class="graph-node ${node.system ? "system" : ""} ${(monitoring ? selected === node.id : selectedNodes.has(node.id)) ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(node.name.length > 14 ? node.name.slice(0, 13) + "…" : node.name)}</text>${node.system ? "" : `<text class="node-type" x="16" y="58">${e(NODE_TYPES[node.type])}${node.type === "agent" ? ` · ${e(data.agents.find(agent => agent.id === node.agentId)?.name || "未选择")}` : ""}</text>`}${node.id !== "__start__" ? `<circle class="node-handle" data-in="${e(node.id)}" cx="0" cy="${node.height / 2}" r="6"/>` : ""}${node.id !== "__end__" ? `<circle class="node-handle" data-out="${e(node.id)}" cx="${node.width}" cy="${node.height / 2}" r="6"/>` : ""}</g>`).join("")}`;
+    const labelMarkup = edges.map(({ id, label }, index) => {
+      if (!label) return "";
+      const { labelX, labelY, labelBounds: box } = routes[index];
+      return `<g class="graph-edge-label" data-edge-label="${e(id)}"><rect class="edge-label-hit" x="${box.left}" y="${box.top}" width="${box.right - box.left}" height="${box.bottom - box.top}"/><text x="${labelX}" y="${labelY}" text-anchor="middle">${e(label)}</text></g>`;
+    }).join("");
+    const markup = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${edgeMarkup}${labelMarkup}${linking ? `<path class="edge-draft" d="M${nodes.find(node => node.id === linking.source).x + nodes.find(node => node.id === linking.source).width},${nodes.find(node => node.id === linking.source).y + nodes.find(node => node.id === linking.source).height / 2} L${linking.point.x},${linking.point.y}"/>` : ""}${nodes.map(node => `<g class="graph-node ${node.system ? "system" : ""} ${(monitoring ? selected === node.id : selectedNodes.has(node.id)) ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(node.name.length > 14 ? node.name.slice(0, 13) + "…" : node.name)}</text>${node.system ? "" : `<text class="node-type" x="16" y="58">${e(NODE_TYPES[node.type])}${node.type === "agent" ? ` · ${e(data.agents.find(agent => agent.id === node.agentId)?.name || "未选择")}` : ""}</text>`}${node.id !== "__start__" ? `<circle class="node-handle" data-in="${e(node.id)}" cx="0" cy="${node.height / 2}" r="6"/>` : ""}${node.id !== "__end__" ? `<circle class="node-handle" data-out="${e(node.id)}" cx="${node.width}" cy="${node.height / 2}" r="6"/>` : ""}</g>`).join("")}`;
     const box = marquee && selectionBox();
     const fullMarkup = markup + (box ? `<rect class="graph-selection-box" x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}"/>` : "");
     if (svg._markup !== fullMarkup) { svg.innerHTML = fullMarkup; svg._markup = fullMarkup; }
     if ($("#zoom-label")) $("#zoom-label").textContent = `${Math.round(zoom * 100)}%`;
+  }
+  function selectEdge(edge) {
+    selectedNodes.clear(); selected = null; drawer = { type: "edge", edge };
+    renderDrawer(); drawGraph();
   }
   function selectNode(id) { selectedNodes = new Set([id]); if (monitoring) { selected = id; drawer = { type: "run-node", id }; renderDrawer(); drawGraph(); return; } if (id.startsWith("__")) { selected = null; drawer = { type: "settings" }; } else { selected = id; drawer = { type: "node", id }; } renderDrawer(); drawGraph(); }
   function addNode() {
