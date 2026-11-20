@@ -693,10 +693,19 @@ export class FeishuConnection {
       ? enabled.find(entry => entry.id === form.workflow)?.published : null;
     if (workflow === undefined) return cardToast("error", "所选工作流已停用或删除，请重新发送「发任务」。");
     const workspaceId = action.value.workspaceId ?? form?.workspace;
-    const workspace = workspaceId === "workflow_default" || workspaceId === undefined
+    const useDefaultWorkspace = workspaceId === "workflow_default" || workspaceId === undefined;
+    const workspace = useDefaultWorkspace
       ? defaultFeishuWorkspace(workspaces, workflow?.cwd)
       : workspaces.find(item => item.id === workspaceId);
-    if (!workspace) return cardToast("error", "请选择工作区，或选择已配置默认工作区的工作流。");
+    if (!workspace) {
+      if (!useDefaultWorkspace) return cardToast("error", "所选工作区已不可用，请重新打开「任务发布」选择。");
+      const chooseWorkspace = "请在第二个下拉框里选一个工作区。";
+      if (!workflow) return cardToast("error", `自动分配工作流时需要手动选工作区。${chooseWorkspace}`);
+      const name = Array.from(workflow.name);
+      const label = name.length > 30 ? name.slice(0, 29).join("") + "…" : workflow.name;
+      const reason = workflow.cwd ? "的默认目录还未添加到飞书工作区。" : "没有设置默认工作区。";
+      return cardToast("error", `「${label}」${reason}${chooseWorkspace}`);
+    }
     const selectedAccess = form?.workspace_access;
     if (selectedAccess != null && !workspaceAccess(selectedAccess))
       return cardToast("error", "请选择有效的工作区权限。");

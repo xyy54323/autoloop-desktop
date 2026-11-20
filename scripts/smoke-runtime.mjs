@@ -699,7 +699,10 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
     const submit = (workspaceId, permission = access) =>
       submitForm(delivery, { task, workflow: menuFlow.id, workspace: workspaceId, access: permission });
     if (index === 1) {
-      assert.equal((await client.onCardAction(submit("workflow_default"))).toast.type, "error");
+      assert.deepEqual((await client.onCardAction(submit("workflow_default"))).toast, {
+        type: "error", content: "「飞书菜单派发」没有设置默认工作区。请在第二个下拉框里选一个工作区。",
+      });
+      assert.match((await client.onCardAction(submit(randomUUID()))).toast.content, /所选工作区已不可用/);
       assert.equal((await client.onCardAction(submit(workspace.id, "invalid"))).toast.type, "error");
       assert.equal((await client.onCardAction({ ...submit(workspace.id), app_id: "cli_other" })).toast.type, "error");
       assert.equal((await client.onCardAction({ ...submit(workspace.id), operator: { open_id: "ou_outsider" } })).toast.type, "error");
