@@ -30,6 +30,15 @@ const taskTooLong = "这条任务超出派发长度上限，请缩短后重发�
 const taskTimeout = "任务尚未返回结果，请在 Autoloop 查阅运行记录。";
 const progressMenuKey = "autoloop_task_progress";
 const taskMenuKey = "autoloop_task_create";
+const validAppId = value => /^cli_[a-zA-Z0-9]{8,80}$/.test(value || "");
+const validAppSecret = value => /^[a-zA-Z0-9_-]{12,200}$/.test(value || "");
+const validOpenId = value => /^ou_[a-zA-Z0-9_-]{1,100}$/.test(value || "");
+const registerFeishuApp = async options => (await import("@larksuiteoapi/node-sdk")).registerApp(options);
+const registrationErrors = {
+  access_denied: "扫码授权已取消。重新打开开关可再试。",
+  expired_token: "二维码已过期。重新打开开关获取新二维码。",
+  unsupported_brand: "请用飞书账号扫码。当前接入仅支持飞书。",
+};
 const stableId = value => createHash("sha256").update(value).digest("hex").slice(0, 40);
 const trackedTask = item => Boolean((item.direct || item.trackProgress) && item.workspace && !item.response && !item.permissionChoice);
 const imageReadError = error => ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_IMAGE", "DSH_IMAGE_MODEL"].includes(error.code)
@@ -84,7 +93,7 @@ export function privateMessage(event) {
   const { sender, message } = event || {};
   const owner = sender?.sender_id?.open_id;
   if (sender?.sender_type !== "user" || message?.chat_type !== "p2p" || !["text", "image", "post"].includes(message.message_type)) return null;
-  if (!/^ou_[a-zA-Z0-9_-]{1,100}$/.test(owner || "") || !/^oc_[a-zA-Z0-9_-]{1,100}$/.test(message.chat_id || "") ||
+  if (!validOpenId(owner) || !/^oc_[a-zA-Z0-9_-]{1,100}$/.test(message.chat_id || "") ||
       !/^om_[a-zA-Z0-9_-]{1,100}$/.test(message.message_id || "")) return null;
   const timestamp = Number(message.create_time);
   if (!Number.isFinite(timestamp) || timestamp < Date.now() - lifetime) return null;
@@ -108,12 +117,13 @@ export function privateMessage(event) {
 }
 
 export class FeishuConnection {
-  constructor({ desk, secureStorage, createTransport, capture, recognize = recognizeFeishuImages, renderGraph = renderWorkflowGraph }) {
+  constructor({ desk, secureStorage, createTransport, capture, recognize = recognizeFeishuImages, renderGraph = renderWorkflowGraph, registerApp = registerFeishuApp }) {
     this.desk = desk;
     this.secureStorage = secureStorage;
     this.capture = capture;
     this.recognize = recognize;
     this.renderGraph = renderGraph;
+    this.registerApp = registerApp;
     this.createTransport = createTransport ?? (async options => (await import("./feishu-transport.mjs")).feishuTransport(options));
     this.file = path.join(desk.home, "desk", "feishu.json");
     this.operations = Promise.resolve();
@@ -161,10 +171,13 @@ export class FeishuConnection {
 
   async status() {
     await this.loaded;
-    const { appId, appSecret, owner, deliveries } = this.settings;
+    const { appId, appSecret, owner, deliveries, registeredByQr, registeredOwner } = this.settings;
     return {
       appId: appId || "", hasSecret: Boolean(appSecret), bound: Boolean(owner),
       privateAccess: this.settings.privateAccessSince > 0,
+      registeredByQr: registeredByQr === true,
+      needsQrVerification: registeredByQr === true && !registeredOwner && !owner,
+      registration: this.registration?.view ?? null,
       enabled: this.settings.enabled === true,
       phase: this.phase, problem: this.problem || this.approvalProblem || this.resultProblem || this.resultPagesProblem,
       pending: deliveries.filter(item => !item.doneAt).length + (this.settings.resultPages?.length || 0),
@@ -182,23 +195,116 @@ export class FeishuConnection {
     if (this.loadFailed) throw new Error(this.problem);
   }
 
+  startRegistration() {
+    return this.queue(async () => {
+      this.assertStorage();
+      if (this.settings.appSecret || this.registration) return this.status();
+      const attempt = { controller: new AbortController(), view: { phase: "requesting" } };
+      this.registration = attempt;
+      this.phase = "disconnected";
+      this.problem = "";
+      void this.register(attempt);
+      return this.status();
+    });
+  }
+
+  cancelRegistration() {
+    const attempt = this.registration;
+    this.registration = null;
+    attempt?.controller.abort();
+  }
+
+  failRegistration(attempt, message) {
+    if (this.registration !== attempt) return;
+    this.cancelRegistration();
+    this.phase = "failed";
+    this.problem = message;
+  }
+
+  async showRegistrationCode(attempt, { url }) {
+    if (this.registration !== attempt) return;
+    const address = new URL(url);
+    if (address.protocol !== "https:" || !["open.feishu.cn", "accounts.feishu.cn", "applink.feishu.cn"].includes(address.host) ||
+        address.username || address.password)
+      throw new Error("Invalid Feishu authorization URL");
+    const { default: QRCode } = await import("qrcode");
+    const image = await QRCode.toDataURL(address.href, { scale: 4, errorCorrectionLevel: "M" });
+    if (this.registration === attempt && attempt.view.phase === "requesting")
+      attempt.view = { phase: "scan", image };
+  }
+
+  async register(attempt) {
+    let credentials;
+    try {
+      credentials = await this.registerApp({
+        source: "autoloop",
+        signal: attempt.controller.signal,
+        createOnly: true,
+        appPreset: { name: "Autoloop 任务卡片", desc: "在飞书私聊发布 Autoloop 任务并接收进度、审核卡片和结果。" },
+        addons: {
+          preset: false,
+          scopes: { tenant: ["im:message.p2p_msg:readonly", "im:message:send_as_bot", "im:message:readonly", "im:resource"] },
+          events: { items: { tenant: ["im.message.receive_v1"] } },
+          callbacks: { items: ["card.action.trigger"] },
+        },
+        onQRCodeReady: info => {
+          void this.showRegistrationCode(attempt, info).catch(() =>
+            this.failRegistration(attempt, "无法显示飞书二维码。重新打开开关可再试。"));
+        },
+        onStatusChange: ({ status }) => {
+          if (status === "domain_switched") this.failRegistration(attempt, registrationErrors.unsupported_brand);
+        },
+      });
+      if (credentials.user_info?.tenant_brand === "lark") throw Object.assign(new Error(), { code: "unsupported_brand" });
+      if (!validAppId(credentials.client_id) || !validAppSecret(credentials.client_secret))
+        throw new Error("Invalid Feishu application credentials");
+    } catch (error) {
+      this.failRegistration(attempt, Object.hasOwn(registrationErrors, error?.code) ? registrationErrors[error.code] :
+        "无法完成飞书扫码接入。请检查网络后重新打开开关。");
+      return;
+    }
+    await this.queue(async () => {
+      if (this.registration !== attempt) return;
+      const { client_id: appId, client_secret: secret, user_info: user } = credentials;
+      attempt.view = { phase: "connecting" };
+      const settings = {
+        ...this.settings, appId, appSecret: this.encrypt(secret), registeredByQr: true,
+        registeredOwner: validOpenId(user?.open_id) ? user.open_id : undefined,
+      };
+      await this.save({ ...settings, enabled: false });
+      try {
+        await this.open({ ...settings, enabled: true }, secret, true);
+      } catch (error) {
+        this.failRegistration(attempt, `已保存扫码创建的应用。连接未完成，请重新打开开关重试。 ${error.message}`);
+      }
+    }).catch(() => this.failRegistration(attempt, "飞书已创建应用，但 Autoloop 无法保存凭据。请检查本机存储权限。"));
+  }
+
+  async registeredBotUrl() {
+    await this.loaded;
+    const { registeredByQr, appId } = this.settings;
+    if (!registeredByQr || !validAppId(appId)) throw new Error("请先完成飞书扫码接入。");
+    return `https://applink.feishu.cn/client/bot/open?appId=${appId}`;
+  }
+
   connect(input = {}) {
     return this.queue(async () => {
       this.assertStorage();
       const id = typeof input.appId === "string" ? input.appId.trim() : "";
       const supplied = typeof input.appSecret === "string" ? input.appSecret.trim() : "";
       const sameApp = id === this.settings.appId;
-      if (!/^cli_[a-zA-Z0-9]{8,80}$/.test(id)) throw new Error("请填写有效的 App ID。");
-      if (supplied && !/^[a-zA-Z0-9_-]{12,200}$/.test(supplied)) throw new Error("请填写有效的 App Secret。");
+      if (!validAppId(id)) throw new Error("请填写有效的 App ID。");
+      if (supplied && !validAppSecret(supplied)) throw new Error("请填写有效的 App Secret。");
       if (!supplied && !(sameApp && this.settings.appSecret)) throw new Error("请填写 App Secret。");
       if (!sameApp && (this.settings.deliveries.some(item => !item.doneAt) || this.settings.resultPages?.length))
         throw new Error("请等待当前飞书任务回复后再换应用。");
       const secret = supplied || this.decrypt(this.settings.appSecret);
+      this.cancelRegistration();
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, retryCards: null, continuationChoice: null }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, registeredByQr: undefined, registeredOwner: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, retryCards: null, continuationChoice: null }),
       };
-      if (input.personalApp === true && !settings.owner && !settings.privateAccessSince)
+      if (input.personalApp === true && !settings.registeredByQr && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
       await this.open(settings, secret, true);
       return this.status();
@@ -268,6 +374,7 @@ export class FeishuConnection {
   }
 
   close() {
+    this.cancelRegistration();
     this.generation++;
     clearInterval(this.timer);
     this.transport?.close();
@@ -293,6 +400,8 @@ export class FeishuConnection {
     return this.queue(async () => {
       if (this.phase !== "connected") throw new Error("请先连接飞书。");
       if (this.settings.privateAccessSince > 0) throw new Error("仅本人模式已开启，可直接通过私聊发任务。");
+      if (this.settings.registeredByQr && (this.settings.registeredOwner || this.settings.owner))
+        throw new Error("扫码账号已验证，可直接通过私聊发任务。");
       this.pairing = { code: `绑定 ${randomBytes(6).toString("hex")}`, until: Date.now() + 5 * 60 * 1000 };
       return this.status();
     });
@@ -303,6 +412,7 @@ export class FeishuConnection {
       if (this.phase !== "connected") throw new Error("请先连接飞书。");
       if (input.appId !== this.settings.appId || typeof input.enabled !== "boolean")
         throw new Error("飞书应用配置已变化，请刷新后再试。");
+      if (this.settings.registeredByQr) throw new Error("扫码接入仅接受已验证账号的私聊。");
       if (input.enabled !== (this.settings.privateAccessSince > 0)) {
         await this.save({ ...this.settings, privateAccessSince: input.enabled ? Date.now() : undefined });
         this.pairing = null;
@@ -328,6 +438,11 @@ export class FeishuConnection {
     if (!message) return;
     const { owner, chat, id, text: original, timestamp } = message;
     const text = original.trim();
+    const { privateAccessSince, registeredByQr, registeredOwner } = this.settings;
+    if (registeredByQr && registeredOwner) {
+      if (owner !== registeredOwner) return;
+      if (!this.settings.owner) await this.save({ ...this.settings, owner, chat });
+    }
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
       await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, retryCards: null, continuationChoice: null }) });
@@ -335,8 +450,7 @@ export class FeishuConnection {
       this.pollSoon();
       return;
     }
-    const { privateAccessSince } = this.settings;
-    if (privateAccessSince > 0 && !text.startsWith("绑定 ") && !this.settings.owner && timestamp >= privateAccessSince) {
+    if (!registeredByQr && privateAccessSince > 0 && !text.startsWith("绑定 ") && !this.settings.owner && timestamp >= privateAccessSince) {
       await this.save({ ...this.settings, owner, chat });
     }
     if (owner !== this.settings.owner || chat !== this.settings.chat || text.startsWith("绑定 ")) return;
@@ -389,7 +503,7 @@ export class FeishuConnection {
     deliveries.push({
       id, text: original, uuid: randomUUID(), at: now,
       ...(!intent?.newTask && isFeishuMessageId(message.parent) && { replyTo: message.parent }),
-      ...((privateAccessSince > 0 || images.length || wantsCapture || intent?.newTask || accessRequest.access) && { direct: true }),
+      ...((registeredByQr || privateAccessSince > 0 || images.length || wantsCapture || intent?.newTask || accessRequest.access) && { direct: true }),
       ...(intent?.newTask && { fresh: true }),
       ...(accessRequest.access && { workspaceAccess: accessRequest.access }),
       ...(images.length && { images }), ...(wantsCapture && { wantsCapture: true }),

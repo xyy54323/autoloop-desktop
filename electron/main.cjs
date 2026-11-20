@@ -88,6 +88,8 @@ else {
       const feishu = new FeishuConnection({ desk: service, secureStorage: safeStorage, capture });
       const feishuActions = new Map([
         ["feishuStatus", () => feishu.status()],
+        ["feishuStartRegistration", () => feishu.startRegistration()],
+        ["feishuOpenRegisteredBot", async () => shell.openExternal(await feishu.registeredBotUrl())],
         ["feishuConnect", input => feishu.connect(input)],
         ["feishuDisconnect", () => feishu.disconnect()],
         ["feishuPair", () => feishu.pair()],
