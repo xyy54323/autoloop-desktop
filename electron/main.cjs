@@ -90,7 +90,7 @@ else {
         ["feishuStatus", () => feishu.status()],
         ["feishuStartRegistration", () => feishu.startRegistration()],
         ["feishuOpenRegisteredBot", async () => shell.openExternal(await feishu.registeredBotUrl())],
-        ["feishuConnect", input => feishu.connect(input)],
+        ["feishuConnect", () => feishu.connect()],
         ["feishuDisconnect", () => feishu.disconnect()],
         ["feishuPair", () => feishu.pair()],
         ["feishuPrivateAccess", input => feishu.setPrivateAccess(input)],

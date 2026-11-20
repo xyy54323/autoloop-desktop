@@ -290,7 +290,9 @@ export class FeishuConnection {
   connect(input = {}) {
     return this.queue(async () => {
       this.assertStorage();
-      const id = typeof input.appId === "string" ? input.appId.trim() : "";
+      if (input.appId === undefined && !this.settings.appSecret) throw new Error("请先扫码接入飞书。");
+      const id = input.appId === undefined ? this.settings.appId :
+        typeof input.appId === "string" ? input.appId.trim() : "";
       const supplied = typeof input.appSecret === "string" ? input.appSecret.trim() : "";
       const sameApp = id === this.settings.appId;
       if (!validAppId(id)) throw new Error("请填写有效的 App ID。");

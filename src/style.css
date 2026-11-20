@@ -609,17 +609,13 @@ main {
 .message-connections .external-settings { padding-bottom: 16px; }
 .external-mark.feishu { background: #e6f2fb; color: #28618d; }
 .external-mark.feishu svg { width: 17px; height: 17px; }
-#feishu-manual > summary { cursor: pointer; color: var(--muted); }
-#feishu-manual > summary:not([hidden]) + form { margin-top: 12px; }
+.message-connections .external-expand:disabled { cursor: default; opacity: 1; }
+.message-connections .external-expand:disabled > svg { visibility: hidden; }
 .feishu-registration img { display: block; background: #fff; border: 1px solid var(--line); border-radius: 8px; }
 .feishu-registration img[hidden] { display: none; }
 .feishu-registration p { margin: 0 0 12px; }
 .feishu-registration img:not([hidden]) + p { margin-top: 10px; }
-#feishu-bot { margin-bottom: 12px; }
 #feishu-verification { margin-top: 12px; }
-.feishu-secret-field { position: relative; }
-.feishu-secret-field > input { width: 100%; padding-right: 40px; }
-.feishu-secret-field > .icon-button { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); }
 .schedule-controls > select:not(#task-schedule),
 .schedule-controls > input[type="time"] {
   min-height: 34px;

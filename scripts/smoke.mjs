@@ -1628,19 +1628,16 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.equal(await feishuSwitch.getAttribute("aria-checked"), "false");
   await page.locator(".message-connections .external-expand").click();
   await page.waitForSelector("#feishu-settings");
-  await page.getByText("使用已有飞书应用", { exact: true }).click();
-  const secretInput = page.locator("#feishu-app-secret");
-  assert.equal(await secretInput.getAttribute("type"), "password");
-  await secretInput.fill("fixture_eye_button");
-  await page.getByRole("button", { name: "显示 App Secret" }).click();
-  assert.equal(await secretInput.getAttribute("type"), "text");
-  assert.equal(await secretInput.inputValue(), "fixture_eye_button");
-  await page.getByRole("button", { name: "隐藏 App Secret" }).click();
-  assert.equal(await secretInput.getAttribute("type"), "password");
-  await page.getByRole("button", { name: "显示 App Secret" }).click();
+  assert.match(await page.locator("#feishu-settings").innerText(), /扫码接入/);
+  assert.equal(await page.locator("#feishu-settings input").count(), 0);
+  assert.match(await page.evaluate(async () => {
+    try {
+      await window.desk.call("feishuConnect", { appId: "cli_fixturemanual", appSecret: "fixture_manual_secret" });
+    } catch (error) { return error.message; }
+    return "";
+  }), /先扫码接入飞书/);
   await page.locator(".message-connections .external-expand").click();
   assert(await page.locator("#feishu-settings").isHidden());
-  assert.equal(await secretInput.getAttribute("type"), "password");
   assert(!existsSync(path.join(home, "desk/feishu.json")), "expanding a new connection must not provision a key");
   await desktop.evaluate(({ ipcMain }) => {
     const original = ipcMain._invokeHandlers.get("desk");
@@ -1656,7 +1653,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
         return { ok: true, data: { ...saved } };
       }
       if (method === "feishuConnect") {
-        if (input.appId !== saved.appId || input.appSecret) return { ok: false, error: "未使用已保存的凭据" };
+        if (input != null) return { ok: false, error: "重连不接受手填凭据" };
         if (rejectConnect) {
           rejectConnect = false;
           await new Promise(resolve => { globalThis.releaseConnectionSmoke = resolve; });
@@ -1664,7 +1661,6 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
         }
         saved.enabled = true;
         saved.phase = "connected";
-        if (input.personalApp === true) saved.privateAccess = true;
         return { ok: true, data: { ...saved } };
       }
       if (method === "feishuDisconnect") {
@@ -1679,7 +1675,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       saved = { ...disconnected, appId: "cli_qrtestfixture", hasSecret: true, registeredByQr: true, enabled: true, phase: "connected" };
     };
     globalThis.mockSavedConnection = () => {
-      saved = { ...disconnected, appId: "cli_testfixture", hasSecret: true };
+      saved = { ...disconnected, appId: "cli_testfixture", hasSecret: true, bound: true };
     };
     globalThis.restoreConnectionSmokeHandler = () => {
       ipcMain.removeHandler("desk");
@@ -1691,7 +1687,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     await page.locator('[data-view="connections"]').click();
     await feishuSwitch.click();
     await page.waitForSelector("#feishu-qr");
-    assert(await page.locator("#feishu-manual").isHidden(), "manual credentials stay out of the scan flow");
+    assert.equal(await page.locator("#feishu-settings input").count(), 0);
     assert.equal(await feishuSwitch.getAttribute("aria-checked"), "true");
     await feishuSwitch.click();
     await page.waitForSelector("#feishu-qr", { state: "hidden" });
@@ -1701,17 +1697,11 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     await desktop.evaluate(() => globalThis.completeConnectionQr());
     await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "已连接");
     assert(await page.getByRole("button", { name: "打开飞书机器人" }).isVisible());
-    assert(await page.locator("#feishu-app-secret").isHidden(), "created app does not need a secret entered");
+    assert.equal(await page.locator("#feishu-settings input").count(), 0);
     await desktop.evaluate(() => globalThis.mockSavedConnection());
     await page.locator('[data-view="tasks"]').click();
     await page.locator('[data-view="connections"]').click();
-    await waitForAsync(async () => document.querySelector("#feishu-app-id")?.value === "cli_testfixture");
     await feishuSwitch.click();
-    const setupDialog = page.getByRole("dialog", { name: "连接个人飞书应用" });
-    await setupDialog.getByRole("button", { name: "取消" }).click();
-    assert.equal(await feishuSwitch.getAttribute("aria-checked"), "false");
-    await feishuSwitch.click();
-    await setupDialog.getByRole("button", { name: "连接", exact: true }).click();
     await page.waitForSelector('#feishu-switch[aria-checked="true"][aria-busy="true"]');
     await desktop.evaluate(async () => {
       for (let attempt = 0; !globalThis.releaseConnectionSmoke && attempt < 200; attempt++)
@@ -1721,17 +1711,13 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     await page.waitForSelector('#feishu-switch[aria-checked="false"]:not([aria-busy])');
     await page.waitForSelector("#feishu-problem");
     assert.match(await page.locator("#feishu-problem").innerText(), /10015/);
-    await page.locator(".message-connections .external-expand").click();
     await feishuSwitch.click();
-    await setupDialog.getByRole("button", { name: "连接", exact: true }).click();
     await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "已连接");
     assert(await page.locator("#feishu-settings").isHidden());
     assert.equal(await feishuSwitch.getAttribute("aria-checked"), "true");
     await page.screenshot({ path: "artifacts/connections-list.png" });
-    await page.locator(".message-connections .external-expand").click();
-    assert.doesNotMatch(await page.locator(".message-connections").innerText(), /飞书仅本人可用|配对码|绑定私聊|专用事件来源/);
-    await page.getByRole("button", { name: "保存并连接" }).click();
-    assert.equal(await setupDialog.count(), 0);
+    assert(await page.locator(".message-connections .external-expand").isDisabled());
+    assert.equal(await page.locator("#feishu-settings input").count(), 0);
     assert.equal(await page.locator("#feishu-workspaces").count(), 0);
     await feishuSwitch.click();
     await page.waitForFunction(() => document.querySelector("[data-connection-status]")?.textContent === "未连接");
@@ -1742,7 +1728,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       globalThis.restoreConnectionSmokeHandler();
     });
   }
-  console.log("PASS Feishu connection credentials, reconnect and no workspace configuration panel");
+  console.log("PASS Feishu QR onboarding and saved reconnect with no manual credentials");
   await page.locator('[data-view="tools"]').click();
   await page.waitForSelector('[data-tool="task_progress"]');
   assert.equal(await page.locator("#tool-list [data-tool]").count(), 2);
