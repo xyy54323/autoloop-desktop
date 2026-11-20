@@ -908,12 +908,36 @@ try {
   assert(switchSize.width <= 38 && switchSize.height <= 23);
   await page.screenshot({ path: "artifacts/workflow-switch.png" });
   console.log("PASS automatic apply for enabled workflow saves and undo, last-good version for invalid Python, and compact enable switch without apply button");
+  await desktop.evaluate(({ ipcMain }) => {
+    const original = ipcMain._invokeHandlers.get("desk");
+    ipcMain.removeHandler("desk");
+    ipcMain.handle("desk", async (...args) => {
+      if (args[1] !== "renameWorkflow") return original(...args);
+      ipcMain.removeHandler("desk");
+      ipcMain.handle("desk", original);
+      const result = await original(...args);
+      await new Promise(resolve => { globalThis.releaseRenameReply = resolve; });
+      return result;
+    });
+  });
   await page.locator(`[data-rename-flow="${tested.id}"]`).click();
   await page.locator(`[data-flow-card="${tested.id}"] [aria-label="新名称"]`).fill("重命名验收");
   await page.locator(`[data-flow-card="${tested.id}"] [aria-label="新名称"]`).press("Enter");
+  for (let attempt = 0; attempt < 50 && !await desktop.evaluate(() => Boolean(globalThis.releaseRenameReply)); attempt++) await page.waitForTimeout(50);
+  assert(await desktop.evaluate(() => Boolean(globalThis.releaseRenameReply)));
+  await page.locator('[data-view="history"]').click();
+  await page.waitForSelector(".history-row");
+  await desktop.evaluate(() => globalThis.releaseRenameReply());
+  await page.evaluate(async () => {
+    await window.desk.call("getPlatform");
+    await new Promise(requestAnimationFrame);
+  });
+  assert.equal(await page.locator('#content h1').textContent(), "运行记录", "finishing a rename must keep the current page");
+  await page.locator('[data-view="workflows"]').click();
   await page.waitForFunction(id => document.querySelector(`[data-workflow="${id}"] strong`)?.textContent === "重命名验收", tested.id);
   let renamed = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.id === tested.id);
   assert.equal(renamed.published.name, "重命名验收");
+  console.log("PASS delayed workflow rename stays off the history page and persists the new name");
   await holdWorkflowToggle(true);
   await page.locator(`[data-toggle-flow="${tested.id}"]`).click();
   assert.equal(await page.locator(`[data-toggle-flow="${tested.id}"]`).getAttribute("aria-checked"), "false");

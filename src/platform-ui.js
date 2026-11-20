@@ -183,7 +183,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     status("草稿已保存"); clearTimeout(saveTimer); if (autoSaveEnabled()) saveTimer = setTimeout(() => { act(saveSettings); }, 650);
   }
   async function selectWorkflow(id) {
-    await flush(); disposeEditor();
+    await flush();
+    if (getView() !== "workflows") return;
+    disposeEditor();
     selectedId = id; workflow = structuredClone(data.workflows.find(item => item.id === id)?.draft || null); base = structuredClone(workflow);
     const current = data.workflows.find(item => item.id === id);
     dirty = isWorkflowEnabled(current) && hasWorkflowChanges(current) && !current.errors?.length;
@@ -206,7 +208,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     await selectWorkflow(created.id);
   }
   function sidebar(view) {
-    if (!knownViews.includes(view)) return false;
+    if (getView() !== view || !knownViews.includes(view)) return false;
     $("#list-label").textContent = view === "workflows" ? "工作流列表" : ["agents", "scheduler"].includes(view) ? "本机 Agent" : "";
     $("#add-item").hidden = view !== "workflows";
     $("#search").placeholder = view === "workflows" ? "搜索工作流" : "搜索 Agent";
@@ -250,7 +252,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         else renderOverview();
       }
       sidebar(view);
-    } catch (error) { setPageContent(`<div class="platform-loading">${e(error.message)}</div>`); }
+    } catch (error) {
+      if (getView() === view) setPageContent(`<div class="platform-loading">${e(error.message)}</div>`);
+    }
     finally { loading = false; }
   }
   const grip = () => '<svg viewBox="0 0 12 18" aria-hidden="true"><g fill="currentColor" stroke="none"><circle cx="4" cy="5" r="1"/><circle cx="8" cy="5" r="1"/><circle cx="4" cy="9" r="1"/><circle cx="8" cy="9" r="1"/><circle cx="4" cy="13" r="1"/><circle cx="8" cy="13" r="1"/></g></svg>';
@@ -517,7 +521,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         data = await call("renameWorkflow", { revision: fresh.revision, id, name: input.value });
         editUndo.rename(id, data.workflows.find(item => item.id === id).draft.name);
         if (workflowDrafts[id]) { workflowDrafts[id].workflow.name = data.workflows.find(item => item.id === id).draft.name; workflowDrafts[id].base.name = workflowDrafts[id].workflow.name; storeWorkflowDrafts(); }
-        renderOverview(); sidebar("workflows"); await nativeRefresh();
+        if (getView() === "workflows") {
+          if (!selectedId) renderOverview();
+          sidebar("workflows");
+        }
+        await nativeRefresh();
       } catch (error) { finished = false; toast(error.message, true); input.focus(); }
     };
     form.onsubmit = event => { event.preventDefault(); save(); };
@@ -527,6 +535,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     close.onpointerdown = event => event.preventDefault(); close.onclick = cancel;
   }
   function renderOverview() {
+    if (getView() !== "workflows") return;
     disposeEditor(); selectedId = null; workflow = null;
     $("#content").classList.remove("platform-view"); $("#document-title").textContent = "全部工作流";
     $("#toolbar-actions").innerHTML = "";
@@ -550,6 +559,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     box.innerHTML = `<details><summary>${errors.length} 项${isWorkflowEnabled(current) ? "需要完善，当前修改未生效" : "需要完善后才能启用"}</summary>${errors.map(error => `<div>${e(error)}</div>`).join("")}</details>`;
   }
   function renderWorkflow() {
+    if (getView() !== "workflows") return;
     disposeEditor();
     if (!workflow) return renderOverview();
     $("#content").classList.add("platform-view");
