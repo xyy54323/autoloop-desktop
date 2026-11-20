@@ -18,6 +18,13 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
+def download_setting(state, name, default, label):
+    value = state.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 1 or value % 1 != 0:
+        raise ValueError(f"{label}必须是正整数。")
+    return int(value)
+
+
 def model_list(raw, label):
     raw = raw.strip()
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.S | re.I)
@@ -50,13 +57,22 @@ def search(state, command):
     queries = [query for query in queries if 3 <= len(query) <= 160][:3]
     if not queries:
         raise ValueError("没有可用的检索词，请提供具体的研究方向。")
+    max_papers = download_setting(state, "max_papers", 30, "最多下载篇数")
+    minutes = download_setting(state, "search_timeout_minutes", 5, "搜索时限（分钟）")
+    deadline = time.monotonic() + minutes * 60
     candidates = {}
     seen_ids, seen_dois, failed = set(), set(), []
-    for query in queries:
+    timed_out = False
+    for index, query in enumerate(queries):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            failed.extend(queries[index:])
+            break
         try:
             result = subprocess.run(
-                [*command, "search", "-s", "openalex", "-n", "12", "--", query],
-                capture_output=True, check=True, timeout=40, encoding="utf-8",
+                [*command, "search", "-s", "openalex", "-n", str(max(12, max_papers)), "--", query],
+                capture_output=True, check=True, timeout=remaining, encoding="utf-8",
                 env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -64,6 +80,10 @@ def search(state, command):
             if payload.get("errors"):
                 failed.append(query)
                 continue
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            failed.extend(queries[index:])
+            break
         except (OSError, ValueError, subprocess.SubprocessError):
             failed.append(query)
             continue
@@ -89,9 +109,9 @@ def search(state, command):
                 bool(previous["pdf_url"]), bool(previous["doi"])
             ):
                 candidates[key] = paper
-    if len(failed) == len(queries):
+    if len(failed) == len(queries) and not timed_out:
         raise RuntimeError("OpenAlex 文献检索失败，请检查本机网络、paper-search CLI 或接口限流后重试。")
-    return {"candidates": list(candidates.values()), "failed_queries": failed}
+    return {"candidates": list(candidates.values()), "failed_queries": failed, "search_timed_out": timed_out}
 
 
 def selected_papers(state):
@@ -99,7 +119,8 @@ def selected_papers(state):
         return []
     papers = {paper["id"]: paper for paper in state["candidates"]}
     selected = dict.fromkeys(model_list(state["selected_papers"], "论文筛选"))
-    return [papers[paper_id] for paper_id in selected if paper_id in papers][:10]
+    limit = download_setting(state, "max_papers", 30, "最多下载篇数")
+    return [papers[paper_id] for paper_id in selected if paper_id in papers][:limit]
 
 
 def check_pdf_url(url):
@@ -396,7 +417,14 @@ def import_paper(zotero, collection, paper, records):
 def save(state):
     papers = selected_papers(state)
     failures = state["failed_queries"]
-    prefix = [f"有 {len(failures)} 组检索未完成。", ""] if failures else []
+    prefix = []
+    if state.get("search_timed_out"):
+        minutes = download_setting(state, "search_timeout_minutes", 5, "搜索时限（分钟）")
+        prefix.append(f"搜索达到 {minutes} 分钟时限，共保留 {len(state['candidates'])} 篇候选。")
+    if failures:
+        prefix.append(f"有 {len(failures)} 组检索未完成。")
+    if prefix:
+        prefix.append("")
     if not papers:
         return {"output": "\n".join([*prefix, "没有找到符合研究方向的论文。"]), "downloaded_refs": []}
     project = (state.get("project") or "").strip() or Path.cwd().name

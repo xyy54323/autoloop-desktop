@@ -358,7 +358,7 @@ test("paper processing reuses one translation node until every five-paper batch 
   assert.deepEqual(published.nodes.filter(node => node.moduleId === translation.id).map(node => node.id), ["translate"]);
   f.settings.workflows = [{ id: draft.id, draft, published }];
   await f.save();
-  for (const [count, sizes] of [[0, []], [8, [5, 3]], [20, [5, 5, 5, 5]], [23, [5, 5, 5, 5, 3]]]) {
+  for (const [count, sizes] of [[0, []], [8, [5, 3]], [20, [5, 5, 5, 5]], [23, [5, 5, 5, 5, 3]], [30, [5, 5, 5, 5, 5, 5]]]) {
     const session = `papers-${count}`;
     const start = f.events.length;
     const out = await f.invoke({ workflow: draft.id, session, input: String(count) });

@@ -1,8 +1,11 @@
+import json
 import runpy
+import subprocess
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parent
@@ -37,6 +40,31 @@ class PaperWorkflowTest(unittest.TestCase):
     def test_run_rejects_more_than_five_inputs_before_accessing_zotero(self):
         with self.assertRaisesRegex(ValueError, "1–5"):
             recipe["resolve"]({"input": "\n".join(map(str, range(6)))}, {}, None)
+
+    def test_search_shares_five_minutes_and_keeps_candidates_on_timeout(self):
+        result = SimpleNamespace(stdout=json.dumps({"papers": [{"paper_id": "W1", "title": "Paper"}]}))
+        run = Mock(side_effect=[result, subprocess.TimeoutExpired("paper-search", 25)])
+        clock = iter([100.0, 100.0, 375.0])
+        queries = ["first query", "slow query", "later query"]
+        state = {"queries": json.dumps(queries)}
+        with patch.object(subprocess, "run", run), patch.dict(common["search"].__globals__, {
+            "time": SimpleNamespace(monotonic=lambda: next(clock)),
+        }):
+            found = common["search"](state, ["paper-search"])
+        self.assertEqual([entry["id"] for entry in found["candidates"]], ["W1"])
+        self.assertTrue(found["search_timed_out"])
+        self.assertEqual(found["failed_queries"], queries[1:])
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [300.0, 25.0])
+        self.assertEqual(run.call_args_list[0].args[0][-4:], ["-n", "30", "--", "first query"])
+        summary = common["save"]({**found, "selected_papers": "[]"})
+        self.assertIn("搜索达到 5 分钟时限，共保留 1 篇候选。", summary["output"])
+
+    def test_download_limits_unique_selection_to_thirty(self):
+        papers = [{"id": f"W{index}"} for index in range(36)]
+        selected = ["W0", "W0", "W999", *[entry["id"] for entry in papers[1:]]]
+        state = {"candidates": papers, "selected_papers": json.dumps(selected)}
+        self.assertEqual(common["selected_papers"](state), papers[:30])
+        self.assertEqual(common["selected_papers"]({**state, "max_papers": 12}), papers[:12])
 
     def test_download_returns_only_successful_original_attachment_links(self):
         class Library:

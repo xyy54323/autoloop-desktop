@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { DeskService } from "../../backend/service.mjs";
 import { createWorkflow } from "../../shared/workflows.mjs";
 import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
-import { installZoteroTool, upgradePaperDownloadOutput } from "../paper-download/install.mjs";
+import { installZoteroTool, upgradePaperDownloadSearch } from "../paper-download/install.mjs";
 
 const name = "论文处理";
 
@@ -126,7 +126,7 @@ export async function installPaperProcessing(desk = new DeskService({ home: proc
   assertPublishedDraft(download, settings.workflows);
   assertPublishedDraft(translate, settings.workflows);
 
-  const upgraded = upgradePaperDownloadOutput(download.draft, await installZoteroTool(desk));
+  const upgraded = upgradePaperDownloadSearch(download.draft, await installZoteroTool(desk));
   await publishPorts(desk, download, upgraded, ["input", "project"], ["output", "downloaded_refs"], settings.revision);
   settings = await desk.platform.read();
   const latestTranslation = publishedEntry(settings.workflows, "论文翻译");
