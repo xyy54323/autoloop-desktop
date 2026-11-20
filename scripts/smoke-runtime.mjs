@@ -690,7 +690,8 @@ return {"output": state["output"] + "，飞书重试成功"}` });
   const stopButton = actionButton(liveCard.card);
   assert.equal(stopButton.text.content, "停止任务");
   assert.equal(stopButton.confirm.title.content, "停止任务？");
-  const target = await desk.platform.runRecord(stopButton.value.runId);
+  const target = await until(() => desk.platform.runRecord(stopButton.value.runId),
+    record => record.nodes?.process?.status === "running", "停止验收节点实际开始");
   const cancel = {
     app_id: feishu.settings.appId, operator: { open_id: "ou_example" },
     context: { open_chat_id: "oc_example", open_message_id: liveCard.messageId },
