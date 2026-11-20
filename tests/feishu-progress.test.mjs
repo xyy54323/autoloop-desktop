@@ -118,9 +118,11 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   assert.equal(sent.length, 1);
   assert.equal(updated[0].id, "om_old");
   assert.equal(updated[0].card.header, undefined);
-  assert.deepEqual(updated[0].card.elements.map(element => element.tag), ["img"]);
+  assert.deepEqual(updated[0].card.elements.map(element => element.tag), ["div", "img"]);
+  assert.match(updated[0].card.elements[0].text.content, /任务编号 · #1$/);
   assert.equal(sent[0].card.header, undefined);
-  assert.deepEqual(sent[0].card.elements.map(element => element.tag), ["img"]);
+  assert.deepEqual(sent[0].card.elements.map(element => element.tag), ["div", "img"]);
+  assert.match(sent[0].card.elements[0].text.content, /任务编号 · #2$/);
   assert.equal(bridge.settings.deliveries.every(item => !item.doneAt), true);
   assert.equal(uploaded.length, 2);
 
@@ -131,7 +133,7 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   runs.get(1).record = { ...executing, nodes: { codex: { status: "completed" }, check: { status: "running" } } };
   await bridge.poll();
   assert.equal(updated.at(-1).id, "om_old");
-  assert.equal(updated.at(-1).card.elements[0].img_key, "img_v3_3");
+  assert.equal(updated.at(-1).card.elements[1].img_key, "img_v3_3");
   assert.equal(uploaded.length, 3);
 
   const menu = { event_key: "autoloop_task_progress", operator: { operator_id: { open_id: "ou_other" } } };
@@ -164,6 +166,7 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   await bridge.poll();
   const final = updated.findLast(item => item.id === "om_old").card;
   assert.equal(final.header.title.content, "已完成");
+  assert.match(final.elements[0].text.content, /任务编号 · #1/);
   assert.equal(final.elements.find(element => element.tag === "markdown").content, "**已修复**");
   assert.ok(bridge.settings.deliveries[0].doneAt);
   assert.deepEqual(updated.findLast(item => item.id === "om_card_2").card.body.elements.map(element => element.img_key), ["img_v3_4"]);
@@ -189,4 +192,44 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   assert.equal(updated.at(-1).id, "om_card_4");
   assert.deepEqual(updated.at(-1).card.body.elements.map(element => element.tag), ["img"]);
   assert.equal(sent.length, 4);
+});
+
+test("Feishu continuation recognizes a task number before or after the command and asks when the target is ambiguous", async t => {
+  const queued = [], replies = [];
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-continue-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const desk = { home, taskFollowups: {
+    async candidates() { return [{ id: 33, name: "Autoloop 项目" }, { id: 32, name: "天气" }]; },
+    async read(id) { return queued.find(request => request.id === id); },
+    async enqueue(request) { queued.push(request); },
+  } };
+  const bridge = new FeishuConnection({ desk });
+  await bridge.loaded;
+  await bridge.save({ ...bridge.settings, appId: "cli_test", owner: "ou_owner", chat: "oc_chat" });
+  bridge.transport = { async reply(id, text) { replies.push({ id, text }); return { message_id: `om_reply_${id}` }; } };
+  async function receive(id, text) {
+    await bridge.receive({
+      sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+      message: { chat_type: "p2p", chat_id: "oc_chat", message_id: id, message_type: "text",
+        create_time: String(Date.now()), content: JSON.stringify({ text }) },
+    }, bridge.generation);
+  }
+
+  await receive("om_prefix", "＃33 继续，还有问题，我同意后并没有继续开始工作");
+  assert.equal(queued[0].taskId, 33);
+  assert.equal(queued[0].text, "还有问题，我同意后并没有继续开始工作");
+  await receive("om_previous", "继续在上一个任务工作：核对ＡＰＩ");
+  assert.match(replies.at(-1).text, /请选择要继续的任务[\s\S]*#33[\s\S]*#32/);
+  assert.equal(queued.length, 1);
+  await receive("om_selected", "继续 #３３");
+  assert.equal(queued[1].taskId, 33);
+  assert.equal(queued[1].text, "核对ＡＰＩ");
+  await receive("om_selected", "继续 #３３");
+  assert.equal(queued.length, 2);
+  await receive("om_bare", "继续上一条任务");
+  assert.match(replies.at(-1).text, /请选择要继续的任务/);
+  await receive("om_bare_selection", "#33 继续");
+  assert.equal(queued[2].taskId, 33);
+  assert.match(queued[2].text, /已有上下文/);
+  assert.deepEqual(bridge.settings.deliveries, []);
 });

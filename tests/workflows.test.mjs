@@ -10,6 +10,7 @@ import { runFlow } from "../runtime/runner.mjs";
 import { executeAgent } from "../runtime/agent-call.mjs";
 import { resolveLaunch } from "../backend/external-agents.mjs";
 import { DeskService } from "../backend/service.mjs";
+import { addExecutionApproval } from "../scripts/basic-development-approval.mjs";
 import { followupSource, followupType } from "../shared/task-identity.mjs";
 import { followupFile, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { pathToFileURL } from "node:url";
@@ -197,6 +198,60 @@ test("running graph exposes committed State and readable checkpoints before the 
   assert(checkpoints.checkpoints.some(item => item.state.output === "中文输入" && item.next.includes("slow")));
   assert.equal(JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json"))).state.output, "最终结果");
 });
+test("the development workflow executes an approved plan once and keeps result review separate", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t, "single");
+  const original = f.workflow;
+  original.name = "基础开发";
+  original.fields.push(...["codex_result", "review_decision"].map(name => ({ name, type: "string", default: "", reducer: "replace" })),
+    { name: "needs_review", type: "boolean", default: true, reducer: "replace" });
+  original.nodes[0].outputField = "codex_result";
+  original.nodes.push(
+    { id: "review_check", type: "python", code: [
+      "data = json.loads(state['codex_result'])",
+      "if not isinstance(data.get('needs_review'), bool):",
+      "    return {'output': '无效结果', 'needs_review': True}",
+      "return {'output': data['result'], 'needs_review': data['needs_review']}",
+    ].join("\n") },
+    { id: "review", type: "approval", question: "结果是否通过？", options: ["同意", "拒绝"], outputField: "review_decision" },
+    { id: "finish", type: "python", code: "return {}" },
+  );
+  original.edges = [
+    { source: "__start__", target: "process" }, { source: "process", target: "review_check" },
+    { source: "review_check", target: "review", condition: { field: "needs_review", op: "eq", value: true } },
+    { source: "review_check", target: "finish" }, { source: "review", target: "finish" }, { source: "finish", target: "__end__" },
+  ].map((edge, id) => ({ id: String(id), ...edge }));
+  const workflow = addExecutionApproval(original);
+  assert.equal(addExecutionApproval(workflow), workflow);
+  assert.deepEqual(validateWorkflow(workflow, f.settings.agents), []);
+  f.settings.workflows[0] = { id: workflow.id, draft: workflow, published: workflow };
+  await f.save();
+  await writeFile(f.settings.agents[0].launch.args[0], `
+    const prompt = process.argv.at(-1);
+    const executing = prompt.startsWith('用户已经同意');
+    if (executing && (!prompt.includes('原始任务') || !prompt.includes('改动范围') || !prompt.includes('审批补充'))) process.exit(1);
+    const result = executing ? '已执行方案' : '改动范围';
+    const reply = { result, needs_review: true, continue_after_approval: !prompt.includes('只审核结果') };
+    console.log(JSON.stringify({ type: 'final', text: JSON.stringify(reply), reason: { kind: 'completed' } }));
+  `);
+
+  const answer = path.join(f.home, "answer.json");
+  async function respond(session, title, choice) {
+    await writeFile(answer, JSON.stringify({ answers: [{ title, choice, chosen: ["同意", "拒绝"][choice], text: "审批补充" }] }));
+    return f.invoke({ session, context: answer });
+  }
+  const planTitle = "是否同意按此方案继续执行？";
+  assert.match((await f.invoke({ session: "approved-plan" })).text, new RegExp(planTitle));
+  assert.match((await respond("approved-plan", planTitle, 0)).text, /结果是否通过？/);
+  assert.equal((await respond("approved-plan", "结果是否通过？", 0)).text, "已执行方案");
+  assert.equal(f.events.filter(event => event.type === "node_end" && event.node === "execute_plan").length, 1);
+
+  await f.invoke({ session: "declined-plan" });
+  assert.match((await respond("declined-plan", planTitle, 1)).text, /执行方案已拒绝/);
+  assert.match((await f.invoke({ session: "review-only", input: "只审核结果" })).text, /结果是否通过？/);
+  assert.equal((await respond("review-only", "结果是否通过？", 0)).text, "改动范围");
+  assert.equal(f.events.filter(event => event.type === "node_end" && event.node === "execute_plan").length, 1);
+});
+
 test("approval resumes the saved graph and branches on the user's actual choice", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const w = f.workflow;

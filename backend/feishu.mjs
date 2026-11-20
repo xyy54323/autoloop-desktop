@@ -42,6 +42,7 @@ function recentDeliveries(deliveries, now) {
 function progressFields(item) {
   return {
     task: Array.from(item.task || item.text || item.workflow.name).slice(0, 180).join(""),
+    taskId: item.cardTaskId,
     workspace: item.workspace.name, workflow: item.cardWorkflow || item.workflow.name,
     status: item.cardStatus || "等待派发", summary: item.cardSummary,
     currentNode: item.currentNode, graphKey: item.graphKey, graphNote: item.graphNote, imageKeys: item.imageKeys,
@@ -374,27 +375,30 @@ export class FeishuConnection {
     const choice = this.settings.continuationChoice;
     let response, acceptedTask;
     try {
-      const tasks = taskId === undefined ? await this.desk.taskFollowups.candidates() : [];
-      const selected = taskId ?? (tasks.length === 1 ? tasks[0].id : undefined);
+      const existing = await this.desk.taskFollowups.read(uuid).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      const tasks = taskId === undefined && !existing ? await this.desk.taskFollowups.candidates() : [];
+      const selected = existing?.taskId ?? taskId ?? (tasks.length === 1 ? tasks[0].id : undefined);
       if (selected === undefined && tasks.length > 1) {
         const visible = tasks.slice(0, 8);
         const list = visible.map(task => `#${task.id} ${task.name}`).join("\n");
-        if (text) await this.save({ ...this.settings, continuationChoice: { ids: visible.map(task => task.id), text, at: Date.now() } });
-        response = `请选择要继续的任务。\n${list}\n回复「继续 #编号」并写下补充要求。`;
+        await this.save({ ...this.settings, continuationChoice: { ids: visible.map(task => task.id), text, at: Date.now() } });
+        response = `请选择要继续的任务。\n${list}\n回复「继续 #编号」，也可以附上补充要求。`;
       } else if (selected === undefined) {
         response = "没有可继续的工作流任务。";
       } else {
-        const instruction = text || (intent?.taskId && choice?.ids.includes(selected) && Date.now() - choice.at < 10 * 60 * 1000 ? choice.text : "");
-        if (!instruction.trim()) response = "请写下要补充的要求。";
-        else {
+        const previous = choice?.ids.includes(selected) && Date.now() - choice.at < 10 * 60 * 1000 ? choice.text : "";
+        if (!existing) {
           await this.desk.taskFollowups.enqueue({
-            id: uuid, taskId: selected, text: instruction,
+            id: uuid, taskId: selected, text: text.trim() || previous || "请根据此任务的已有上下文，继续完成尚未完成的工作。",
             replyTo: { appId: this.settings.appId, chat: this.settings.chat, messageId: message.id },
           });
           if (choice) await this.save({ ...this.settings, continuationChoice: null });
-          acceptedTask = selected;
-          response = `已加入任务 #${selected}，会在前一轮结束后执行。`;
         }
+        acceptedTask = selected;
+        response = `已加入任务 #${selected}，会在前一轮结束后执行。`;
       }
     } catch (error) {
       response = error.message;
@@ -728,7 +732,8 @@ export class FeishuConnection {
     const cached = this.settings.progressView?.graphs?.find(graph => graph.id === flow?.id);
     const next = {
       cardWorkflow: record?.workflow?.name || item.workflow.name, cardStatus: status, cardSummary: summary,
-      cardRunId: record ? flow.id : undefined, ...await this.graphMedia(transport, record, [item, cached]),
+      cardRunId: record ? flow.id : undefined, cardTaskId: record ? taskOf(flow) : item.cardTaskId,
+      ...await this.graphMedia(transport, record, [item, cached]),
     };
     const before = progressFields(item);
     const after = progressFields({ ...item, ...next });
@@ -861,6 +866,9 @@ export class FeishuConnection {
         if (!reply) continue;
         let summary = Array.from(reply).slice(0, 4000).join("");
         let messageId;
+        const match = result.runs?.length === 1 && flows?.find(entry =>
+          (entry.originAutoloopRun ?? entry.autoloopRun) === result.runs[0].run);
+        const taskId = match?.hasWorkflow ? taskOf(match) : undefined;
         if (item.direct) {
           if (success && !item.resultMedia && this.transport.uploadImage) {
             const matching = flows?.filter(flow => result.runs?.some(run => (flow.originAutoloopRun ?? flow.autoloopRun) === run.run)) || [];
@@ -873,15 +881,12 @@ export class FeishuConnection {
           }
           await this.showTaskStatus(transport, item, success ? "已完成" : stopped ? "已停止" : "失败", summary, flow);
           messageId = item.cardId;
-        }
-        else if (item.workspace) messageId = (await transport.sendCard(this.settings.chat, resultCard({
-          workspace: item.workspace.name, summary, success, workflows, runs: (result.runs || []).map(run => run.run),
-        }), item.uuid))?.message_id;
-        else messageId = (await transport.reply(item.id, summary, item.uuid))?.message_id;
-        if (result.runs?.length === 1) {
-          const match = flows?.find(entry => (entry.originAutoloopRun ?? entry.autoloopRun) === result.runs[0].run);
-          if (match?.hasWorkflow) taskCards = rememberTaskCard(taskCards, messageId, taskOf(match));
-        }
+        } else if (item.workspace) {
+          messageId = (await transport.sendCard(this.settings.chat, resultCard({
+            workspace: item.workspace.name, taskId, summary, success, workflows, runs: (result.runs || []).map(run => run.run),
+          }), item.uuid))?.message_id;
+        } else messageId = (await transport.reply(item.id, summary, item.uuid))?.message_id;
+        taskCards = rememberTaskCard(taskCards, messageId, taskId);
         item.doneAt ||= Date.now();
         changed = true;
         this.problem = "";

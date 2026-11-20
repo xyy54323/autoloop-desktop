@@ -68,8 +68,9 @@ export function approvalCard({ id, workflow, title, text, options, resolution })
   ]);
 }
 
-function statusElements({ task, workspace, workflow, currentNode, status, summary, graphKey, graphNote, imageKeys = [] }) {
+function statusElements({ task, taskId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, imageKeys = [] }) {
   const details = [task, `工作区 · ${workspace}`, `工作流 · ${workflow}`];
+  if (taskId) details.push(`任务编号 · #${taskId}`);
   if (currentNode) details.push(`${status === "待确认" ? "待审核节点" : "当前节点"} · ${currentNode}`);
   return [
     paragraph(details.join("\n")),
@@ -81,10 +82,10 @@ function statusElements({ task, workspace, workflow, currentNode, status, summar
 }
 
 export function statusCard(fields) {
-  const { status, graphKey } = fields;
+  const { status, graphKey, taskId } = fields;
   const config = { update_multi: true, enable_forward: false };
   if (graphKey && ["执行中", "待确认", "已派发"].includes(status))
-    return { config, elements: [graphImage(graphKey)] };
+    return { config, elements: [...(taskId ? [paragraph(`任务编号 · #${taskId}`)] : []), graphImage(graphKey)] };
   const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };
   return {
     config,

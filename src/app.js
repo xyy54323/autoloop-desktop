@@ -971,7 +971,8 @@ function renderTaskActivity() {
   $("#task-activity").innerHTML =
     `<div class="section-label">最近运行${line?.paused ? '<span class="small-note"> · 已暂停</span>' : line?.next ? `<span class="small-note"> · 下次 ${escape(date(line.next))}</span>` : ""}</div>${runs.length ? runs.map(run => {
       const continuation = workflowTask(run.id);
-      return `<div class="activity-row"><span class="state-text ${stateClass(run)}">${escape(stateLabel(run))}</span><span class="result">${escape(run.summary || run.error || "等待执行结果")}</span><time>${escape(date(run.createdAt))}</time>${active(run) ? `<button class="icon-button" data-stop="${run.id}" aria-label="停止任务" title="停止">${icon("stop")}</button>` : ""}${continuation ? `<button class="button subtle" data-run="${run.id}" data-continue>继续此任务</button>` : !active(run) ? `<button class="icon-button" data-run="${run.id}" aria-label="查看运行记录" title="查看记录">${icon("chevron")}</button>` : ""}</div>`;
+      const label = continuation ? `任务 #${taskOf(continuation)} · ` : "";
+      return `<div class="activity-row"><span class="state-text ${stateClass(run)}">${escape(stateLabel(run))}</span><span class="result">${label}${escape(run.summary || run.error || "等待执行结果")}</span><time>${escape(date(run.createdAt))}</time>${active(run) ? `<button class="icon-button" data-stop="${run.id}" aria-label="停止任务" title="停止">${icon("stop")}</button>` : ""}${continuation ? `<button class="button subtle" data-run="${run.id}" data-continue>继续此任务</button>` : !active(run) ? `<button class="icon-button" data-run="${run.id}" aria-label="查看运行记录" title="查看记录">${icon("chevron")}</button>` : ""}</div>`;
     }).join("") : '<div class="small-note">尚无运行记录</div>'}`;
   bindRunButtons($("#task-activity"));
 }
@@ -1074,11 +1075,14 @@ function renderHistory() {
     await applyHistoryRemoval(await window.desk.call("clearHistory"));
   });
   $("#status-left").textContent = `已加载 ${runs.length} 条记录`;
-  setPageContent(`<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => renderRunRow({
-      id: run.id, name: workflowTask(run.id)?.taskName || run.rule, summary: run.summary || run.error || "等待执行结果",
-      reference: `#${run.id}`, agent: db.agents.find(agent => agent.id === run.agent)?.name || run.agent,
+    setPageContent(`<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => {
+      const task = workflowTask(run.id);
+      return renderRunRow({
+        id: run.id, name: task?.taskName || run.rule, summary: run.summary || run.error || "等待执行结果",
+        reference: task ? `任务 #${taskOf(task)} · 运行 #${run.id}` : `#${run.id}`, agent: db.agents.find(agent => agent.id === run.agent)?.name || run.agent,
       canDelete: Boolean(db.state) && run.canDelete, datetime: run.createdAt, time: date(run.createdAt), statusLabel: stateLabel(run), statusClass: stateClass(run),
-    }, escape, icon)).join("")}</div>` : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`);
+      }, escape, icon);
+    }).join("")}</div>` : `<div class="empty">${icon("clock")}<h2>还没有运行记录</h2><p>执行任务后，在这里查看结果。</p></div>`}${hasMore ? '<button class="button load-more" id="load-more">加载更早记录</button>' : ""}</article>`);
   bindRunButtons($("#content"));
   bindHistoryDeletion($("#content"));
   if ($("#load-more"))
