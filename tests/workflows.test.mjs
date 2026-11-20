@@ -226,16 +226,21 @@ test("development approvals execute plans and send revisions back to the origina
   assert.equal(prepareBasicDevelopment(workflow), workflow);
   assert.deepEqual(prepareBasicDevelopment(addExecutionApproval(original)).edges, workflow.edges);
   assert.equal(workflow.nodes.filter(node => node.type === "agent").length, 1);
+  assert(!workflow.nodes.some(node => node.id === "review_resolution"));
+  for (const id of ["review", "approve_plan"])
+    assert(workflow.edges.some(edge => edge.source === id && edge.target === "process" && edge.feedback));
   assert.deepEqual(validateWorkflow(workflow, f.settings.agents), []);
   f.settings.workflows[0] = { id: workflow.id, draft: workflow, published: workflow };
   await f.save();
   await writeFile(f.settings.agents[0].launch.args[0], `
     const prompt = process.argv.at(-1);
-    const executing = prompt.includes('审核动作：继续执行');
-    if (executing && (!prompt.includes('上一轮结果：改动范围') || !prompt.includes('审核意见：审批补充') || !process.argv.includes('--session-id'))) process.exit(1);
-    const revising = prompt.includes('审核动作：继续修改');
-    if (revising && (!prompt.includes('审核意见：复核后补测试') || !prompt.includes('上一轮结果：改动范围') || !process.argv.includes('--session-id'))) process.exit(1);
-    const result = executing ? '已执行方案' : revising ? '已补测试' : '改动范围';
+    const executing = prompt.includes('方案选择：同意');
+    const revising = prompt.includes('审核选择：要求修改') || prompt.includes('审核选择：通过') && prompt.includes('复核后补测试');
+    const approved = prompt.includes('审核选择：通过') && !revising;
+    if (executing && (!prompt.includes('上一轮结果：改动范围') || !prompt.includes('审批补充'))) process.exit(1);
+    if (revising && (!prompt.includes('复核后补测试') || !prompt.includes('上一轮结果：改动范围'))) process.exit(1);
+    if ((executing || revising || approved) && !process.argv.includes('--session-id')) process.exit(1);
+    const result = executing ? '已执行方案' : revising ? '已补测试' : approved ? '已执行方案，已确认通过' : '改动范围';
     const reply = { result, needs_review: true, continue_after_approval: !prompt.includes('只审核结果') };
     console.log(JSON.stringify({ type: 'session', sessionId: 'existing-development-session' }));
     console.log(JSON.stringify({ type: 'final', text: JSON.stringify(reply), reason: { kind: 'completed' } }));
@@ -251,13 +256,15 @@ test("development approvals execute plans and send revisions back to the origina
   const planTitle = "是否同意按此方案继续执行？";
   assert.match((await f.invoke({ session: "approved-plan" })).text, new RegExp(planTitle));
   assert.match((await respond("approved-plan", 0, "审批补充")).text, /结果是否通过？/);
-  assert.match((await respond("approved-plan", 0)).text, /已执行方案/);
+  assert.match((await respond("approved-plan", 0)).text, /已执行方案，已确认通过/);
   const processVisits = () => f.events.filter(event => event.type === "node_end" && event.node === "process").length;
-  assert.equal(processVisits(), 2);
+  assert.equal(processVisits(), 3);
+  assert(f.events.some(event => event.type === "edge_taken" && event.source === "review" && event.target === "process"));
+  assert(f.events.some(event => event.type === "edge_taken" && event.source === "approve_plan" && event.target === "process"));
 
   await f.invoke({ session: "declined-plan" });
   assert.match((await respond("declined-plan", 1)).text, /执行方案已拒绝/);
-  assert.equal(processVisits(), 3);
+  assert.equal(processVisits(), 4);
   assert.match((await f.invoke({ session: "review-only", input: "只审核结果" })).text, /结果是否通过？/);
   const revision = await respond("review-only", 1, "复核后补测试");
   assert.match(revision.text, /已补测试/);

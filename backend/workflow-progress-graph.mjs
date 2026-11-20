@@ -1,5 +1,6 @@
 import { runVisuals } from "../shared/run-visuals.mjs";
 import { NODE_TYPES, OPERATORS } from "../shared/workflows.mjs";
+import { workflowEdgeCurve } from "../shared/workflow-edge.mjs";
 
 const palette = {
   pending: ["#ffffff", "#b7c1cc", "#536477"],
@@ -57,10 +58,10 @@ export function workflowProgressGraph(run, agents = []) {
     const target = byId.get(edge.target);
     const taken = visual.edges.has(`${edge.source}:${edge.target}`);
     const condition = edge.condition;
-    const label = condition
+    const label = edge.label || (condition
       ? [condition.field, OPERATORS[condition.op], condition.op === "truthy" ? "" : JSON.stringify(condition.value)].filter(Boolean).join(" ")
-      : conditional.has(edge.source) ? "否则" : "";
-    return { source, target, label: clip(label, 30), status: taken ? target.status === "running" ? "running" : "completed" : "pending" };
+      : conditional.has(edge.source) ? "否则" : "");
+    return { source, target, feedback: edge.feedback, label: clip(label, 30), status: taken ? target.status === "running" ? "running" : "completed" : "pending" };
   });
   const current = nodes.filter(node => node.status === "running" || node.status === "waiting")
     .map(node => node.name).join("、");
@@ -68,21 +69,20 @@ export function workflowProgressGraph(run, agents = []) {
 }
 
 export function workflowGraphSvg({ nodes, edges }) {
+  const hasFeedback = edges.some(edge => edge.feedback);
   const left = Math.min(...nodes.map(node => node.x)) - 32;
-  const top = Math.min(...nodes.map(node => node.y)) - 38;
+  const top = Math.min(...nodes.map(node => node.y)) - (hasFeedback ? 54 : 38);
   const right = Math.max(...nodes.map(node => node.x + node.width)) + 32;
-  const bottom = Math.max(...nodes.map(node => node.y + node.height)) + 32;
+  const bottom = Math.max(...nodes.map(node => node.y + node.height)) + (hasFeedback ? 54 : 32);
   const scale = Math.min(1.5, 1500 / (right - left), 1100 / (bottom - top));
   const width = Math.ceil((right - left) * scale);
   const height = Math.ceil((bottom - top) * scale);
   const arrows = Object.entries(palette).slice(0, 3).map(([status, [, stroke]]) =>
     `<marker id="arrow-${status}" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1l7 3.5-7 3.5" fill="none" stroke="${stroke}"/></marker>`).join("");
-  const lines = edges.map(({ source, target, status, label }) => {
-    const x1 = source.x + source.width, y1 = source.y + source.height / 2;
-    const x2 = target.x, y2 = target.y + target.height / 2;
-    const delta = Math.max(60, Math.abs(x2 - x1) * .5);
-    return `<path d="M${x1},${y1} C${x1 + delta},${y1} ${x2 - delta},${y2} ${x2},${y2}" fill="none" stroke="${palette[status][1]}" stroke-width="${status === "pending" ? 1.6 : 2.5}" marker-end="url(#arrow-${status})"/>` +
-      (label ? `<text x="${(x1 + x2) / 2}" y="${(y1 + y2) / 2 - 10}" text-anchor="middle" font-size="14" fill="${palette[status][2]}" paint-order="stroke" stroke="#f7f9fb" stroke-width="4">${xml(label)}</text>` : "");
+  const lines = edges.map(({ source, target, status, label, feedback }) => {
+    const { d, labelX, labelY } = workflowEdgeCurve(source, target, feedback);
+    return `<path d="${d}" fill="none" stroke="${palette[status][1]}" stroke-width="${status === "pending" ? 1.6 : 2.5}" marker-end="url(#arrow-${status})"/>` +
+      (label ? `<text x="${labelX}" y="${labelY}" text-anchor="middle" font-size="14" fill="${palette[status][2]}" paint-order="stroke" stroke="#f7f9fb" stroke-width="4">${xml(label)}</text>` : "");
   }).join("");
   const boxes = nodes.map(node => {
     const [fill, stroke, ink] = palette[node.status] || palette.pending;
