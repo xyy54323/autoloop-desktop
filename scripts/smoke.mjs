@@ -1943,6 +1943,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator('[data-view="workflows"]').click();
   await page.locator(`[data-flow="${routeFlow.id}"]`).click();
   const summaryLabel = page.locator('[data-edge-label="summary"] .edge-label-hit');
+  const summaryText = page.locator('[data-edge-label="summary"] text');
   const translationLabel = page.locator('[data-edge-label="translation"] .edge-label-hit');
   await summaryLabel.waitFor();
   await page.locator("#zoom-out").click();
@@ -1958,7 +1959,9 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     await page.mouse.move(x + dx, y + dy, { steps: 9 });
     await page.mouse.up();
   };
-  await dragEdge(labelBefore.x + labelBefore.width / 2, labelBefore.y + labelBefore.height / 2, 20, 60);
+  const labelTextBox = await summaryText.boundingBox();
+  assert(labelTextBox);
+  await dragEdge(labelTextBox.x + labelTextBox.width / 2, labelTextBox.y + labelTextBox.height / 2, 20, 60);
   assert.equal(await summaryLine.getAttribute("d"), originalLine);
   const labelMoved = await summaryLabel.getAttribute("y"), labelX = await summaryLabel.getAttribute("x");
   const endpoints = () => summaryLine.evaluate(line => {
@@ -1977,9 +1980,12 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       const pointer = { x: grab.x + dx, y: grab.y + dy };
       await page.mouse.move(pointer.x, pointer.y, { steps: 6 });
       const distance = await summaryLine.evaluate((line, pointer) => {
-        const [x, y] = line.getAttribute("d").split(" C")[1].split(" ").at(-1).split(",").map(Number);
-        const bend = new DOMPoint(x, y).matrixTransform(line.getScreenCTM());
-        return Math.hypot(bend.x - pointer.x, bend.y - pointer.y);
+        const endpoints = line.getAttribute("d").split(" C").slice(1);
+        return Math.min(...endpoints.map(segment => {
+          const [x, y] = segment.split(" ").at(-1).split(",").map(Number);
+          const bend = new DOMPoint(x, y).matrixTransform(line.getScreenCTM());
+          return Math.hypot(bend.x - pointer.x, bend.y - pointer.y);
+        }));
       }, pointer);
       assert(distance <= 1.5, `the curve should pass through the pointer, distance ${distance}`);
     }
@@ -1989,13 +1995,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await waitForAsync(async id => {
     const data = await window.desk.call("getPlatform");
     const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
-    return edge.labelOffset && edge.bendOffset;
+    return edge.labelOffset && edge.manualCurve;
   }, routeFlow.id);
   assert.deepEqual(await endpoints(), beforePorts);
   const draggedLine = await summaryLine.getAttribute("d");
   assert.notEqual(draggedLine, originalLine);
-  assert.equal((draggedLine.match(/ C/g) || []).length, 2);
+  assert.match(draggedLine, / C/);
   assert.doesNotMatch(draggedLine, / L/);
+  assert.equal(await summaryLabel.getAttribute("y"), labelMoved);
   await page.keyboard.press("Control+z");
   assert.equal(await summaryLine.getAttribute("d"), originalLine);
   assert.equal(await summaryLabel.getAttribute("y"), labelMoved);
@@ -2004,7 +2011,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await waitForAsync(async id => {
     const data = await window.desk.call("getPlatform");
     const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
-    return edge.labelOffset && edge.bendOffset;
+    return edge.labelOffset && edge.manualCurve;
   }, routeFlow.id);
   await page.reload();
   await page.locator('[data-view="workflows"]').click();
@@ -2015,11 +2022,26 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await waitForAsync(async id => {
     const data = await window.desk.call("getPlatform");
     const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
-    return !edge.labelOffset && !edge.bendOffset;
+    return !edge.labelOffset && !edge.bendOffset && !edge.manualCurve;
   }, routeFlow.id);
   await page.keyboard.press("Control+z");
   assert.equal(await summaryLine.getAttribute("d"), draggedLine);
-  console.log("PASS workflow labels, curve following an off-center pointer at 90%, undo, reload and automatic reset");
+
+  const overLine = await summaryLine.evaluate(line => {
+    const p = line.getPointAtLength(line.getTotalLength() * .62);
+    return new DOMPoint(p.x, p.y).matrixTransform(line.getScreenCTM()).toJSON();
+  });
+  const textBox = await summaryText.boundingBox();
+  assert(textBox);
+  const textX = textBox.x + textBox.width / 2, textY = textBox.y + textBox.height / 2;
+  await dragEdge(textX, textY, overLine.x - textX, overLine.y - textY);
+  const hitLabel = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest("[data-edge-label]")?.dataset.edgeLabel, overLine);
+  assert.equal(hitLabel, "summary");
+  const overlayLabel = await summaryText.evaluate(text => [text.getAttribute("x"), text.getAttribute("y")]);
+  await dragEdge(overLine.x, overLine.y, -16, 44);
+  assert.notEqual(await summaryLine.getAttribute("d"), draggedLine);
+  assert.deepEqual(await summaryText.evaluate(text => [text.getAttribute("x"), text.getAttribute("y")]), overlayLabel);
+  console.log("PASS grabbing the hit portion at 90%, drag under overlapping text, undo, reload and automatic reset");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

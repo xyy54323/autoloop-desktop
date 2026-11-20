@@ -91,8 +91,8 @@
 .edge-line { stroke: #90a0ad; fill: none; pointer-events: none; }
 .edge-hit { stroke: transparent; fill: none; stroke-width: 18; cursor: pointer; }
 .graph-edge:hover .edge-line,.graph-edge.selected .edge-line { stroke: #4e765c; stroke-width: 2.5; }
-.edge-label-hit { fill: transparent; stroke: none; }
-.graph-edge-label > text { fill: #5a6c7a; stroke: #fafbfc; stroke-width: 5px; paint-order: stroke; font: 13px var(--ui); user-select: none; }
+.edge-label-hit { fill: transparent; stroke: none; pointer-events: none; }
+.graph-edge-label > text { fill: #5a6c7a; stroke: #fafbfc; stroke-width: 5px; paint-order: stroke; font: 13px var(--ui); user-select: none; pointer-events: visibleFill; }
 .edge-editable :is(.edge-hit, .graph-edge-label) { cursor: grab; }
 .edge-draft { fill: none; stroke: #4e765c; stroke-dasharray: 6 4; pointer-events: none; }
 .flow-drawer { width: 380px; min-width: 300px; max-width: 75%; border-left: 1px solid var(--line); background: #fff; display: flex; flex-direction: column; position: relative; flex-shrink: 0; }

@@ -1,4 +1,5 @@
 import { OPERATORS } from "./workflows.mjs";
+import { restoreWorkflowLine, straightSegment } from "./workflow-edge-edit.mjs";
 
 const clearance = 12;
 const elbow = 24;
@@ -33,7 +34,7 @@ function geometry(d, points, bend, center, labelGap = 10) {
 
 function polyline(points, bend, center) {
   const d = points.map(({ x, y }, index) => `${index ? "L" : "M"}${x},${y}`).join(" ");
-  return geometry(d, points, bend, center);
+  return { ...geometry(d, points, bend, center), segments: points.slice(1).map((to, index) => straightSegment(points[index], to)) };
 }
 
 function bezier(from, segments, bend, center, labelGap = 10) {
@@ -51,7 +52,7 @@ function bezier(from, segments, bend, center, labelGap = 10) {
     points.push(end);
     start = end;
   }
-  return geometry(d, points, bend, center, labelGap);
+  return { ...geometry(d, points, bend, center, labelGap), segments };
 }
 
 function horizontalCurve(from, to, direction = 1) {
@@ -166,6 +167,12 @@ export function routeWorkflowEdges(nodes, edges) {
     const goesAbove = from.y < to.y;
     const lane = goesAbove ? top - above++ * 26 : bottom + below++ * 26;
     return polyline(outward(lane), { x: mid.x, y: lane }, mid);
+  });
+  edges.forEach(({ manualCurve }, index) => {
+    if (!manualCurve) return;
+    const route = routes[index], from = route.points[0], to = route.points.at(-1);
+    const segments = restoreWorkflowLine(from, to, manualCurve);
+    if (segments) routes[index] = bezier(from, segments, route.bend, route.center, route.bend.y - route.labelAnchor.y);
   });
   placeLabels(routes, edges, boxes);
   return routes;

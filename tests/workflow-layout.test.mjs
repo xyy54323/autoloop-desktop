@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
 import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
+import { adjustWorkflowLine, beginLineAdjustment, lineHit } from "../shared/workflow-edge-edit.mjs";
 
 const start = "__start__", end = "__end__";
 const edge = (source, target, options) => ({ source, target, ...options });
@@ -122,4 +123,29 @@ test("paper processing labels clear adjacent branches and retain independently m
   assert.deepEqual(loop.points.at(-1), routes[2].points.at(-1));
   assert(loop.points[1].x > loop.points[0].x);
   assert(loop.points.at(-2).x < loop.points.at(-1).x);
+});
+
+test("a grab reshapes only the hit portion of a feedback line, with its label separate", () => {
+  const source = { id: "translate", x: 815, y: 60, ...size("translate") };
+  const target = { id: "batch", x: 510, y: 220, ...size("batch") };
+  const links = [edge(source, target, { label: "取下一批", feedback: true })];
+  const [original] = routeWorkflowEdges([source, target], links);
+  const from = original.points[2], to = original.points[3];
+  const grab = { x: from.x + (to.x - from.x) * .27, y: from.y };
+  const hit = lineHit(original, grab);
+  assert.equal(hit.index, 2);
+  assert(Math.abs(hit.t - .27) < 1e-6);
+
+  const pointer = { x: grab.x + 18, y: grab.y - 24 };
+  links[0].manualCurve = adjustWorkflowLine(beginLineAdjustment(original, hit), pointer);
+  const [edited] = routeWorkflowEdges([source, target], links);
+  const close = (actual, expected) => Math.hypot(actual.x - expected.x, actual.y - expected.y) < 1e-6;
+  assert(edited.points.some(point => close(point, pointer)));
+  assert.deepEqual(edited.labelAnchor, original.labelAnchor);
+  for (const index of [0, 1]) {
+    assert(edited.segments[index].every((point, control) => close(point, original.segments[index][control])));
+  }
+  assert(edited.segments.at(-1).every((point, control) => close(point, original.segments.at(-1)[control])));
+  assert.deepEqual(edited.points[0], original.points[0]);
+  assert.deepEqual(edited.points.at(-1), original.points.at(-1));
 });
