@@ -100,7 +100,7 @@ test("Feishu QR creates an app with bot permissions and processes only the scann
   const restarted = new FeishuConnection(options);
   restarted.pollSoon = () => {};
   t.after(() => restarted.close());
-  await restarted.connect({ appId: connected.appId });
+  await restarted.connect();
   await restarted.receive(privateEvent("ou_stranger", "ignored"), restarted.generation);
   assert.equal((await restarted.status()).bound, false);
   // The scanner's first real request is dispatched as well as recording the chat.
@@ -143,7 +143,7 @@ test("expired QR is removed, and a server connection failure after creation keep
   transport.verifyError = null;
   await connection.startRegistration();
   assert.equal((await connection.status()).registration, null);
-  const retried = await connection.connect({ appId: failed.appId });
+  const retried = await connection.connect();
   assert.equal(retried.phase, "connected");
   assert.deepEqual(transport.attempts, Array(2).fill([credentials.client_id, credentials.client_secret]));
 });
