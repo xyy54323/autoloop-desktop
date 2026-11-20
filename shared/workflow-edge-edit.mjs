@@ -40,14 +40,21 @@ export function lineHit(route, point) {
   return closest;
 }
 
-export function sectionEndsFor(segments) {
+export function sectionEndsFor(from, segments) {
   const ends = [];
   for (let index = 0; index < segments.length - 1; index++) {
-    const [, arriving, corner] = segments[index], [departing] = segments[index + 1];
+    const [first, second, corner] = segments[index], next = segments[index + 1];
+    const start = segments[index - 1]?.[2] ?? from;
+    const arriving = [second, first, start].find(point => !samePoint(point, corner));
+    const departing = next.find(point => !samePoint(point, corner));
+    if (!arriving || !departing) continue;
     const ax = corner.x - arriving.x, ay = corner.y - arriving.y;
     const bx = departing.x - corner.x, by = departing.y - corner.y;
     const lengths = Math.hypot(ax, ay) * Math.hypot(bx, by);
-    if (lengths > 1e-8 && (ax * bx + ay * by) / lengths < .999) ends.push(index + 1);
+    const cosine = Math.min(1, (ax * bx + ay * by) / lengths);
+    const extent = Math.min(24, Math.max(...[start, first, second].map(point => Math.hypot(point.x - corner.x, point.y - corner.y))),
+      Math.max(...next.map(point => Math.hypot(point.x - corner.x, point.y - corner.y))));
+    if (extent * Math.sqrt(2 * (1 - cosine)) > 3) ends.push(index + 1);
   }
   return [...ends, segments.length];
 }
@@ -70,77 +77,148 @@ export function lineSection(route, index) {
 const samePoint = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) < 1e-5;
 const sectionStart = (route, start) => route.segments[start - 1]?.[2] ?? route.points[0];
 
-function straightSection(route, { start, end }) {
-  const from = sectionStart(route, start), to = route.segments[end - 1][2];
+function straightSpan(from, segment) {
+  const to = segment[2];
   const dx = to.x - from.x, dy = to.y - from.y, length = Math.hypot(dx, dy);
   if (length < 1e-5) return null;
   const along = point => ((point.x - from.x) * dx + (point.y - from.y) * dy) / length;
   let previous = 0;
-  for (const point of route.segments.slice(start, end).flat()) {
+  for (const point of segment) {
     const offset = along(point);
     const cross = ((point.x - from.x) * dy - (point.y - from.y) * dx) / length;
     if (Math.abs(cross) > 1e-5 || offset < previous - 1e-5) return null;
     previous = offset;
   }
-  return { from, to, length, unitX: dx / length, unitY: dy / length };
+  return { length, along, unitX: dx / length, unitY: dy / length };
 }
 
-function addBoundary(route, point) {
-  const hit = lineHit(route, point);
-  if (!hit || hit.distance > 1e-5) return;
-  const { index } = hit;
-  const from = sectionStart(route, index), segment = route.segments[index], to = segment[2];
-  let boundary = index + 1;
-  if (samePoint(point, from)) boundary = index;
-  else if (!samePoint(point, to)) {
-    if (!straightSection(route, { start: index, end: index + 1 })) return;
-    const along = p => (p.x - from.x) * (to.x - from.x) + (p.y - from.y) * (to.y - from.y);
-    const target = along(point);
-    let low = 0, high = 1;
-    for (let sample = 0; sample < 40; sample++) {
-      const mid = (high + low) / 2;
-      if (along(splitSegment(from, segment, mid)[0][2]) < target) low = mid;
-      else high = mid;
-    }
-    route.segments.splice(index, 1, ...splitSegment(from, segment, (high + low) / 2));
-    route.sectionEnds = route.sectionEnds.map(end => end > index ? end + 1 : end);
+const sameSegment = (a, b) => a.every((point, index) => samePoint(point, b[index]));
+
+function straightCut(from, segment, span, length) {
+  if (Math.abs(span.length - length) < 1e-5) return 1;
+  let low = 0, high = 1;
+  for (let sample = 0; sample < 36; sample++) {
+    const mid = (high + low) / 2;
+    if (span.along(splitSegment(from, segment, mid)[0][2]) < length) low = mid;
+    else high = mid;
   }
-  if (boundary && !route.sectionEnds.includes(boundary))
-    route.sectionEnds = [...route.sectionEnds, boundary].toSorted((a, b) => a - b);
+  return (high + low) / 2;
+}
+
+function curveCut(from, prefix, full) {
+  // For a subdivided cubic, the first nonzero control vector scales by t, t² or t³.
+  const control = full.findIndex(point => !samePoint(point, from));
+  if (control < 0) return null;
+  const dx = full[control].x - from.x, dy = full[control].y - from.y;
+  const scale = ((prefix[control].x - from.x) * dx + (prefix[control].y - from.y) * dy) / (dx * dx + dy * dy);
+  if (!(scale > 0 && scale < 1)) return null;
+  const t = scale ** (1 / (control + 1));
+  return sameSegment(prefix, splitSegment(from, full, t)[0]) ? t : null;
+}
+
+function matchingSpan(from, first, second) {
+  if (sameSegment(first, second)) return [1, 1];
+  const a = straightSpan(from, first), b = straightSpan(from, second);
+  if (a && b && Math.abs(a.unitX - b.unitX) < 1e-5 && Math.abs(a.unitY - b.unitY) < 1e-5) {
+    const length = Math.min(a.length, b.length);
+    return [straightCut(from, first, a, length), straightCut(from, second, b, length)];
+  }
+  const secondCut = curveCut(from, first, second);
+  if (secondCut !== null) return [1, secondCut];
+  const firstCut = curveCut(from, second, first);
+  return firstCut === null ? null : [firstCut, 1];
+}
+
+function commonPrefix(from, first, second) {
+  const a = { index: 0, consumed: 0, segment: first[0], segments: first };
+  const b = { index: 0, consumed: 0, segment: second[0], segments: second };
+  let common;
+  function advance(part, fraction) {
+    const location = { index: part.index, t: part.consumed + (1 - part.consumed) * fraction };
+    if (fraction === 1) {
+      part.index++;
+      part.segment = part.segments[part.index];
+      part.consumed = 0;
+    } else {
+      part.segment = splitSegment(from, part.segment, fraction)[1];
+      part.consumed = location.t;
+    }
+    return location;
+  }
+  while (a.segment && b.segment) {
+    const fractions = matchingSpan(from, a.segment, b.segment);
+    if (!fractions) break;
+    const [firstFraction, secondFraction] = fractions;
+    const to = firstFraction === 1 ? a.segment[2] : b.segment[2];
+    common = [advance(a, firstFraction), advance(b, secondFraction)];
+    from = to;
+  }
+  return common;
+}
+
+function reverseSegments(route) {
+  return route.segments.toReversed().map(([first, second], index) =>
+    [second, first, sectionStart(route, route.segments.length - index - 1)]);
+}
+
+function addBoundaries(route, cuts) {
+  const bySegment = Map.groupBy(cuts, cut => cut.index);
+  const originalEnds = new Set(route.sectionEnds);
+  const segments = [], ends = new Set();
+  let from = route.points[0];
+  route.segments.forEach((segment, index) => {
+    let t = 0, rest = segment, start = from;
+    let boundaryAtEnd = originalEnds.has(index + 1);
+    const positions = bySegment.get(index)?.map(cut => cut.t).sort((a, b) => a - b) ?? [];
+    for (const position of positions) {
+      if (position <= 1e-7) { if (segments.length) ends.add(segments.length); continue; }
+      if (position >= 1 - 1e-7) { boundaryAtEnd = true; continue; }
+      if (position - t <= 1e-7) continue;
+      const [before, after] = splitSegment(start, rest, (position - t) / (1 - t));
+      segments.push(before);
+      ends.add(segments.length);
+      start = before[2]; rest = after; t = position;
+    }
+    segments.push(rest);
+    if (boundaryAtEnd) ends.add(segments.length);
+    from = segment[2];
+  });
+  route.segments = segments;
+  route.sectionEnds = [...ends];
 }
 
 export function markSharedPortBoundaries(routes, edges) {
+  const cuts = routes.map(() => []);
   for (const port of ["source", "target"]) {
-    const byPort = new Map();
-    edges.forEach((edge, index) => {
-      const id = edge[port].id;
-      if (id === undefined) return;
-      const route = routes[index];
-      const key = port === "source" ? 0 : route.segments.length - 1;
-      const span = straightSection(route, lineSection(route, key));
-      if (!span) return;
-      if (!byPort.has(id)) byPort.set(id, []);
-      byPort.get(id).push({ route, ...span, point: port === "source" ? span.to : span.from });
-    });
-    for (const spans of byPort.values()) {
-      for (const span of spans) {
-        for (const other of spans) {
-          if (other.length < span.length - 1e-5 && Math.abs(span.unitX - other.unitX) < 1e-5 &&
-              Math.abs(span.unitY - other.unitY) < 1e-5) addBoundary(span.route, other.point);
+    const indices = edges.map((_, index) => index).filter(index => edges[index][port].id !== undefined);
+    for (const group of Map.groupBy(indices, index => edges[index][port].id).values()) {
+      if (group.length < 2) continue;
+      const input = port === "target";
+      const paths = group.map(index => input ? reverseSegments(routes[index]) : routes[index].segments);
+      const origin = input ? routes[group[0]].points.at(-1) : routes[group[0]].points[0];
+      for (let i = 0; i < group.length; i++) {
+        for (let j = i + 1; j < group.length; j++) {
+          const pair = commonPrefix(origin, paths[i], paths[j]);
+          pair?.forEach(({ index, t }, side) => {
+            const routeIndex = group[side === 0 ? i : j];
+            cuts[routeIndex].push(input ? { index: routes[routeIndex].segments.length - 1 - index, t: 1 - t } : { index, t });
+          });
         }
       }
     }
   }
+  routes.forEach((route, index) => { if (cuts[index].length) addBoundaries(route, cuts[index]); });
 }
 
 export function sameLineSection(a, aSection, b, bSection) {
-  if (!samePoint(sectionStart(a, aSection.start), sectionStart(b, bSection.start)) ||
+  const from = sectionStart(a, aSection.start);
+  if (!samePoint(from, sectionStart(b, bSection.start)) ||
       !samePoint(a.segments[aSection.end - 1][2], b.segments[bSection.end - 1][2])) return false;
-  if (straightSection(a, aSection) && straightSection(b, bSection)) return true;
   const first = a.segments.slice(aSection.start, aSection.end);
   const second = b.segments.slice(bSection.start, bSection.end);
-  return first.length === second.length &&
-    first.every((segment, index) => segment.every((point, control) => samePoint(point, second[index][control])));
+  const common = commonPrefix(from, first, second);
+  return Boolean(common && common[0].index === first.length - 1 && common[0].t === 1 &&
+    common[1].index === second.length - 1 && common[1].t === 1);
 }
 
 export function beginLineAdjustment(route, { index, t }) {
@@ -192,21 +270,16 @@ export function saveWorkflowLine(route, { start, end }, replacement) {
     const reference = between(from, to, (index + (control + 1) / 3) / segments.length);
     return [point.x - reference.x, point.y - reference.y];
   }));
-  const added = replacement.length - (end - start);
-  return { segments: offsets, sectionEnds: route.sectionEnds.map(boundary => boundary >= end ? boundary + added : boundary) };
+  return { segments: offsets };
 }
 
 export function restoreWorkflowLine(from, to, curve) {
   const offsets = Array.isArray(curve) ? curve : curve?.segments;
   if (!Array.isArray(offsets) || !offsets.length ||
       offsets.some(item => !Array.isArray(item) || item.length !== 6 || !item.every(Number.isFinite))) return null;
-  const segments = offsets.map((offset, index) => [0, 1, 2].map(control => {
+  return offsets.map((offset, index) => [0, 1, 2].map(control => {
     if (index === offsets.length - 1 && control === 2) return to;
     const reference = between(from, to, (index + (control + 1) / 3) / offsets.length);
     return { x: reference.x + offset[control * 2], y: reference.y + offset[control * 2 + 1] };
   }));
-  const ends = curve.sectionEnds;
-  const validEnds = Array.isArray(ends) && ends.at(-1) === segments.length &&
-    ends.every((end, index) => Number.isInteger(end) && end > (ends[index - 1] ?? 0));
-  return { segments, sectionEnds: validEnds ? ends : sectionEndsFor(segments) };
 }

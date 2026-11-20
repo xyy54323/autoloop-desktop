@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
 import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
-import { beginLineAdjustment, lineHit, lineSection, movedLineSection, sameLineSection, saveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
+import { beginLineAdjustment, lineHit, lineSection, movedLineSection, sameLineSection, saveWorkflowLine, splitSegment } from "../shared/workflow-edge-edit.mjs";
 
 const start = "__start__", end = "__end__";
 const edge = (source, target, options) => ({ source, target, ...options });
@@ -180,4 +180,47 @@ test("a branch has a shared stem up to the actual split and separate sections pa
   assert(sameLineSection(editedBranch, { start: 0, end: 2 }, editedMain, { start: 0, end: 2 }));
   assert.deepEqual(editedBranch.segments.at(-1), branch.segments.at(-1));
   assert.deepEqual(editedMain.segments.at(-1), main.segments.at(-1));
+});
+
+test("a visually continuous curve ignores old section markers and small control seams", () => {
+  const source = { id: "source", x: 0, y: 100, ...size("source") };
+  const target = { id: "target", x: 1000, y: 100, ...size("target") };
+  const links = [edge(source, target)];
+  const [original] = routeWorkflowEdges([source, target], links);
+  const from = original.points[0];
+  const [first, rest] = splitSegment(from, original.segments[0], .2);
+  const [second, last] = splitSegment(first[2], rest, .6);
+  second[0].y += 1;
+  links[0].manualCurve = {
+    ...saveWorkflowLine(original, { start: 0, end: 1 }, [first, second, last]),
+    sectionEnds: [1, 2, 3],
+  };
+  const [visible] = routeWorkflowEdges([source, target], links);
+  assert.deepEqual(visible.sectionEnds, [3]);
+  const left = lineSection(visible, 0), right = lineSection(visible, 2);
+  assert.deepEqual(left, right);
+  assert.deepEqual(left, { start: 0, end: 3 });
+});
+
+test("shared curved geometry is detected anew after a connected node moves away", () => {
+  const split = { id: "batch", x: 320, y: 230, ...size("batch") };
+  const translate = { id: "translate", x: 625, y: 70, ...size("translate") };
+  const finish = { id: "summarize", x: 625, y: 230, ...size("summarize") };
+  const nodes = [split, translate, finish], links = [edge(split, translate), edge(split, finish)];
+  const [branch, main] = routeWorkflowEdges(nodes, links);
+  const grab = { x: 530, y: 273 };
+  const adjusted = beginLineAdjustment(branch, lineHit(branch, grab));
+  const replacement = movedLineSection(adjusted, { x: 530, y: 305 });
+  const parts = splitSegment(branch.points[0], replacement[0], .42);
+  links[0].manualCurve = saveWorkflowLine(branch, adjusted, [...parts, ...replacement.slice(1)]);
+  links[1].manualCurve = saveWorkflowLine(main, { start: 0, end: 1 }, replacement);
+  const [curvedBranch, curvedMain] = routeWorkflowEdges(nodes, links);
+  assert.deepEqual(lineSection(curvedBranch, 0), { start: 0, end: 3 });
+  assert.deepEqual(lineSection(curvedMain, 0), { start: 0, end: 2 });
+  assert(sameLineSection(curvedBranch, lineSection(curvedBranch, 0), curvedMain, lineSection(curvedMain, 0)));
+
+  finish.y += 95;
+  const [newBranch, newMain] = routeWorkflowEdges(nodes, links);
+  assert(!sameLineSection(newBranch, lineSection(newBranch, 0), newMain, lineSection(newMain, 0)));
+  assert(!newMain.sectionEnds.includes(2), "the old split no longer divides the continuing curve");
 });

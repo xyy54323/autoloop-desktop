@@ -2061,7 +2061,27 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
       point.x < to.x + (from.x - to.x) * .32 && point.y > from.y + 4);
   }, lane);
   assert(distantPointMoved);
-  console.log("PASS dragging a whole section between boundaries, shared lines, overlapping text, undo and reload");
+
+  const finishNode = page.locator('[data-node="summarize"] rect');
+  const finishBox = await finishNode.boundingBox();
+  assert(finishBox);
+  const beforeReposition = await summaryLine.getAttribute("d");
+  await dragEdge(finishBox.x + finishBox.width / 2, finishBox.y + finishBox.height / 2, 0, 120);
+  await page.waitForFunction(previous => document.querySelector('[data-edge="summary"] .edge-hit').getAttribute("d") !== previous, beforeReposition);
+  const sibling = await translationLine.getAttribute("d"), repositioned = await summaryLine.getAttribute("d");
+  const separatedGrab = await summaryLine.evaluate(line => {
+    const route = document.querySelector("#workflow-graph")._edgeRoutes.get("summary");
+    for (const point of route.points.slice(6, 18)) {
+      const mouse = new DOMPoint(point.x, point.y).matrixTransform(line.getScreenCTM());
+      if (document.elementFromPoint(mouse.x, mouse.y)?.closest("[data-edge]")?.dataset.edge === "summary") return mouse.toJSON();
+    }
+    return null;
+  });
+  assert(separatedGrab);
+  await dragEdge(separatedGrab.x, separatedGrab.y, 14, 42);
+  assert.notEqual(await summaryLine.getAttribute("d"), repositioned);
+  assert.equal(await translationLine.getAttribute("d"), sibling);
+  console.log("PASS dynamic workflow sections, shared curves parting after node movement, overlapping text, undo and reload");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

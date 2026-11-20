@@ -35,7 +35,7 @@ function geometry(d, points, bend, center, labelGap = 10) {
 function polyline(points, bend, center) {
   const d = points.map(({ x, y }, index) => `${index ? "L" : "M"}${x},${y}`).join(" ");
   const segments = points.slice(1).map((to, index) => straightSegment(points[index], to));
-  return { ...geometry(d, points, bend, center), segments, sectionEnds: sectionEndsFor(segments) };
+  return { ...geometry(d, points, bend, center), segments, sectionEnds: sectionEndsFor(points[0], segments) };
 }
 
 function bezier(from, segments, bend, center, labelGap = 10) {
@@ -53,7 +53,7 @@ function bezier(from, segments, bend, center, labelGap = 10) {
     points.push(end);
     start = end;
   }
-  return { ...geometry(d, points, bend, center, labelGap), segments, sectionEnds: sectionEndsFor(segments) };
+  return { ...geometry(d, points, bend, center, labelGap), segments, sectionEnds: sectionEndsFor(from, segments) };
 }
 
 function horizontalCurve(from, to, direction = 1) {
@@ -69,13 +69,12 @@ function returnCurve(from, to, bend, center, source, target) {
     : Math.max(bend.y, source.y + source.height + elbow, target.y + target.height + elbow);
   const exit = { x: right - elbow, y: lane };
   const entrance = { x: left + elbow, y: lane };
-  const route = bezier(from, [
+  return bezier(from, [
     [{ x: right, y: from.y }, { x: right, y: lane }, exit],
     horizontalCurve(exit, bend, -1),
     horizontalCurve(bend, entrance, -1),
     [{ x: left, y: lane }, { x: left, y: to.y }, to],
   ], bend, center);
-  return { ...route, sectionEnds: [1, 3, 4] };
 }
 
 const validOffset = point => Number.isFinite(point?.x) && Number.isFinite(point?.y);
@@ -173,11 +172,8 @@ export function routeWorkflowEdges(nodes, edges) {
   edges.forEach(({ manualCurve }, index) => {
     if (!manualCurve) return;
     const route = routes[index], from = route.points[0], to = route.points.at(-1);
-    const saved = restoreWorkflowLine(from, to, manualCurve);
-    if (saved) routes[index] = {
-      ...bezier(from, saved.segments, route.bend, route.center, route.bend.y - route.labelAnchor.y),
-      sectionEnds: saved.sectionEnds,
-    };
+    const segments = restoreWorkflowLine(from, to, manualCurve);
+    if (segments) routes[index] = bezier(from, segments, route.bend, route.center, route.bend.y - route.labelAnchor.y);
   });
   markSharedPortBoundaries(routes, edges);
   placeLabels(routes, edges, boxes);
