@@ -607,6 +607,10 @@ console.log(JSON.stringify({ type: "turn.completed" }));
   permissionsFlow.name = "逐节点工作区权限";
   permissionsFlow.nodes[0].workspaceAccess = "edit";
   permissionsFlow.nodes[1].workspaceAccess = "full";
+  permissionsFlow.fields.push({ name: "inspection", type: "string", default: "", reducer: "replace" });
+  permissionsFlow.nodes.push({ ...permissionsFlow.nodes[0], id: "inspect", name: "只读核对", outputField: "inspection", workspaceAccess: "read" });
+  permissionsFlow.edges.find(edge => edge.target === "__end__").target = "inspect";
+  permissionsFlow.edges.push({ id: "inspect-end", source: "inspect", target: "__end__" });
   await desk.saveWorkflow({ workflow: permissionsFlow, publish: true });
   for (const access of ["full", "edit"]) {
     const { rules, revision } = await desk.configuration();
@@ -621,6 +625,7 @@ console.log(JSON.stringify({ type: "turn.completed" }));
     assert.equal(record.state.output, 'sandbox_mode="workspace-write"');
     const expected = access === "edit" ? "workspace-write" : "danger-full-access";
     assert.equal(record.state.review, `sandbox_mode="${expected}"`);
+    assert.equal(record.state.inspection, 'sandbox_mode="read-only"');
   }
   console.log("PASS per-node Agent permissions are enforced by the CLI and capped by the task setting");
 } finally {

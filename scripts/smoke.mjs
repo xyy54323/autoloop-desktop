@@ -597,6 +597,7 @@ try {
   await page.locator('[data-expand-agent="dsh"]').click();
   await page.waitForSelector('#external-model:not(:disabled) option[value="gateway/group/deepseek"]', { state: "attached" });
   assert.equal(await page.locator("#external-model").inputValue(), "gateway/group/deepseek");
+  assert.equal(await page.locator("#external-access").count(), 0);
   await page.screenshot({ path: "artifacts/agent-models.png" });
   await page.locator("#external-model").selectOption("");
   await waitForAsync(async () => (await window.desk.call("getPlatform")).agents.find(agent => agent.id === "dsh").model === "");
@@ -664,8 +665,8 @@ try {
   await page.locator("#node-type").selectOption("agent");
   const nodeAccess = page.getByLabel("工作区权限", { exact: true });
   assert.equal(await nodeAccess.inputValue(), "");
-  assert.deepEqual(await nodeAccess.locator("option").allTextContents(), ["沿用任务设置", "工作区可写", "完全权限"]);
-  await nodeAccess.selectOption("full");
+  assert.deepEqual(await nodeAccess.locator("option").allTextContents(), ["沿用任务设置", "只读", "工作区可写", "完全权限"]);
+  await nodeAccess.selectOption("read");
   const readsContext = page.getByRole("checkbox", { name: "读取共享上下文" });
   const retainsSession = page.getByRole("checkbox", { name: "保留 Agent 会话" });
   assert.deepEqual(await page.locator("#node-context-options > label").allTextContents(), ["读取共享上下文", "保留 Agent 会话"]);
@@ -687,7 +688,7 @@ try {
   assert.equal(await page.locator('[data-node-tool="task_progress"]').isChecked(), true);
   assert.equal(await readsContext.isChecked(), true);
   assert.equal(await retainsSession.isChecked(), true);
-  assert.equal(await nodeAccess.inputValue(), "full");
+  assert.equal(await nodeAccess.inputValue(), "read");
   await nodeAccess.selectOption("");
   await readsContext.uncheck();
   await retainsSession.uncheck();

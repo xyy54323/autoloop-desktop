@@ -118,6 +118,8 @@ class WorkflowContext:
     def agent_with_workspace_access(self, node, agent):
         task_access = self.request.get("workspaceAccess")
         node_access = node.get("workspaceAccess")
+        if node_access == "read":
+            return {**agent, "access": "read"}
         if "edit" in (task_access, node_access):
             return {**agent, "access": "edit"}
         if "full" in (task_access, node_access):

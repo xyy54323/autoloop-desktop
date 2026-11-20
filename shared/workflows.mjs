@@ -82,7 +82,8 @@ export function validateWorkflow(workflow, agents = []) {
     if (!NODE_TYPES[node.type]) errors.push(`未知节点类型：${node.type}`);
     if (node.type === "agent") {
       if (node.tools !== undefined && !validToolList(node.tools)) errors.push(`节点「${node.name}」的工具配置无效`);
-      if (node.workspaceAccess !== undefined && !workspaceAccess(node.workspaceAccess)) errors.push(`节点「${node.name}」的工作区权限无效`);
+      if (node.workspaceAccess !== undefined && node.workspaceAccess !== "read" && !workspaceAccess(node.workspaceAccess))
+        errors.push(`节点「${node.name}」的工作区权限无效`);
       if (node.readSharedContext !== undefined && typeof node.readSharedContext !== "boolean") errors.push(`节点「${node.name}」的共享上下文设置无效`);
       const messages = fields.get("messages");
       if (node.readSharedContext === true && (messages?.type !== "list" || messages.reducer !== "append"))

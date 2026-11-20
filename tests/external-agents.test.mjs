@@ -77,8 +77,9 @@ test("manual entry is version checked, and discovery alone cannot grant routing 
   const desk = new DeskService({ home, node: process.execPath });
   let data = await desk.saveExternal({ id: "claude", program, enabled: false, access: "read", timeout: 30, model: "" });
   assert.deepEqual(agentStatus(data.agents.find(agent => agent.id === "claude")), { discovered: true, callable: true, connected: false });
-  data = await desk.saveExternal({ revision: data.revision, id: "claude", program, enabled: true, access: "read", timeout: 30, model: "" });
+  data = await desk.saveExternal({ revision: data.revision, id: "claude", program, enabled: true, timeout: 45, model: "" });
   assert(isConnectedAgent(data.agents.find(agent => agent.id === "claude")));
+  assert.equal(data.agents.find(agent => agent.id === "claude").access, "read");
   data = await desk.platform.update(data.revision, state => { state.agents.find(agent => agent.id === "claude").callable = false; });
   assert.equal(data.agents.find(agent => agent.id === "claude").connected, false);
   await assert.rejects(() => desk.saveRouter({ revision: data.revision, mode: "agent", agentId: "claude", instruction: "test" }), /已接入/);

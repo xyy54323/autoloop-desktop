@@ -90,7 +90,7 @@ export class Platform {
     return this.update(input.revision, async data => {
       const agent = data.agents.find(entry => entry.id === input.id);
       if (!agent) throw new Error("未知 Agent");
-      if (!["read", "edit"].includes(input.access)) throw new Error("请选择只读或工作目录可写权限");
+      if (input.access !== undefined && !["read", "edit"].includes(input.access)) throw new Error("请选择只读或工作目录可写权限");
       const timeout = Number(input.timeout);
       if (!Number.isInteger(timeout) || timeout < 1 || timeout > 180) throw new Error("超时应为 1–180 分钟");
       if (typeof input.model !== "string" || input.model.length > 200) throw new Error("模型名称无效");
@@ -102,7 +102,7 @@ export class Platform {
         if (exists) agent.evidence = [...(agent.evidence || []).filter(item => item.kind !== "manual"), { kind: "manual", path: input.program, label: "手动指定入口" }];
       }
       if (input.enabled && (!canCallAgent(agent) || !agent.launch)) throw new Error("启动入口尚不可调用，请先重新检测或指定可用 CLI");
-      Object.assign(agent, { enabled: Boolean(input.enabled), access: input.access, timeout, model: input.model.trim() });
+      Object.assign(agent, { enabled: Boolean(input.enabled), access: input.access ?? agent.access, timeout, model: input.model.trim() });
     });
   }
   saveRouter(input) {
