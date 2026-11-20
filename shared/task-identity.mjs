@@ -6,7 +6,7 @@ export const taskOf = run => run?.taskId ?? run?.originAutoloopRun ?? run?.autol
 export const followupRule = rule => rule.when?.source === followupSource;
 
 const continuation = /^(?:请)?(?:继续(?:\s*在\s*(?:上一个|上一条|上个|上条|上次的?)任务(?:上)?(?:工作|做)?|\s*(?:上一个|上一条|上个|上条|上次的?|此|这条|这项)?任务)?|接着做)(?=$|[\s#＃，。！？：,:!?]|帮我|做|用|来|查|处理)/u;
-const numberedTask = /^[#＃]\s*([0-9０-９]+)(?=$|[\s，。！？：,:!?]|继续|接着做)/u;
+const numberedTask = /^[#＃]\s*([0-9０-９]+)/u;
 const stripSeparators = text => text.replace(/^[\s，。！？：,:!?]+/u, "");
 const readTaskId = match => Number(match[1].normalize("NFKC"));
 

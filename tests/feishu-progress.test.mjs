@@ -194,8 +194,8 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   assert.equal(sent.length, 4);
 });
 
-test("Feishu continuation recognizes a task number before or after the command and asks when the target is ambiguous", async t => {
-  const queued = [], replies = [];
+test("Feishu continuation recognizes task numbers and keeps attachments on the selected task", async t => {
+  const queued = [], replies = [], imageCalls = [];
   const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-continue-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const desk = { home, taskFollowups: {
@@ -203,15 +203,22 @@ test("Feishu continuation recognizes a task number before or after the command a
     async read(id) { return queued.find(request => request.id === id); },
     async enqueue(request) { queued.push(request); },
   } };
-  const bridge = new FeishuConnection({ desk });
+  const bridge = new FeishuConnection({ desk, recognize: async (_desk, _transport, images) => {
+    imageCalls.push(images);
+    if (images[0].key === "img_unreadable") throw new Error("fixture");
+    return "截图显示测试失败";
+  } });
   await bridge.loaded;
   await bridge.save({ ...bridge.settings, appId: "cli_test", owner: "ou_owner", chat: "oc_chat" });
   bridge.transport = { async reply(id, text) { replies.push({ id, text }); return { message_id: `om_reply_${id}` }; } };
-  async function receive(id, text) {
+  async function receive(id, text, { parent, image } = {}) {
+    const post = text && image;
     await bridge.receive({
       sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
-      message: { chat_type: "p2p", chat_id: "oc_chat", message_id: id, message_type: "text",
-        create_time: String(Date.now()), content: JSON.stringify({ text }) },
+      message: { chat_type: "p2p", chat_id: "oc_chat", message_id: id, parent_id: parent,
+        message_type: post ? "post" : image ? "image" : "text", create_time: String(Date.now()),
+        content: JSON.stringify(post ? { content: [[{ tag: "text", text }, { tag: "img", image_key: image }]] }
+          : image ? { image_key: image } : { text }) },
     }, bridge.generation);
   }
 
@@ -231,5 +238,21 @@ test("Feishu continuation recognizes a task number before or after the command a
   await receive("om_bare_selection", "#33 继续");
   assert.equal(queued[2].taskId, 33);
   assert.match(queued[2].text, /已有上下文/);
+  await receive("om_tight", "继续 #３３补测试");
+  assert.equal(queued[3].taskId, 33);
+  assert.equal(queued[3].text, "补测试");
+  const photo = { parent: "om_reply_om_prefix", image: "img_fixture" };
+  await receive("om_photo", "", photo);
+  assert.equal(queued[4].taskId, 33);
+  assert.match(queued[4].text, /截图显示测试失败/);
+  await receive("om_photo", "", photo);
+  assert.equal(imageCalls.length, 1);
+  assert.equal(queued.length, 5);
+  await receive("om_post", "继续 #32补测试", photo);
+  assert.equal(queued[5].taskId, 32);
+  assert.match(queued[5].text, /^补测试[\s\S]*截图显示测试失败/);
+  await receive("om_unreadable", "", { ...photo, image: "img_unreadable" });
+  assert.equal(queued.length, 6);
+  assert.match(replies.at(-1).text, /请重发图片/);
   assert.deepEqual(bridge.settings.deliveries, []);
 });

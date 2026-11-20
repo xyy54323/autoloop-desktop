@@ -67,7 +67,7 @@ export class TaskFollowups {
     return {
       workspaceId, cwd: record.cwd, workflowId: record.workflow.id,
       taskName: record.taskName || current.taskName || current.name,
-      contextId: record.taskContext || current.id, initialState,
+      contextId: record.taskContext || current.id, previousRunId: current.id, initialState,
       taskEvent: record.taskEvent || record.events?.[0] && {
         source: record.events[0].source, type: record.events[0].type,
       },

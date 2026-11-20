@@ -63,6 +63,7 @@ export async function runFlow(options, hooks = {}) {
         run.taskName = followup.taskName;
         run.followupId = followup.id;
         run.taskEvent = followup.taskEvent;
+        run.previousRunId = followup.previousRunId;
         if (followup.seed?.length) run.taskSeed = followup.seed;
       }
       const cardRequest = events.find(event => event.source === feishuSource && event.type.startsWith("workspace.") &&
@@ -138,7 +139,8 @@ export async function runFlow(options, hooks = {}) {
     const answers = context.answers || [];
     const resume = run.interrupt ? (
       answers.find(answer => answer.about === workflowApprovalIdentity(session, run.interrupt.id).about) ??
-      answers.find(answer => !answer.about && answer.title === run.interrupt.title)
+      (run.resolvedApprovalTitles?.includes(run.interrupt.title) ? null :
+        answers.find(answer => !answer.about && answer.title === run.interrupt.title))
     ) : null;
     if (run.status === "waiting" && run.interrupt && !resume) return finish(run.finalText);
     const workflow = withApprovalComments(run.workflow);
@@ -150,6 +152,13 @@ export async function runFlow(options, hooks = {}) {
     run.status = "running"; run.error = ""; await save();
     const request = { workflow: run.workflow, source: run.source, agents: run.agents, core: options.core, node: process.execPath, cwd: run.cwd, session, runDirectory: directory, initialState: run.initialState, recover, ...(resume && { resumeId: run.interrupt.id, resume: { choice: resume.choice, chosen: resume.chosen, text: resume.text } }) };
     request.approvalCommentsField = approvalCommentsName(run.workflow);
+    if (run.taskContext && !run.testId) {
+      request.contextScope = run.taskContext;
+      request.contextDirectory = path.join(options.home, "desk", "agent-sessions");
+      if (run.previousRunId && /^[a-zA-Z0-9_-]{1,80}$/.test(run.previousRunId)) {
+        request.previousRunDirectory = path.join(options.home, "desk", "runs", run.previousRunId);
+      }
+    }
     if (run.filterAgentContext) {
       request.filterAgentContext = true;
       if (run.workflow.nodes.some(node => node.type === "agent" && node.readSharedContext === true)) {
@@ -198,6 +207,9 @@ export async function runFlow(options, hooks = {}) {
     });
     run.state = finalEvent.state;
     if (finalEvent.type === "graph_waiting") {
+      if (resume && finalEvent.interrupt.id !== run.interrupt.id) {
+        run.resolvedApprovalTitles = [...new Set([...(run.resolvedApprovalTitles || []), run.interrupt.title])];
+      }
       run.status = "waiting"; run.interrupt = finalEvent.interrupt; run.summary = "等待人工确认"; await save();
       const question = run.interrupt;
       return finish(receipt(run.summary, {

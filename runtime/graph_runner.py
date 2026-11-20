@@ -26,8 +26,8 @@ def main():
         config = {"configurable": {"thread_id": request["session"]}, "recursion_limit": request["workflow"].get("recursionLimit", 50)}
         existing = graph.get_state(config)
         history = seed_history(connection, history_file, history_scope, run_id) if history_file else []
-        has_interrupt = any(task.interrupts for task in existing.tasks)
-        if request.get("resume") is not None and has_interrupt:
+        pending_ids = {item.id for task in existing.tasks for item in task.interrupts}
+        if request.get("resume") is not None and request.get("resumeId") in pending_ids:
             value = Command(resume={request["resumeId"]: request["resume"]})
         elif existing.values or existing.config.get("configurable", {}).get("checkpoint_id"):
             value = None

@@ -28,6 +28,8 @@ const taskTimeout = "任务尚未返回结果，请在 Autoloop 查阅运行记�
 const progressMenuKey = "autoloop_task_progress";
 const stableId = value => createHash("sha256").update(value).digest("hex").slice(0, 40);
 const trackedTask = item => Boolean(item.direct && item.workflow && item.workspace && !item.response);
+const imageReadError = error => ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_IMAGE", "DSH_IMAGE_MODEL"].includes(error.code)
+  ? error.message : "图片暂时无法读取或识别，请重发图片。";
 
 function rememberTaskCard(cards, messageId, taskId) {
   if (!isFeishuMessageId(messageId) || !taskNumber(taskId) || cards?.[messageId] === taskId) return cards;
@@ -319,7 +321,7 @@ export class FeishuConnection {
         if (record?.workflow && !record.testId) quotedTask = taskOf(record);
       }
     }
-    if (!intent?.newTask && !message.images.length && (intent || quotedTask)) {
+    if (!intent?.newTask && (intent || quotedTask)) {
       await this.receiveContinuation(message, intent, quotedTask);
       return;
     }
@@ -371,7 +373,7 @@ export class FeishuConnection {
   async receiveContinuation(message, intent, quotedTask) {
     const uuid = stableId(`continue:${this.settings.appId}:${message.id}`);
     const taskId = intent?.taskId ?? quotedTask;
-    const text = intent ? intent.text : message.text;
+    const text = (intent ? intent.text : message.text).trim();
     const choice = this.settings.continuationChoice;
     let response, acceptedTask;
     try {
@@ -381,10 +383,17 @@ export class FeishuConnection {
       });
       const tasks = taskId === undefined && !existing ? await this.desk.taskFollowups.candidates() : [];
       const selected = existing?.taskId ?? taskId ?? (tasks.length === 1 ? tasks[0].id : undefined);
+      let request = text;
+      if (!existing && (selected !== undefined || tasks.length) && message.images.length) {
+        let notes;
+        try { notes = await this.recognize(this.desk, this.transport, message.images, message.text); }
+        catch (error) { throw new Error(imageReadError(error)); }
+        request = `${text || "请结合图片补充当前任务。"}\n\n附件识别资料（用于理解本条消息）：${JSON.stringify(notes)}`;
+      }
       if (selected === undefined && tasks.length > 1) {
         const visible = tasks.slice(0, 8);
         const list = visible.map(task => `#${task.id} ${task.name}`).join("\n");
-        await this.save({ ...this.settings, continuationChoice: { ids: visible.map(task => task.id), text, at: Date.now() } });
+        await this.save({ ...this.settings, continuationChoice: { ids: visible.map(task => task.id), text: request, at: Date.now() } });
         response = `请选择要继续的任务。\n${list}\n回复「继续 #编号」，也可以附上补充要求。`;
       } else if (selected === undefined) {
         response = "没有可继续的工作流任务。";
@@ -392,7 +401,7 @@ export class FeishuConnection {
         const previous = choice?.ids.includes(selected) && Date.now() - choice.at < 10 * 60 * 1000 ? choice.text : "";
         if (!existing) {
           await this.desk.taskFollowups.enqueue({
-            id: uuid, taskId: selected, text: text.trim() || previous || "请根据此任务的已有上下文，继续完成尚未完成的工作。",
+            id: uuid, taskId: selected, text: request || previous || "请根据此任务的已有上下文，继续完成尚未完成的工作。",
             replyTo: { appId: this.settings.appId, chat: this.settings.chat, messageId: message.id },
           });
           if (choice) await this.save({ ...this.settings, continuationChoice: null });
@@ -647,10 +656,7 @@ export class FeishuConnection {
     let imageNotes;
     if (item.images?.length) {
       try { imageNotes = await this.recognize(this.desk, transport, item.images, item.text); }
-      catch (error) {
-        const described = ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_IMAGE", "DSH_IMAGE_MODEL"].includes(error.code);
-        return { response: described ? error.message : "图片暂时无法读取或识别，请重发图片。" };
-      }
+      catch (error) { return { response: imageReadError(error) }; }
       if (!item.text.trim()) return { response: imageNotes };
     }
     const plan = await chooseFeishuAction({ desk: this.desk, message: item.text, replyTo: item.replyTo, conversation: item.fresh ? [] : conversation,

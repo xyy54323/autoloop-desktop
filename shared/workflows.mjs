@@ -87,6 +87,7 @@ export function validateWorkflow(workflow, agents = []) {
         errors.push(`节点「${node.name}」读取共享上下文需要列表字段 messages，更新方式为追加`);
       if (!agents.some(agent => agent.id === node.agentId && isConnectedAgent(agent))) errors.push(`节点「${node.name}」请选择已接入的外部 Agent`);
       if (!node.prompt?.trim()) errors.push(`节点「${node.name}」需要提示词`);
+      if (node.contextKey !== undefined && (typeof node.contextKey !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(node.contextKey))) errors.push(`节点「${node.name}」的会话配置无效`);
       for (const name of node.inputFields ?? []) if (!fields.has(name)) errors.push(`节点「${node.name}」读取了不存在的字段 ${name}`);
       for (const match of (node.prompt ?? "").matchAll(/\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}/g)) if (!fields.has(match[1])) errors.push(`节点「${node.name}」提示词引用了不存在的字段 ${match[1]}`);
     }
@@ -127,7 +128,7 @@ export function validateWorkflow(workflow, agents = []) {
 const literal = value => `json.loads(${JSON.stringify(JSON.stringify(value))})`;
 export function nodeCode(node) {
   let body;
-  if (node.type === "agent") body = `return context.agent(${JSON.stringify(node.agentId ?? "")}, ${JSON.stringify(node.prompt ?? "")}, ${JSON.stringify(node.outputField ?? "output")}, state, ${literal(node.inputFields ?? [])})`;
+  if (node.type === "agent") body = `return context.agent(${JSON.stringify(node.agentId ?? "")}, ${JSON.stringify(node.prompt ?? "")}, ${JSON.stringify(node.outputField ?? "output")}, state, ${literal(node.inputFields ?? [])}, context_key=${JSON.stringify(node.contextKey ?? "")})`;
   else if (node.type === "approval") body = `return context.approval(${JSON.stringify(node.id)}, ${JSON.stringify(node.question ?? "")}, ${literal(node.options ?? [])}, ${JSON.stringify(node.outputField ?? "approved")}, state)`;
   else if (node.type === "set") body = `return ${literal(node.updates ?? {})}`;
   else if (node.type === "condition") body = "return {}  # 根据条件连线选择下一步";

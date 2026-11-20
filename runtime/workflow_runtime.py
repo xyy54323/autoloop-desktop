@@ -25,6 +25,18 @@ def emit(event):
     print(json.dumps(event, ensure_ascii=False, default=str), file=sys.__stdout__, flush=True)
 
 
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def legacy_cache_key(node_id, agent_id, prompt):
+    return hashlib.sha256((node_id + "\0" + agent_id + "\0" + prompt).encode()).hexdigest()
+
+
+def agent_scope(agent):
+    return [agent["id"], agent.get("access", "read"), agent.get("model"), agent.get("launch")]
+
+
 class WorkflowContext:
     def __init__(self, request):
         self.request = request
@@ -94,27 +106,73 @@ class WorkflowContext:
             return update
         return wrapped
 
-    def agent(self, agent_id, template, output_field, state, inputs):
-        agent = next((item for item in self.request["agents"] if item["id"] == agent_id and item.get("enabled")), None)
-        if not agent:
-            raise ValueError(f"Agent {agent_id} 未接入")
-        node_id = self.current_node.get()
-        node = self.nodes[node_id]
+    def agent_prompt(self, node, template, state, inputs):
         prompt = self.render(template, state)
         selected = {name: state.get(name) for name in inputs if name != "messages" or not self.request.get("filterAgentContext")}
         if node.get("readSharedContext") is True and "messages" in state and not re.search(r"\{\{\s*messages\s*\}\}", template):
             selected["messages"] = state["messages"]
         if selected:
             prompt += "\n\n本节点输入资料（JSON）：\n" + json.dumps(selected, ensure_ascii=False)
-        signature = hashlib.sha256((self.current_node.get() + "\0" + agent_id + "\0" + prompt).encode()).hexdigest()
-        job = {"agent": agent, "core": self.request["core"], "cwd": self.request["cwd"], "prompt": prompt, "cacheFile": str(Path(self.request["runDirectory"]) / "agent-cache" / f"{signature}.json")}
+        return prompt
+
+    def previous_codex_session(self, node_id, agent, cwd):
+        previous = self.request.get("previousRunDirectory")
+        if not previous or agent["id"] != "codex":
+            return None
+        directory = Path(previous)
+        try:
+            run = json.loads((directory / "run.json").read_text(encoding="utf-8"))
+            if (run["status"] != "done" or run.get("testId") or "context_key=" in run["source"]
+                    or (run.get("taskContext") or run["id"]) != self.request["contextScope"]
+                    or run["workflow"]["id"] != self.workflow["id"]
+                    or os.path.normcase(os.path.realpath(run["cwd"])) != cwd):
+                return None
+            old = WorkflowContext(run)
+            node = old.nodes[node_id]
+            record = run["nodes"][node_id]
+            if node["type"] != "agent" or node.get("agentId") != "codex" or node.get("tools") or record["status"] != "completed":
+                return None
+            if not any(agent_scope(item) == agent_scope(agent) for item in run["agents"] if item["id"] == "codex"):
+                return None
+            prompt = old.agent_prompt(node, node["prompt"], record["input"], node.get("inputFields", []))
+            signature = legacy_cache_key(node_id, "codex", prompt)
+            cached = json.loads((directory / "agent-cache" / f"{signature}.json").read_text(encoding="utf-8"))
+            session = cached.get("session")
+            if cached.get("completed") is True and re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", session or ""):
+                return session
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def agent(self, agent_id, template, output_field, state, inputs, context_key=None):
+        agent = next((item for item in self.request["agents"] if item["id"] == agent_id and item.get("enabled")), None)
+        if not agent:
+            raise ValueError(f"Agent {agent_id} 未接入")
+        node_id = self.current_node.get()
+        node = self.nodes[node_id]
+        prompt = self.agent_prompt(node, template, state, inputs)
+        cwd = self.request["cwd"]
+        directory = Path(self.request["runDirectory"])
+        if context_key is None:
+            # Saved graphs generated before the node setting still use their original retry cache.
+            signature = legacy_cache_key(node_id, agent_id, prompt)
+        else:
+            step = get_config()["metadata"]["langgraph_step"]
+            signature = digest([step, node_id, agent_id, prompt])
+        job = {"agent": agent, "core": self.request["core"], "cwd": cwd, "prompt": prompt, "cacheFile": str(directory / "agent-cache" / f"{signature}.json")}
+        if context_key:
+            scope = self.request.get("contextScope")
+            session_directory = Path(self.request["contextDirectory"]) if scope else directory / "agent-sessions"
+            real_cwd = os.path.normcase(os.path.realpath(cwd))
+            session_key = digest([scope, self.workflow["id"], node_id, context_key, real_cwd, agent_scope(agent)])
+            job["sessionStore"] = {"file": str(session_directory / "sessions.sqlite"), "key": session_key,
+                                   "previousSession": self.previous_codex_session(node_id, agent, real_cwd)}
         environment = dict(os.environ)
         environment.pop("ELECTRON_RUN_AS_NODE", None)
         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         tools = node.get("tools")
         entry = "agent-call.mjs"
         if tools:
-            directory = Path(self.request["runDirectory"])
             job.update({"tools": tools, "nodeId": node_id, "runId": directory.name, "home": str(directory.parents[2])})
             job["cacheFile"] += f".step-{get_config()['metadata']['langgraph_step']}"
             entry = "workflow-agent.mjs"

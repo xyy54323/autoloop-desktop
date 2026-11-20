@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { DeskService } from "../backend/service.mjs";
 import { withApprovalComments, validateWorkflow } from "../shared/workflows.mjs";
@@ -71,19 +72,55 @@ export function addExecutionApproval(workflow) {
   return result;
 }
 
+export function prepareBasicDevelopment(workflow) {
+  const choices = ["通过", "要求修改", "终止"];
+  const revision = edge("review", "process", "review_decision", choices[1]);
+  const planned = addExecutionApproval(workflow);
+  const updated = withApprovalComments(structuredClone(planned));
+  const process = updated.nodes.find(node => node.id === "process" && node.type === "agent");
+  const check = updated.nodes.find(node => node.id === "review_check" && node.type === "python");
+  const review = updated.nodes.find(node => node.id === "review" && node.type === "approval");
+  const execute = updated.nodes.find(node => node.id === "execute_plan" && node.type === "agent");
+  const reviewEdges = updated.edges.filter(link => link.source === "review");
+  if (process?.contextKey && execute?.contextKey && isDeepStrictEqual(review?.options, choices) &&
+      reviewEdges.some(link => link.target === revision.target && isDeepStrictEqual(link.condition, revision.condition))) {
+    return workflow;
+  }
+  if (!process || !execute || review?.outputField !== "review_decision" ||
+      !check?.code.includes("'approval_mode': 'review'}") || !check.code.includes("not state.get('plan_decision')") ||
+      reviewEdges.length !== 1 || reviewEdges[0].target !== "finish" || reviewEdges[0].condition) {
+    throw new Error("基础开发的结果审核结构需要核对");
+  }
+
+  process.contextKey ||= randomUUID();
+  execute.contextKey ||= randomUUID();
+  review.options = choices;
+  const commentsField = updated.fields.find(field => field.system === "approval-comments").name;
+  process.prompt += [
+    "\n如果审核选择为「要求修改」，按审核意见修订上一轮结果，并完成相应验证。该选择允许继续处理原任务范围内的修订。",
+    "审核选择：{{review_decision}}",
+    `审核意见按节点记录，采用 review 对应的意见：{{${commentsField}}}`,
+    "上一轮结果：{{output}}",
+  ].join("\n");
+  check.code = check.code.replace("'approval_mode': 'review'}", "'approval_mode': 'review', 'review_decision': '', 'plan_decision': ''}")
+    .replace("'approval_mode': ('execute'", "'review_decision': '', 'plan_decision': '',\n    'approval_mode': ('execute'");
+  updated.edges.splice(updated.edges.indexOf(reviewEdges[0]), 0, revision);
+  return updated;
+}
+
 export async function updateBasicDevelopmentApproval(desk, { apply = false } = {}) {
   const { workflows, agents, revision } = await desk.platform.read();
   const matches = workflows.filter(entry => entry.published?.name === "基础开发");
   if (matches.length !== 1 || matches[0].enabled === false) throw new Error("找不到唯一启用的基础开发工作流");
   const [{ draft, published: { publishedAt, ...published } }] = matches;
   if (!isDeepStrictEqual(draft, published)) throw new Error("基础开发存在未发布的草稿，请先核对草稿");
-  const workflow = addExecutionApproval(draft);
-  if (workflow === draft) return "基础开发已经支持批准后执行";
+  const workflow = prepareBasicDevelopment(draft);
   const errors = validateWorkflow(workflow, agents);
   if (errors.length) throw new Error(errors.join("\n"));
-  if (!apply) return "基础开发方案通过配置校验";
+  if (workflow === draft) return "基础开发已经支持方案执行、审核回流和 Agent 会话续接";
+  if (!apply) return "基础开发方案执行、审核回流和 Agent 会话续接通过配置校验";
   await desk.saveWorkflow({ revision, workflow, publish: true });
-  return "基础开发已启用批准后执行";
+  return "基础开发已启用方案执行、审核回流和 Agent 会话续接";
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

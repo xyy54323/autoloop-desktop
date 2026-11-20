@@ -10,10 +10,12 @@ import { runFlow } from "../runtime/runner.mjs";
 import { executeAgent } from "../runtime/agent-call.mjs";
 import { resolveLaunch } from "../backend/external-agents.mjs";
 import { DeskService } from "../backend/service.mjs";
-import { addExecutionApproval } from "../scripts/basic-development-approval.mjs";
+import { addExecutionApproval, prepareBasicDevelopment } from "../scripts/basic-development-approval.mjs";
 import { followupSource, followupType } from "../shared/task-identity.mjs";
 import { followupFile, workspaceIdentity } from "../runtime/task-followup.mjs";
+import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { pathToFileURL } from "node:url";
+import { randomUUID } from "node:crypto";
 const core = process.env.AUTOLOOP_DESK_CORE || path.join(homedir(), ".agent-autoloop/app");
 const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
 const runtimeAvailable = existsSync(python);
@@ -198,7 +200,7 @@ test("running graph exposes committed State and readable checkpoints before the 
   assert(checkpoints.checkpoints.some(item => item.state.output === "中文输入" && item.next.includes("slow")));
   assert.equal(JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json"))).state.output, "最终结果");
 });
-test("the development workflow executes an approved plan once and keeps result review separate", { skip: !runtimeAvailable }, async t => {
+test("development approvals execute plans and send revisions back to the original node once", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t, "single");
   const original = f.workflow;
   original.name = "基础开发";
@@ -220,8 +222,9 @@ test("the development workflow executes an approved plan once and keeps result r
     { source: "review_check", target: "review", condition: { field: "needs_review", op: "eq", value: true } },
     { source: "review_check", target: "finish" }, { source: "review", target: "finish" }, { source: "finish", target: "__end__" },
   ].map((edge, id) => ({ id: String(id), ...edge }));
-  const workflow = addExecutionApproval(original);
-  assert.equal(addExecutionApproval(workflow), workflow);
+  const workflow = prepareBasicDevelopment(original);
+  assert.equal(prepareBasicDevelopment(workflow), workflow);
+  assert.deepEqual(prepareBasicDevelopment(addExecutionApproval(original)).edges, workflow.edges);
   assert.deepEqual(validateWorkflow(workflow, f.settings.agents), []);
   f.settings.workflows[0] = { id: workflow.id, draft: workflow, published: workflow };
   await f.save();
@@ -229,26 +232,36 @@ test("the development workflow executes an approved plan once and keeps result r
     const prompt = process.argv.at(-1);
     const executing = prompt.startsWith('用户已经同意');
     if (executing && (!prompt.includes('原始任务') || !prompt.includes('改动范围') || !prompt.includes('审批补充'))) process.exit(1);
-    const result = executing ? '已执行方案' : '改动范围';
+    const revising = prompt.includes('审核选择：要求修改');
+    if (revising && (!prompt.includes('复核后补测试') || !prompt.includes('上一轮结果：改动范围') || !process.argv.includes('--session-id'))) process.exit(1);
+    const result = executing ? '已执行方案' : revising ? '已补测试' : '改动范围';
     const reply = { result, needs_review: true, continue_after_approval: !prompt.includes('只审核结果') };
+    console.log(JSON.stringify({ type: 'session', sessionId: 'existing-development-session' }));
     console.log(JSON.stringify({ type: 'final', text: JSON.stringify(reply), reason: { kind: 'completed' } }));
   `);
 
   const answer = path.join(f.home, "answer.json");
-  async function respond(session, title, choice) {
-    await writeFile(answer, JSON.stringify({ answers: [{ title, choice, chosen: ["同意", "拒绝"][choice], text: "审批补充" }] }));
+  async function respond(session, choice, text = "审批补充") {
+    const { interrupt } = JSON.parse(await readFile(path.join(f.home, "desk", "runs", session, "run.json")));
+    await writeFile(answer, JSON.stringify({ answers: [{ ...workflowApprovalIdentity(session, interrupt.id), title: interrupt.title,
+      choice, chosen: interrupt.options[choice], text }] }));
     return f.invoke({ session, context: answer });
   }
   const planTitle = "是否同意按此方案继续执行？";
   assert.match((await f.invoke({ session: "approved-plan" })).text, new RegExp(planTitle));
-  assert.match((await respond("approved-plan", planTitle, 0)).text, /结果是否通过？/);
-  assert.equal((await respond("approved-plan", "结果是否通过？", 0)).text, "已执行方案");
+  assert.match((await respond("approved-plan", 0)).text, /结果是否通过？/);
+  assert.equal((await respond("approved-plan", 0)).text, "已执行方案");
   assert.equal(f.events.filter(event => event.type === "node_end" && event.node === "execute_plan").length, 1);
 
   await f.invoke({ session: "declined-plan" });
-  assert.match((await respond("declined-plan", planTitle, 1)).text, /执行方案已拒绝/);
+  assert.match((await respond("declined-plan", 1)).text, /执行方案已拒绝/);
   assert.match((await f.invoke({ session: "review-only", input: "只审核结果" })).text, /结果是否通过？/);
-  assert.equal((await respond("review-only", "结果是否通过？", 0)).text, "改动范围");
+  const revision = await respond("review-only", 1, "复核后补测试");
+  assert.match(revision.text, /已补测试/);
+  const processVisits = f.events.filter(event => event.type === "node_end" && event.node === "process").length;
+  assert.equal((await f.invoke({ session: "review-only", context: answer })).text, revision.text);
+  assert.equal(f.events.filter(event => event.type === "node_end" && event.node === "process").length, processVisits);
+  assert.equal((await respond("review-only", 2)).text, "已补测试");
   assert.equal(f.events.filter(event => event.type === "node_end" && event.node === "execute_plan").length, 1);
 });
 
@@ -290,6 +303,18 @@ test("actual graph Agent node invokes registered CLI and appends messages", { sk
 test("formal tasks in the same workflow and directory have isolated conversations", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t, "single");
   f.workflow.nodes[0].readSharedContext = true;
+  f.workflow.nodes[0].contextKey = randomUUID();
+  await writeFile(f.agent.launch.args[0], `
+    import { randomUUID } from 'node:crypto';
+    import { appendFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    const marker = args.indexOf('--session-id');
+    const resume = marker < 0 ? null : args[marker + 1];
+    const session = resume || randomUUID();
+    appendFileSync('retained-calls.jsonl', JSON.stringify({ resume, session }) + '\\n');
+    console.log(JSON.stringify({ type: 'session', sessionId: session }));
+    console.log(JSON.stringify({ type: 'final', text: '测试处理结果', reason: { kind: 'completed' } }));
+  `);
   await f.save();
   const previous = process.env.AGENT_AUTOLOOP_RUN;
   t.after(() => {
@@ -324,6 +349,9 @@ test("formal tasks in the same workflow and directory have isolated conversation
   assert.equal(continuation.originAutoloopRun, 22);
   assert.match(JSON.stringify(continuation.state.messages), /任务甲原话[\s\S]*任务甲补充/);
   assert.doesNotMatch(JSON.stringify(continuation.state.messages), /任务乙原话/);
+  const calls = (await readFile(path.join(f.home, "retained-calls.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(calls.map(call => call.resume), [null, null, calls[0].session]);
+  assert.notEqual(calls[0].session, calls[1].session);
 });
 
 test("workflow context is shared by opted-in nodes, persists after approval and stays isolated from other workflows and draft runs", { skip: !runtimeAvailable }, async t => {
