@@ -1,11 +1,12 @@
 import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { matchesEventType } from "../shared/task-events.mjs";
 import { followupId, followupSource, followupType, taskNumber, taskOf } from "../shared/task-identity.mjs";
 import { followupFile, readFollowup, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
+import { retryCheckpoint, workflowRunId } from "../shared/workflow-retry.mjs";
 
 const nativeActive = new Set(["queued", "claimed", "unknown"]);
 const nativeFinished = new Set(["done", "nothing", "failed", "cancelled"]);
@@ -102,6 +103,37 @@ export class TaskFollowups {
     });
   }
 
+  async canRetry(record) {
+    if (!retryCheckpoint(record) || !workflowRunId.test(record.id || "")) return false;
+    const file = path.join(this.desk.home, "desk", "runs", record.id, "checkpoints.sqlite");
+    return Boolean((await stat(file).catch(() => null))?.isFile());
+  }
+
+  enqueueRetry({ runId, replyTo }) {
+    return this.queue(async () => {
+      if (!workflowRunId.test(runId || "")) throw new Error("运行编号无效");
+      const id = createHash("sha256").update(`retry:${runId}`).digest("hex").slice(0, 40);
+      const existing = await this.read(id).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      if (existing) return { duplicate: true };
+      const { runs } = await this.desk.platform.snapshot({ all: true });
+      const failed = runs.find(run => run.id === runId && run.state === "failed" && !run.test && run.hasWorkflow);
+      const taskId = taskOf(failed);
+      if (!failed || runs.find(run => taskOf(run) === taskId)?.id !== runId)
+        return { error: "这条失败记录已过期，请查看最新运行结果。" };
+      const record = await this.desk.platform.runRecord(runId);
+      if (!await this.canRetry(record)) return { error: "没有可用的失败步骤检查点，请在 Autoloop 查看运行记录。" };
+      const draft = await this.describe(taskId, runs);
+      await mkdir(this.root, { recursive: true });
+      this.lastQueuedAt = Math.max(Date.now(), this.lastQueuedAt + 1);
+      await this.save({ id, taskId, text: "重试失败步骤", ...draft,
+        retryOf: runId, retryCheckpointId: record.checkpointId, replyTo, at: this.lastQueuedAt });
+      return { queued: true };
+    });
+  }
+
   async read(id) {
     return readFollowup(this.desk.home, id);
   }
@@ -179,6 +211,10 @@ export class TaskFollowups {
       if (flows.some(flow => taskOf(flow) === entry.taskId && workflowActive.has(flow.state)) ||
           state.runs.some(run => (run.id === entry.taskId || run.id === current?.autoloopRun) && nativeActive.has(run.state)))
         continue;
+      if (entry.retryOf && current?.id !== entry.retryOf) {
+        await this.save({ ...entry, finishedAt: Date.now(), error: "已有更新的运行记录" });
+        continue;
+      }
       if (await workspaceIdentity(entry.cwd) !== entry.workspaceId || !(await stat(entry.cwd).catch(() => null))?.isDirectory()) {
         await this.save({ ...entry, finishedAt: Date.now(), error: "原工作区已移动或删除" });
         continue;

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { followupId, followupSource, followupType, taskNumber } from "../shared/task-identity.mjs";
+import { workflowRunId } from "../shared/workflow-retry.mjs";
 
 export async function workspaceIdentity(cwd) {
   const directory = path.normalize(await realpath(cwd).catch(() => cwd));
@@ -15,7 +16,9 @@ export function followupFile(home, id) {
 
 export async function readFollowup(home, id) {
   const entry = JSON.parse(await readFile(followupFile(home, id), "utf8"));
-  if (entry.id !== id || !taskNumber(entry.taskId) || typeof entry.text !== "string")
+  if (entry.id !== id || !taskNumber(entry.taskId) || typeof entry.text !== "string" ||
+      (entry.retryOf !== undefined && (typeof entry.retryOf !== "string" || !workflowRunId.test(entry.retryOf) ||
+        typeof entry.retryCheckpointId !== "string" || !workflowRunId.test(entry.retryCheckpointId))))
     throw new Error("续接记录无效");
   return entry;
 }

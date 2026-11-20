@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
@@ -166,6 +166,69 @@ test("real LangGraph runs generated Python and checkpoints the result", { skip: 
   assert(older.checkpoints.every(item => item.id < checkpoints.checkpoints[0].id));
   await assert.rejects(desk.workflowCheckpoints({ id: "../outside" }), /编号无效/);
   const length = f.events.length; assert((await f.invoke()).cached); assert.equal(f.events.length, length + 2);
+});
+
+test("manual retry keeps the snapshot, skips completed nodes and preserves task identity", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const previous = process.env.AGENT_AUTOLOOP_RUN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENT_AUTOLOOP_RUN;
+    else process.env.AGENT_AUTOLOOP_RUN = previous;
+  });
+  const count = file => `from pathlib import Path
+counter = Path("${file}")
+counter.write_text((counter.read_text() if counter.exists() else "") + "x")`;
+  f.workflow.nodes[0].code = `${count("prepared.txt")}
+return {"output": "原流程已准备"}`;
+  f.workflow.nodes.push(
+    { id: "peer", name: "同批完成节点", type: "python", code: `${count("peer.txt")}\nreturn {}` },
+    { id: "retry_step", name: "失败步骤", type: "python", code: `${count("attempted.txt")}
+import time
+time.sleep(0.35)
+if not Path("ready.txt").exists():
+    raise RuntimeError("等待依赖就绪")
+return {"output": state["output"] + "，重试成功"}` },
+  );
+  f.workflow.edges = [
+    ["__start__", "process"], ["process", "peer"], ["process", "retry_step"],
+    ["peer", "__end__"], ["retry_step", "__end__"],
+  ].map(([source, target], index) => ({ id: String(index), source, target }));
+  await f.save();
+  const desk = new DeskService({ home: f.home, root: core, node: process.execPath });
+  process.env.AGENT_AUTOLOOP_RUN = "70";
+  await f.invoke({ session: "failed-attempt", "workspace-access": "full" });
+  const failed = await desk.platform.runRecord("failed-attempt");
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.manualRetry, true);
+  assert.match(failed.error, /等待依赖就绪/);
+  assert.equal(await readFile(path.join(f.home, "peer.txt"), "utf8"), "x");
+  assert.deepEqual(await desk.taskFollowups.enqueueRetry({ runId: failed.id }), { queued: true });
+  assert.deepEqual(await desk.taskFollowups.enqueueRetry({ runId: failed.id }), { duplicate: true });
+  const [request] = await readdir(path.join(f.home, "desk", "task-followups"));
+  const entry = await desk.taskFollowups.read(request.slice(0, -5));
+  const context = path.join(f.home, "retry-context.json");
+  await writeFile(context, JSON.stringify({
+    events: [{ source: followupSource, type: followupType(entry.workspaceId), subject: entry.id, detail: entry.id }],
+  }));
+  await writeFile(path.join(f.home, "ready.txt"), "ready");
+  assert.equal((await f.invoke({ session: failed.id })).cached, true);
+  f.workflow.nodes.at(-1).code = 'raise RuntimeError("不能执行已经改过的工作流")';
+  await f.save();
+  process.env.AGENT_AUTOLOOP_RUN = "71";
+  const result = await f.invoke({ session: "retried-attempt", context });
+  assert.equal(result.text, "原流程已准备，重试成功", result.error);
+  const retry = await desk.platform.runRecord("retried-attempt");
+  assert.equal(retry.retryOf, failed.id);
+  assert.equal(retry.taskId, failed.taskId);
+  assert.equal(retry.taskContext, failed.taskContext);
+  assert.equal(retry.workspaceId, failed.workspaceId);
+  assert.equal(retry.workspaceAccess, "full");
+  assert.equal(retry.originAutoloopRun, 71);
+  assert.equal(await readFile(path.join(f.home, "prepared.txt"), "utf8"), "x");
+  assert.equal(await readFile(path.join(f.home, "peer.txt"), "utf8"), "x");
+  assert.equal(await readFile(path.join(f.home, "attempted.txt"), "utf8"), "xx");
+  assert.equal((await desk.platform.runRecord(failed.id)).status, "failed");
+  assert((await desk.platform.checkpoints({ id: retry.id })).checkpoints.some(item => item.id === failed.checkpointId));
 });
 
 test("checkpoint lookup before graph startup creates no database and executes no workflow code", { skip: !runtimeAvailable }, async t => {

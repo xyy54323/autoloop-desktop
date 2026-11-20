@@ -1,7 +1,7 @@
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
-import { readFile, writeFile, appendFile, mkdir, unlink } from "node:fs/promises";
+import { readFile, writeFile, appendFile, mkdir, unlink, cp, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -13,6 +13,8 @@ import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { workflowFollowup, workspaceIdentity } from "./task-followup.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
+import { taskOf } from "../shared/task-identity.mjs";
+import { retryCheckpoint } from "../shared/workflow-retry.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -36,7 +38,11 @@ export async function runFlow(options, hooks = {}) {
   const finish = async text => { run.finalText = text; await save(); const result = { type: "final", text, usage: { ...usage } }; emit(result); return result; };
   emit({ type: "session", sessionId: session });
   try {
-    if (["done", "cancelled"].includes(run?.status)) { const cached = { type: "final", text: run.finalText || run.summary || "工作流已完成", usage: {}, cached: true }; emit(cached); return cached; }
+    if (["done", "cancelled"].includes(run?.status) || run?.status === "failed" && run.manualRetry) {
+      const cached = { type: "final", text: run.finalText || run.summary || "工作流已完成", usage: {}, cached: true };
+      emit(cached);
+      return cached;
+    }
     if (!run) {
       const settings = JSON.parse(await readFile(path.join(options.home, "desk/platform.json"), "utf8"));
       const testId = options.testId || options["test-id"];
@@ -69,6 +75,27 @@ export async function runFlow(options, hooks = {}) {
         run.previousRunId = followup.previousRunId;
         if (followup.seed?.length) run.taskSeed = followup.seed;
       }
+      if (followup?.retryOf) {
+        run.retryOf = followup.retryOf;
+        const previousDir = path.join(options.home, "desk", "runs", followup.retryOf);
+        const previous = JSON.parse(await readFile(path.join(previousDir, "run.json"), "utf8"));
+        const checkpoint = retryCheckpoint(previous);
+        if (previous.id !== followup.retryOf || checkpoint?.id !== followup.retryCheckpointId ||
+            taskOf(previous) !== followup.taskId || await workspaceIdentity(previous.cwd) !== followup.workspaceId)
+          throw new Error("原失败运行或检查点已变化。");
+        await cp(path.join(previousDir, "agent-cache"), path.join(directory, "agent-cache"), { recursive: true })
+          .catch(error => { if (error.code !== "ENOENT") throw error; });
+        const priorNodes = Object.entries(previous.nodes || {});
+        const nodes = Object.fromEntries(priorNodes.map(([id, node]) =>
+          [id, node.status === "failed" ? { status: "pending" } : node]));
+        Object.assign(run, {
+          retryCheckpoint: checkpoint, checkpointThread: checkpoint.thread,
+          checkpointId: checkpoint.id, next: previous.next,
+          workflow: previous.workflow, source: previous.source, agents: previous.agents,
+          filterAgentContext: previous.filterAgentContext, input: previous.input, initialState: previous.initialState,
+          state: previous.state, nodes, edges: previous.edges, dispatch: previous.dispatch,
+        });
+      }
       const cardRequest = events.find(event => event.source === feishuSource && event.type.startsWith("workspace.") &&
         feishuWorkspaceId.test(event.type.slice("workspace.".length)) && typeof event.detail === "string");
       let selectedByFeishu = false;
@@ -91,7 +118,7 @@ export async function runFlow(options, hooks = {}) {
       }
       const mode = selectedByFeishu ? "agent" : run.workflowId !== "auto" ? "direct" : run.router.mode === "agent" ? "agent" : "manual";
       const dispatcher = mode === "agent" ? run.agents.find(agent => agent.id === run.router.agentId) : null;
-      run.dispatch = { mode, ...(dispatcher ? { agentId: dispatcher.id, agentName: dispatcher.name } : {}) };
+      run.dispatch ||= { mode, ...(dispatcher ? { agentId: dispatcher.id, agentName: dispatcher.name } : {}) };
       await save();
     }
     if (!run.workflow) {
@@ -159,6 +186,12 @@ export async function runFlow(options, hooks = {}) {
     const recover = ["running", "failed"].includes(run.status);
     run.status = "running"; run.error = ""; await save();
     const request = { workflow: run.workflow, source: run.source, agents: run.agents, core: options.core, node: process.execPath, cwd: run.cwd, session, runDirectory: directory, initialState: run.initialState, recover, ...(resume && { resumeId: run.interrupt.id, resume: { choice: resume.choice, chosen: resume.chosen, text: resume.text } }) };
+    if (run.retryOf) {
+      request.checkpointThread = run.checkpointThread;
+      request.retryCheckpoint = {
+        ...run.retryCheckpoint, file: path.join(options.home, "desk", "runs", run.retryOf, "checkpoints.sqlite"),
+      };
+    }
     request.approvalCommentsField = approvalCommentsName(run.workflow);
     if (run.workspaceAccess) request.workspaceAccess = run.workspaceAccess;
     if (run.taskContext && !run.testId) {
@@ -232,7 +265,18 @@ export async function runFlow(options, hooks = {}) {
     run.summary = typeof run.state.output === "string" && run.state.output.trim() ? run.state.output : JSON.stringify(resultState, null, 2);
     return finish(run.summary);
   } catch (error) {
-    if (run) { run.status = "failed"; run.error = error.message; await save(); }
+    if (run) {
+      run.status = "failed";
+      run.error = error.message;
+      const resumable = retryCheckpoint(run) && (await stat(path.join(directory, "checkpoints.sqlite")).catch(() => null))?.isFile();
+      if (resumable || run.retryOf) {
+        // Close the scheduler turn while retaining the workflow failure for manual recovery.
+        run.manualRetry = true;
+        run.summary = resumable ? "工作流执行失败，等待手动重试。" : "工作流执行失败。";
+        return finish(run.summary);
+      }
+      await save();
+    }
     const result = { type: "final", error: error.message, usage }; emit(result); return result;
   }
 }

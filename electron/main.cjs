@@ -150,6 +150,7 @@ else {
             "saveTask",
             "sendTestEvent",
             "continueTask",
+            "retryWorkflow",
             "deleteTask",
             "saveAgent",
             "deleteAgent",

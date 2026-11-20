@@ -130,13 +130,14 @@ const stateLabel = (run) =>
     unknown: "状态待核实",
     done: "已完成",
     nothing: "无需处理",
+    failed: "失败",
     cancelled: "已停止",
   })[run.state] ?? run.state;
 const stateClass = (run) => {
   if (run.state === "claimed") return "running";
   if (run.state === "queued" || run.state === "unknown") return "waiting";
   if (run.state === "cancelled") return "stopped";
-  if (run.error) return "failed";
+  if (run.state === "failed" || run.error) return "failed";
   return run.state === "done" ? "completed" : "stopped";
 };
 const date = (value) =>
@@ -160,7 +161,10 @@ const allRuns = () =>
     ...new Map(
       [...olderRuns, ...(db?.state?.runs ?? [])].map((run) => [run.id, run]),
     ).values(),
-  ].filter(run => !db?.history?.native.includes(historyKey(run)) || !nativeFinished(run)).sort((a, b) => b.id - a.id);
+  ].filter(run => !db?.history?.native.includes(historyKey(run)) || !nativeFinished(run)).map(run => {
+    const workflow = run.state === "done" ? workflowTask(run.id) : null;
+    return workflow?.state === "failed" ? { ...run, state: "failed", error: workflow.error, summary: workflow.error || run.summary } : run;
+  }).sort((a, b) => b.id - a.id);
 const currentTask = () => db?.tasks.find((task) => task.name === selectedTask);
 const currentLine = () =>
   db?.state?.lines.find((line) => line.name === selectedTask);
@@ -1139,6 +1143,14 @@ async function renderRecord() {
       ? `<button class="button danger" data-stop="${id}">${icon("stop")}停止</button>`
       : "";
   if (run?.canDelete) $("#toolbar-actions").insertAdjacentHTML("beforeend", `<button class="button danger" data-delete-history="native" data-history-id="${id}" data-history-created-at="${escape(run.createdAt)}">${icon("trash")}删除记录</button>`);
+  if (run?.state === "failed" && task?.canRetry) {
+    $("#toolbar-actions").insertAdjacentHTML("afterbegin", '<button class="button primary" id="retry-workflow">重试失败步骤</button>');
+    $("#retry-workflow").onclick = () => action(async () => {
+      const result = await window.desk.call("retryWorkflow", { id: task.id });
+      if (result.error) throw new Error(result.error);
+      toast(result.duplicate ? "这次重试已提交。" : "已排队重试失败步骤。");
+    });
+  }
   bindHistoryDeletion($("#toolbar-actions"));
   bindRunButtons($("#toolbar-actions"));
   setPageContent(`<article class="document"><button class="button subtle back-button" id="back-history">${icon("arrow")}运行记录</button><div class="eyebrow">RUN #${id}</div><h1 class="record-title">${escape(task?.taskName || run?.rule || "运行详情")}</h1><div class="record-meta"><span>${escape(run ? stateLabel(run) : "")}</span><span>${escape(date(run?.createdAt))}</span>${task ? `<span>任务 #${taskOf(task)}</span>` : ""}<span>${escape(db.agents.find((agent) => agent.id === run?.agent)?.name || run?.agent || "")}</span></div>
@@ -1176,6 +1188,7 @@ async function renderRecord() {
     const result = await window.desk.call("runDetails", { id });
     if (view !== "history" || selectedRun !== id) return;
     const output =
+      (run?.state === "failed" && run.error) ||
       result.attempts
         .map((attempt) => attempt.output)
         .filter(Boolean)

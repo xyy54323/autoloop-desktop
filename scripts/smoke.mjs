@@ -550,6 +550,35 @@ try {
   await unlink(continuationRecord);
   console.log("PASS desktop run details display the task identity and continuation editor");
 
+  await page.locator("#back-history").click();
+  await writeFile(continuationRecord, JSON.stringify({
+    id: "desktop-continuation-ui", workflowId: initialFlow.id, workflow: initialFlow, cwd: home,
+    taskId: 3, originAutoloopRun: 3, autoloopRun: 3, status: "failed", error: "等待测试依赖",
+    createdAt: now, updatedAt: now, source: "fixture", checkpointId: "retry-checkpoint",
+    next: [initialFlow.nodes[0].id], nodes: { [initialFlow.nodes[0].id]: { status: "failed" } },
+  }));
+  seq++;
+  await page.locator('[data-run="3"]').getByText("失败", { exact: true }).waitFor();
+  await page.locator('[data-run="3"]').click();
+  await page.waitForFunction(() => document.querySelector("#record-output")?.textContent.includes("等待测试依赖"));
+  await desktop.evaluate(({ ipcMain }) => {
+    const original = ipcMain._invokeHandlers.get("desk");
+    ipcMain.removeHandler("desk");
+    ipcMain.handle("desk", async (...args) => {
+      if (args[1] !== "retryWorkflow") return original(...args);
+      ipcMain.removeHandler("desk");
+      ipcMain.handle("desk", original);
+      globalThis.desktopRetry = args[2];
+      return { ok: true, data: { queued: true } };
+    });
+  });
+  await page.getByRole("button", { name: "重试失败步骤" }).click();
+  await page.waitForFunction(() => document.querySelector("#toast")?.textContent.includes("已排队重试失败步骤"));
+  assert.deepEqual(await desktop.evaluate(() => globalThis.desktopRetry), { id: "desktop-continuation-ui" });
+  await unlink(continuationRecord);
+  seq++;
+  console.log("PASS history shows the workflow failure and retries the exact run");
+
   await page.locator('[data-view="agents"]').click();
   await page.waitForSelector(".external-item");
   assert.equal(await page.locator(".external-item").count(), 3);

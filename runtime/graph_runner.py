@@ -1,13 +1,33 @@
 """One checkpointed LangGraph invocation; no process remains while waiting for a person."""
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
 import traceback
+from uuid import uuid4
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from workflow_runtime import WorkflowContext, emit
 from workflow_history import append_history, seed_history
+
+
+def import_checkpoint(database, retry, build_graph, context, config):
+    if not retry or database.is_file():
+        return
+    temporary = database.with_name(f"retry-{uuid4().hex}.sqlite")
+    source = Path(retry["file"]).resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(source, timeout=5, uri=True)) as original:
+            with closing(sqlite3.connect(temporary, check_same_thread=False)) as copy:
+                original.backup(copy)
+                graph = build_graph(context, SqliteSaver(copy))
+                saved = graph.get_state(config)
+                if saved.config["configurable"].get("checkpoint_id") != retry["id"] or not set(retry["nodes"]).issubset(saved.next):
+                    raise ValueError("检查点已变化，无法从失败步骤重试。")
+        temporary.replace(database)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -20,11 +40,15 @@ def main():
     history_file = shared_context.get("file") if shared_context else None
     history_scope = (shared_context or {}).get("scope") or request["workflow"]["id"]
     run_id = request["session"]
-    with sqlite3.connect(directory / "checkpoints.sqlite", check_same_thread=False) as connection:
+    database = directory / "checkpoints.sqlite"
+    config = {"configurable": {"thread_id": request.get("checkpointThread") or run_id}, "recursion_limit": request["workflow"].get("recursionLimit", 50)}
+    import_checkpoint(database, request.get("retryCheckpoint"), namespace["build_graph"], context, config)
+    with sqlite3.connect(database, check_same_thread=False) as connection:
         saver = SqliteSaver(connection)
         graph = namespace["build_graph"](context, saver)
-        config = {"configurable": {"thread_id": request["session"]}, "recursion_limit": request["workflow"].get("recursionLimit", 50)}
         existing = graph.get_state(config)
+        if request.get("retryCheckpoint") and not existing.config.get("configurable", {}).get("checkpoint_id"):
+            raise ValueError("没有可恢复的检查点。")
         history = seed_history(connection, history_file, history_scope, run_id) if history_file else []
         pending_ids = {item.id for task in existing.tasks for item in task.interrupts}
         if request.get("resume") is not None and request.get("resumeId") in pending_ids:

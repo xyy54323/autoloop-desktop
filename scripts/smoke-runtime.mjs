@@ -610,6 +610,64 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   console.log("PASS private Feishu chat → workspace clarification and setup → worker and LangGraph → in-place status card update");
   console.log("PASS Feishu image recognition, selected window and primary screen replies, and result card images");
 
+  const failedFlow = structuredClone(cardFlow);
+  failedFlow.nodes[0].code = `from pathlib import Path
+count = Path("retry-prepared.txt")
+count.write_text((count.read_text() if count.exists() else "") + "x")
+return {"output": "准备完成"}`;
+  failedFlow.nodes.push({ id: "finish_retry", name: "等待依赖", type: "python", code: `from pathlib import Path
+if not Path("retry-ready.txt").exists():
+    raise RuntimeError("重试测试缺少依赖 " + str(Path.cwd()))
+return {"output": state["output"] + "，飞书重试成功"}` });
+  failedFlow.edges.find(edge => edge.target === "__end__").target = "finish_retry";
+  failedFlow.edges.push({ id: "finish-retry-end", source: "finish_retry", target: "__end__" });
+  await desk.saveWorkflow({ workflow: failedFlow, publish: true });
+  await client.onMessage(notification("manualRetry", "工作区权限：工作区可写\n新开一个工作流 直接派发原文并测试失败重试"));
+  const failureCard = await until(async () => [...updates, ...replies].find(item =>
+    item.card?.header?.title.content === "失败" && item.card.elements?.some(element => element.tag === "action" &&
+      element.actions.some(button => button.value?.action === "retry_workflow"))), Boolean, "收到包含失败节点的飞书重试卡");
+  const failureButton = failureCard.card.elements.find(element => element.tag === "action").actions[0];
+  assert.equal(failureButton.text.content, "重试失败步骤");
+  const { runId: failedId } = failureButton.value;
+  const failedRun = await desk.platform.runRecord(failedId);
+  assert.equal(failedRun.status, "failed");
+  assert.equal(failedRun.nodes.finish_retry.status, "failed");
+  assert.equal((await desk.request("/v1/state")).runs.find(run => run.id === failedRun.originAutoloopRun).state, "done",
+    "the workflow failure must not trigger the scheduler's automatic retry");
+  assert.match(JSON.stringify(failureCard.card), /失败节点 · 等待依赖/);
+  assert.match(JSON.stringify(failureCard.card), /重试测试缺少依赖/);
+  assert(!JSON.stringify(failureCard.card).includes(workPath));
+  await feishu.operations;
+  feishu.close();
+  feishu = new FeishuConnection(feishuOptions);
+  await feishu.startSaved();
+  const retryClick = {
+    app_id: feishu.settings.appId, event_id: randomUUID(), operator: { open_id: "ou_example" },
+    context: { open_chat_id: "oc_example", open_message_id: failureCard.messageId },
+    action: { tag: "button", value: failureButton.value },
+  };
+  assert.equal((await client.onCardAction({ ...retryClick, operator: { open_id: "ou_outsider" } })).toast.type, "error");
+  assert.equal((await client.onCardAction({ ...retryClick, action: { tag: "button",
+    value: { ...failureButton.value, runId: firstRecord.id } } })).toast.type, "info");
+  await writeFile(path.join(workPath, "retry-ready.txt"), "ready");
+  const retryTaps = await Promise.all([client.onCardAction(retryClick), client.onCardAction({ ...retryClick, event_id: randomUUID() })]);
+  assert.deepEqual(retryTaps.map(item => item.toast.type).sort(), ["info", "success"]);
+  assert.equal((await desk.retryWorkflow({ id: failedId })).duplicate, true, "desktop and Feishu share the same retry queue");
+  const retried = await until(async () => {
+    await followupDesk.taskFollowups.tick();
+    return (await desk.platform.snapshot()).runs.find(run => run.taskId === failedRun.taskId && run.id !== failedId && run.state === "done");
+  }, Boolean, "从检查点恢复失败节点");
+  const retryRecord = await desk.platform.runRecord(retried.id);
+  assert.equal(retryRecord.retryOf, failedId);
+  assert.equal(retryRecord.workspaceId, failedRun.workspaceId);
+  assert.equal(retryRecord.workspaceAccess, failedRun.workspaceAccess);
+  assert.equal(retryRecord.taskContext, failedRun.taskContext);
+  assert.equal(await readFile(path.join(workPath, "retry-prepared.txt"), "utf8"), "x");
+  const retriedCard = await until(async () => results.find(item => item.card.body.elements[0].text.content
+    .endsWith(`运行编号 · #${retried.originAutoloopRun}`)), Boolean, "重试结果返回原私聊");
+  assert.match(JSON.stringify(retriedCard.card), /准备完成，飞书重试成功/);
+  console.log("PASS Feishu shows the failed node and reason, rejects another user, deduplicates manual retry and returns the recovered result");
+
   await feishu.disconnect();
   assert.equal((await feishu.status()).enabled, false);
   assert.equal((await feishu.status()).phase, "disconnected");
@@ -642,7 +700,8 @@ console.log(JSON.stringify({ type: "turn.completed" }));
     await desk.saveTask({ name, revision, agent: Object.keys(rules.agents)[0], workflowId: permissionsFlow.id,
       cwd: home, prompt: "验证两个调用 Agent 节点的权限", schedule: "manual", workspaceAccess: access });
     const started = await desk.taskAction({ name, action: "run" });
-    const snapshot = await until(() => desk.platform.snapshot(), value => value.runs.some(run =>
+    const snapshot = await until(async () => ({ runs: (await desk.platform.snapshot()).runs.filter(run =>
+      run.originAutoloopRun === started.run) }), value => value.runs.some(run =>
       run.originAutoloopRun === started.run && run.state === "done"), "各节点权限传至 CLI");
     const run = snapshot.runs.find(entry => entry.originAutoloopRun === started.run);
     const record = await desk.platform.runRecord(run.id);

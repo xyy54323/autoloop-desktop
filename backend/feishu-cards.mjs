@@ -78,17 +78,35 @@ function continuationForm(legacy = false) {
   };
 }
 
-export function resultCard({ task, taskId, workspace, summary, success, stopped, workflows = [], runs = [], imageKeys = [] }) {
+function failureElements(failure, legacy = false) {
+  if (!failure) return [];
+  const fields = [
+    ...(failure.nodes.length ? [`失败节点 · ${failure.nodes.join("、")}`] : []),
+    `失败原因 · ${failure.reason}`,
+  ];
+  const elements = [paragraph(fields.join("\n"))];
+  if (failure.retryRunId) {
+    const button = { tag: "button", type: "primary", text: plain("重试失败步骤") };
+    const value = { action: "retry_workflow", runId: failure.retryRunId };
+    elements.push(legacy
+      ? { tag: "action", actions: [{ ...button, value }] }
+      : { ...button, behaviors: [{ type: "callback", value }] });
+  }
+  return elements;
+}
+
+export function resultCard({ task, taskId, workspace, summary, success, stopped, failure, workflows = [], runs = [], imageKeys = [] }) {
   const fields = [];
   if (task) fields.push(task);
   if (workspace) fields.push(`工作区 · ${workspace}`);
   if (workflows.length) fields.push(`工作流 · ${workflows.join("、")}`);
   if (taskId) fields.push(`任务编号 · #${taskId}`);
   if (runs.length) fields.push(`运行编号 · ${runs.map(id => `#${id}`).join("、")}`);
-  return card(stopped ? "任务已停止" : success ? "任务完成" : "任务结果", stopped ? "grey" : success ? "green" : "orange", [
+  return card(stopped ? "任务已停止" : success ? "任务完成" : failure ? "任务失败" : "任务结果",
+    stopped ? "grey" : success ? "green" : failure ? "red" : "orange", [
     paragraph(fields.join("\n")),
     { tag: "hr" },
-    formatted(summary),
+    ...(failure ? failureElements(failure) : [formatted(summary)]),
     ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
     ...(success && !stopped && taskNumber(taskId) ? [{ tag: "hr" }, continuationForm()] : []),
   ]);
@@ -114,15 +132,15 @@ export function approvalCard({ id, workflow, title, text, options, resolution })
   ]);
 }
 
-function statusElements({ task, taskId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, imageKeys = [] }) {
+function statusElements({ task, taskId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, imageKeys = [] }) {
   const details = [task, `工作区 · ${workspace}`, `工作流 · ${workflow}`];
   if (taskId) details.push(`任务编号 · #${taskId}`);
-  if (currentNode) details.push(`${status === "待确认" ? "待审核节点" : "当前节点"} · ${currentNode}`);
+  if (currentNode && !failure) details.push(`${status === "待确认" ? "待审核节点" : "当前节点"} · ${currentNode}`);
   return [
     paragraph(details.join("\n")),
     ...(graphKey ? [graphImage(graphKey)] : []),
     ...(graphNote ? [paragraph(graphNote)] : []),
-    ...(summary ? [{ tag: "hr" }, formatted(summary)] : []),
+    ...(failure ? [{ tag: "hr" }, ...failureElements(failure, true)] : summary ? [{ tag: "hr" }, formatted(summary)] : []),
     ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
     ...(status === "已完成" && taskNumber(taskId) ? [{ tag: "hr" }, continuationForm(true)] : []),
   ];
