@@ -14,6 +14,48 @@ const card = (title, color, elements) => ({
   header: { title: plain(title), template: color },
   body: { elements },
 });
+const resultContinuesLabel = "结果 · 第 1 部分。其余内容见此卡片的回复。";
+const fitsMessageCard = card => Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) })) <= 28_000;
+
+export function paginateResult(summary, renderFirst, taskId) {
+  const whole = renderFirst(summary, false);
+  if (fitsMessageCard(whole)) return { first: whole, preview: summary, following: [] };
+
+  const chars = Array.from(summary);
+  let offset = 0;
+  const take = render => {
+    let lower = 0, upper = Math.min(chars.length - offset, 28_000);
+    while (lower < upper) {
+      const length = Math.ceil((lower + upper) / 2);
+      const candidate = chars.slice(offset, offset + length).join("");
+      if (fitsMessageCard(render(candidate))) lower = length;
+      else upper = length - 1;
+    }
+    if (!lower && offset < chars.length) throw new Error("飞书结果卡片的标题或附加内容过长");
+
+    let text = chars.slice(offset, offset + lower).join("");
+    if (offset + lower < chars.length) {
+      const paragraph = text.lastIndexOf("\n\n") + 2;
+      const line = text.lastIndexOf("\n") + 1;
+      const boundary = paragraph > text.length / 2 ? paragraph : line;
+      if (boundary > text.length / 2) text = text.slice(0, boundary);
+    }
+    offset += Array.from(text).length;
+    return text;
+  };
+
+  const preview = take(text => renderFirst(text, true));
+  const following = [];
+  while (offset < chars.length) {
+    const title = `任务结果 · 第 ${following.length + 2} 部分`;
+    const render = text => card(title, "green", [
+      ...(taskId ? [paragraph(`任务编号 · #${taskId}`)] : []),
+      formatted(text),
+    ]);
+    following.push(render(take(render)));
+  }
+  return { first: renderFirst(preview, true), preview, following };
+}
 
 export function taskCard(workspaces, issuedAt = Date.now(), workflows = []) {
   if (!workspaces.length)
@@ -108,7 +150,7 @@ function failureElements(failure, legacy = false) {
   return elements;
 }
 
-export function resultCard({ task, taskId, workspace, summary, success, stopped, failure, workflows = [], runs = [], imageKeys = [] }) {
+export function resultCard({ task, taskId, workspace, summary, success, stopped, failure, workflows = [], runs = [], imageKeys = [], resultContinues }) {
   const fields = [];
   if (task) fields.push(task);
   if (workspace) fields.push(`工作区 · ${workspace}`);
@@ -119,6 +161,7 @@ export function resultCard({ task, taskId, workspace, summary, success, stopped,
     stopped ? "grey" : success ? "green" : failure ? "red" : "orange", [
     paragraph(fields.join("\n")),
     { tag: "hr" },
+    ...(resultContinues ? [paragraph(resultContinuesLabel)] : []),
     ...(failure ? failureElements(failure) : [formatted(summary)]),
     ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
     ...(success && !stopped && taskNumber(taskId) ? [{ tag: "hr" }, continuationForm()] : []),
@@ -156,7 +199,7 @@ function stopTaskButton(status, stop) {
   }];
 }
 
-function statusElements({ task, taskId, runId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, imageKeys = [] }) {
+function statusElements({ task, taskId, runId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, imageKeys = [], resultContinues }) {
   const details = [task, workspace && `工作区 · ${workspace}`, workflow && `工作流 · ${workflow}`].filter(Boolean);
   if (taskId) details.push(`任务编号 · #${taskId}`);
   if (runId) details.push(`运行编号 · #${runId}`);
@@ -166,7 +209,9 @@ function statusElements({ task, taskId, runId, workspace, workflow, currentNode,
     ...(graphKey ? [graphImage(graphKey)] : []),
     ...(graphNote ? [paragraph(graphNote)] : []),
     ...stopTaskButton(status, stop),
-    ...(failure ? [{ tag: "hr" }, ...failureElements(failure, true)] : summary ? [{ tag: "hr" }, formatted(summary)] : []),
+    ...(failure ? [{ tag: "hr" }, ...failureElements(failure, true)] : summary ? [
+      { tag: "hr" }, ...(resultContinues ? [paragraph(resultContinuesLabel)] : []), formatted(summary),
+    ] : []),
     ...imageKeys.map((img_key, index) => ({ tag: "img", img_key, alt: plain(`结果图片 ${index + 1}`) })),
     ...(status === "已完成" && taskNumber(taskId) ? [{ tag: "hr" }, continuationForm(true)] : []),
   ];

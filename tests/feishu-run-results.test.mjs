@@ -142,7 +142,8 @@ test("desktop completion retries with the same identity and is delivered once af
   assert.deepEqual(bridge.settings.runResults, { cursor: 1, pending: [] });
   assert.equal(attempts.length, 0, "first connection does not send historical results");
 
-  state.runs.unshift(task(2, "done", { summary: "**多云**" }));
+  const summary = "**多云** " + "晴".repeat(4300) + "。正文末尾";
+  state.runs.unshift(task(2, "done", { summary }));
   await bridge.poll();
   assert.deepEqual(bridge.settings.runResults, { cursor: 2, pending: [2] });
   bridge = await connect();
@@ -153,6 +154,102 @@ test("desktop completion retries with the same identity and is delivered once af
   bridge = await connect();
   await bridge.poll();
   assert.equal(receipts.length, 1);
-  assert.equal(receipts[0].body.elements.find(element => element.tag === "markdown").content, "**多云**");
+  assert.equal(receipts[0].body.elements.find(element => element.tag === "markdown").content, summary);
   assert.match(receipts[0].body.elements[0].text.content, /运行编号 · #2/);
 });
+
+for (const origin of ["Feishu", "desktop"]) {
+  test(`${origin} tasks deliver every result page and resume at the failed page after restart`, async t => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-result-pages-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const fromFeishu = origin === "Feishu";
+    const native = task(15, "claimed", {
+      attempts: 0,
+      ...(fromFeishu && { events: [{ source: feishuSource, type: "message.received" }] }),
+    });
+    const state = { cards: [], runs: [native] };
+    const flow = { id: "flow_15", state: "running", name: "基础开发", hasWorkflow: true, autoloopRun: 15, originAutoloopRun: 15, taskId: 15 };
+    const record = { id: flow.id, status: "running", autoloopRun: 15, taskId: 15, cwd: home, events: native.events, workflow: { name: flow.name } };
+    const desk = {
+      home,
+      async request(route) {
+        if (route === "/v1/state") return state;
+        assert.equal(route, "/v1/events/8");
+        return { routed: ["飞书"], runs: [{ ...native, run: native.id }] };
+      },
+      async configuration() { return { rules: { rules: [], agents: {} } }; },
+      platform: {
+        async snapshot() { return { runs: [flow] }; },
+        async runRecord() { return record; },
+        async runDetail() { return {}; },
+      },
+    };
+    const sent = [], updated = [], attempts = [], pages = [];
+    const transport = {
+      async sendCard(chat, card) { sent.push({ parent: chat, card }); return { message_id: "om_main" }; },
+      async updateCard(id, card) { updated.push({ id, card }); },
+      async reply(parent, _text, uuid, card) {
+        if (parent === "om_request") {
+          sent.push({ parent, card });
+          return { message_id: "om_main" };
+        }
+        attempts.push({ parent, uuid, card });
+        if (attempts.length === 2) throw new Error("temporary outage");
+        pages.push({ parent, card });
+        return { message_id: `om_page_${pages.length}` };
+      },
+      async uploadImage() { assert.fail("this fixture has no image to upload"); },
+    };
+    const connect = async () => {
+      const bridge = new FeishuConnection({ desk });
+      await bridge.loaded;
+      Object.assign(bridge, { phase: "connected", transport });
+      return bridge;
+    };
+
+    let bridge = await connect();
+    const deliveries = fromFeishu ? [{
+      id: "om_request", at: Date.now(), uuid: "request", direct: true, planned: true, eventId: 8,
+      task: "跨端验收", workspace: { name: "项目", cwd: home }, workflow: { name: flow.name },
+    }] : [];
+    await bridge.save({ ...bridge.settings, appId: "cli_test", owner: "ou_bound", chat: "oc_bound", deliveries });
+    await bridge.poll();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].card.header.title.content, "执行中");
+
+    const summary = Array.from({ length: 210 }, (_, index) =>
+      `**配置步骤 ${index + 1}**\n${'选择工作区，检查路径和权限 🔧。"<目录>"。'.repeat(8)}`)
+      .concat("**正文末尾**，完成全部验证。").join("\n\n");
+    assert(summary.length > 4000);
+    native.state = "done";
+    Object.assign(flow, { state: "done", summary });
+    record.status = "done";
+    if (fromFeishu) bridge.settings.deliveries[0].resultMedia = { text: "旧版截断缓存", keys: [] };
+    await bridge.poll();
+    assert.equal(updated.length, 1);
+    assert.equal(updated[0].id, "om_main");
+    assert(updated[0].card.elements.some(element => element.name === "task_followup_form"));
+    assert(updated[0].card.elements.some(element => element.text?.content.includes("第 1 部分")));
+    assert.equal(bridge.settings.taskCards.om_main, 15);
+    assert.equal(pages.length, 1);
+    assert.equal(bridge.settings.resultPages[0].pages[0].uuid, attempts[1].uuid);
+
+    bridge = await connect();
+    for (let round = 0; round < 10 && bridge.settings.resultPages?.length; round++) await bridge.poll();
+    assert.equal(bridge.settings.resultPages, undefined);
+    assert.equal(attempts[1].uuid, attempts[2].uuid);
+    assert.deepEqual(attempts[1].card, attempts[2].card);
+    assert(pages.every(page => page.parent === "om_main"));
+    assert.deepEqual(pages.map(page => page.card.header.title.content),
+      pages.map((_, index) => `任务结果 · 第 ${index + 2} 部分`));
+    const all = [updated[0].card, ...pages.map(page => page.card)];
+    const body = all.map(card => (card.elements || card.body.elements).find(element => element.tag === "markdown").content);
+    assert.equal(body.join(""), summary.replace(/</g, "&lt;"));
+    assert(all.every(card => Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card), msg_type: "interactive", uuid: "x".repeat(40) })) < 30_000));
+    const attemptCount = attempts.length;
+    await bridge.poll();
+    assert.equal(attempts.length, attemptCount);
+    assert.equal(updated.length, 1);
+    assert.equal(sent.length, 1);
+  });
+}
