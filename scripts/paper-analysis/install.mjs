@@ -12,6 +12,7 @@ import { publishPaperProcessingReferences } from "../paper-processing/install.mj
 
 const name = "论文分析与创新提取";
 const workflowId = "2db57ff8-198e-4eed-a958-d3920c39552a";
+export { workflowId as paperAnalysisId };
 const exec = promisify(execFile);
 
 const prompts = {

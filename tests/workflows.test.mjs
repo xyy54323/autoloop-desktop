@@ -22,6 +22,8 @@ import { workflowGroup } from "../shared/workflow-library.mjs";
 import { workflowFailure } from "../shared/workflow-retry.mjs";
 import { translationWorkflow } from "../scripts/paper-translate/install.mjs";
 import { paperProcessingWorkflow } from "../scripts/paper-processing/install.mjs";
+import { paperAnalysisId } from "../scripts/paper-analysis/install.mjs";
+import { installPaperResearch } from "../scripts/paper-research/install.mjs";
 import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -374,6 +376,69 @@ test("paper processing reuses one translation node until every five-paper batch 
     assert.equal(record.state.processed_count, count);
     assert.equal(record.state.translation_summaries.length, sizes.length);
     if (!count) assert.match(out.text, /没有可翻译/);
+  }
+});
+
+test("literature research forwards the same topic and this run's PDFs, and skips extraction for an empty result", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const desk = new DeskService({ home: f.home });
+  const folder = { id: randomUUID(), name: "论文", group: "module", parentId: "" };
+  f.settings.workflowFolders = [folder];
+  const field = (name, initial) => ({ name, default: initial, reducer: "replace", type: Array.isArray(initial) ? "list" : "string" });
+  const process = createWorkflow("", "code");
+  process.name = "论文处理";
+  process.modulePorts = { inputs: ["input", "project"], outputs: ["output", "downloaded_refs"] };
+  process.fields.push(field("project", ""), field("downloaded_refs", []));
+  process.nodes[0].code = 'assert state["input"].strip()\nrefs = [] if state["project"] == "empty" else ["zotero://select/library/items/TEST1234"]\nreturn {"output": "检索下载记录", "downloaded_refs": refs}';
+  const analysis = createWorkflow("", "code");
+  analysis.id = paperAnalysisId;
+  analysis.name = "用户重命名的提取模块";
+  analysis.cwd = path.join(f.home, "desk", "paper-analysis-workspace");
+  await mkdir(analysis.cwd);
+  analysis.modulePorts = { inputs: ["input", "zotero_refs", "downloaded_refs"], outputs: ["output", "research_summary", "paper_analysis", "innovations"] };
+  analysis.fields.push(field("zotero_refs", ""), field("downloaded_refs", []), field("research_summary", ""),
+    field("paper_analysis", []), field("innovations", []));
+  analysis.nodes[0].code = 'assert not state["zotero_refs"]\nassert state["downloaded_refs"]\nreturn {"output":"提取报告","research_summary":state["input"],"paper_analysis":state["downloaded_refs"],"innovations":["实验假设"]}';
+  for (const draft of [process, analysis]) f.settings.workflows.push({
+    id: draft.id, draft, enabled: true, published: { ...draft, publishedAt: new Date().toISOString() },
+    ...(draft === process && { folderId: folder.id }),
+  });
+  await f.save();
+  const installed = await installPaperResearch(desk);
+  const entry = (await desk.platform.read()).workflows.find(w => w.id === installed.id);
+  assert.equal(entry.folderId, folder.id);
+  assert.equal(entry.enabled, true);
+  assert.deepEqual(entry.errors, []);
+  assert((await installPaperResearch(desk)).existing);
+  for (const [session, topic, project, workspace] of [
+    ["topic", "开放研究问题", "papers", analysis.cwd], ["workspace", "", "papers", f.home],
+    ["empty", "研究问题", "empty", f.home], ["no-input", "", "", analysis.cwd],
+  ]) {
+    const start = f.events.length;
+    const out = await f.invoke({ workflow: entry.id, session, cwd: workspace, initialState: { input: topic, project } });
+    const steps = f.events.slice(start).filter(e => e.type === "node_start");
+    if (session === "no-input") {
+      assert.match(out.error || "", /请选择项目工作区或填写研究方向/);
+      assert(!steps.some(e => e.node === "process_papers"));
+      continue;
+    }
+    assert.ok(!out.error, out.error);
+    const run = await desk.platform.runRecord(session);
+    assert.equal(run.status, "done");
+    if (session === "empty") {
+      assert.equal(out.text, "检索下载记录");
+      assert(!steps.some(e => e.node === "extract"));
+      assert.deepEqual(run.state.innovations, []);
+    } else {
+      assert.equal(out.text, "提取报告");
+      assert.deepEqual(run.state.paper_analysis, ["zotero://select/library/items/TEST1234"]);
+      assert.deepEqual(run.state.innovations, ["实验假设"]);
+      const input = steps.find(e => e.node === "process_papers/process").input;
+      assert.equal(input.project, project);
+      assert.equal(input.input, run.state.research_summary);
+      if (topic) assert.equal(input.input, topic);
+      else assert.match(input.input, /项目工作区/);
+    }
   }
 });
 
