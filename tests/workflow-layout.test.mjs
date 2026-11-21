@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
+import { routeOrthogonalWorkflow } from "../shared/workflow-orthogonal.mjs";
 import { routeWorkflowEdges, workflowLineCanBePlaced } from "../shared/workflow-edge.mjs";
 import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
 
@@ -214,4 +215,37 @@ test("ELK keeps the paper analysis chain ordered while placing a shortcut outsid
   assert(Math.max(...centers) - Math.min(...centers) < 40);
   const shortcut = { source: main[1], target: main.at(-2) };
   assertClear(routeWorkflowEdges(main, [shortcut])[0], main, shortcut);
+});
+
+test("a paper workflow fits a landscape or portrait canvas with separate ports and clear return and bypass paths", async () => {
+  const ids = ["focus", "prepare", "read", "analyze", "save", "extract", "verify", "report"];
+  const chain = [start, ...ids, end];
+  const workflow = graph(ids, [...chain.slice(1).map((id, index) => edge(chain[index], id)),
+    edge("save", "read", { feedback: true, label: "还有论文" }),
+    edge("prepare", "report", { label: "无可分析论文" })]);
+  for (const viewport of [{ width: 1000, height: 540 }, { width: 650, height: 780 }]) {
+    const positions = await layoutWorkflow(workflow, viewport);
+    const nodes = [...positions].map(([id, point]) => ({ id, ...point, ...size(id) }));
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const edges = workflow.edges.map(e => ({ ...e, autoRoute: true, source: byId.get(e.source), target: byId.get(e.target) }));
+    for (const node of nodes) {
+      assert(node.x >= 0 && node.y >= 0 && node.x + node.width <= viewport.width && node.y + node.height <= viewport.height);
+      for (const other of nodes.filter(n => n !== node))
+        assert(node.x + node.width <= other.x || other.x + other.width <= node.x ||
+          node.y + node.height <= other.y || other.y + other.height <= node.y);
+    }
+    const planned = routeOrthogonalWorkflow(nodes, edges);
+    assert.equal(planned.routes.size, edges.length);
+    assert.equal(planned.crossings, 0);
+    const used = new Set();
+    routeWorkflowEdges(nodes, edges).forEach((route, index) => {
+      const e = edges[index];
+      for (const port of [e.source.id + route.sourceSide, e.target.id + route.targetSide]) {
+        assert(!used.has(port), "each incoming and outgoing connection has its own port");
+        used.add(port);
+      }
+      assert(route.left >= 0 && route.right <= viewport.width && route.top >= 0 && route.bottom <= viewport.height);
+      assertClear(route, nodes, e);
+    });
+  }
 });

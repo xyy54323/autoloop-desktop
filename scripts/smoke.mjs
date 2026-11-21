@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createWorkflow } from "../shared/workflows.mjs";
+import { paperAnalysisWorkflow } from "./paper-analysis/install.mjs";
 import { AGENT_CATALOG } from "../backend/external-agents.mjs";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
@@ -2173,6 +2174,32 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.keyboard.press("Control+z");
   assert.deepEqual(await stackedSides(), ["bottom", "right"]);
   console.log("PASS four ports, vertical connection at 60%, endpoint reconnection, reload, single-edge reset and undo");
+
+  const compact = paperAnalysisWorkflow({ agentId: "dsh", script: "fixture.py", zotero: "fixture",
+    translation: "fixture", pdfPython: "python", defaultCwd: home });
+  await page.evaluate(workflow => window.desk.call("saveWorkflow", { workflow }), compact);
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${compact.id}"]`).click();
+  await page.locator("#zoom-out").click();
+  await page.locator("#auto-layout").click();
+  await page.waitForFunction(() => document.querySelector("#zoom-label").textContent === "100%" &&
+    !document.querySelector("#auto-layout").disabled);
+  const fit = await page.locator("#graph-canvas").evaluate(canvas => {
+    const corners = [...canvas.querySelectorAll(".node-handle")].map(handle => handle.getBoundingClientRect());
+    const view = canvas.getBoundingClientRect();
+    const ports = [];
+    for (const line of canvas.querySelectorAll(".edge-hit")) {
+      for (const p of [line.getPointAtLength(0), line.getPointAtLength(line.getTotalLength())])
+        ports.push(p.x.toFixed(2) + "/" + p.y.toFixed(2));
+    }
+    return { count: canvas.querySelectorAll(".graph-node").length, ports: ports.length,
+      unique: new Set(ports).size, fits: corners.every(r => r.left >= view.left && r.right <= view.right &&
+        r.top >= view.top && r.bottom <= view.bottom),
+      scrolls: canvas.scrollWidth > canvas.clientWidth || canvas.scrollHeight > canvas.clientHeight };
+  });
+  assert.deepEqual(fit, { count: 10, ports: 22, unique: 22, fits: true, scrolls: false });
+  console.log("PASS compact layout at actual 100% shows all ten paper nodes with distinct ports");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

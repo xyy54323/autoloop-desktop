@@ -1,20 +1,14 @@
 import { OPERATORS } from "./workflows.mjs";
 import { restoreWorkflowLine, straightSegment } from "./workflow-edge-edit.mjs";
 import { workflowRouter, roundWorkflowCorners } from "./workflow-x6-routing.mjs";
+import { directions as normals, workflowPort, routeOrthogonalWorkflow } from "./workflow-orthogonal.mjs";
+export { workflowPort };
 
 const clearance = 12;
 const elbow = 24;
 export const workflowPortSides = { top: "上", right: "右", bottom: "下", left: "左" };
-const normals = { top: [0, -1], right: [1, 0], bottom: [0, 1], left: [-1, 0] };
 const opposite = { top: "bottom", right: "left", bottom: "top", left: "right" };
 
-export function workflowPort(node, side, offset = 0) {
-  const [dx, dy] = normals[side];
-  return {
-    x: node.x + node.width / 2 + dx * (node.width / 2 + offset),
-    y: node.y + node.height / 2 + dy * (node.height / 2 + offset),
-  };
-}
 
 function portsFor({ source, target, sourceSide, targetSide, feedback, manualCurve, bendOffset }) {
   const dx = target.x + target.width / 2 - source.x - source.width / 2;
@@ -168,6 +162,20 @@ function placeLabels(routes, edges, boxes) {
       const route = routes[index], { x, y } = route.labelAnchor;
       const width = [...String(label)].reduce((sum, char) => sum + (char.codePointAt(0) > 127 ? 14 : 9), 12);
       if (manual) { place(route, x + labelOffset.x, y + labelOffset.y, width); return; }
+      if (route.legs) {
+        const legs = [...route.legs].sort((a, b) => (b.hi - b.lo) - (a.hi - a.lo));
+        for (const leg of legs) for (const t of [.5, .35, .65, .2, .8]) {
+          const at = leg.lo + t * (leg.hi - leg.lo);
+          const anchors = leg.horizontal ? [[at, leg.axis - 7], [at, leg.axis + 18]]
+            : [[leg.axis + width / 2 + 4, at + 5], [leg.axis - width / 2 - 4, at + 5]];
+          for (const [cx, cy] of anchors) {
+            if (clear({ left: cx - width / 2, right: cx + width / 2, top: cy - 15, bottom: cy + 5 })) {
+              place(route, cx, cy, width);
+              return;
+            }
+          }
+        }
+      }
       for (const dy of [0, -22, 22, -44, 44, -66, 66]) {
         for (const dx of [0, -25, 25, -50, 50, -75, 75]) {
           const center = x + dx, baseline = y + dy;
@@ -190,8 +198,11 @@ function placeLabels(routes, edges, boxes) {
   }
 }
 
-export function routeWorkflowEdges(nodes, edges) {
-  const boxes = nodes.map(rectangle);
+export function routeWorkflowEdges(nodes, edges, planned) {
+  const boxes = nodes.map(node => rectangle(node));
+  const automatic = edges.filter(edge => edge.autoRoute && !validOffset(edge.bendOffset));
+  const orthogonal = planned || (automatic.length && routeOrthogonalWorkflow(nodes, automatic,
+    edges.filter(edge => !edge.autoRoute || validOffset(edge.bendOffset)).map(edge => ({ ...edge, ...portsFor(edge) }))));
   const top = Math.min(...boxes.map(box => box.top)) - 16;
   const bottom = Math.max(...boxes.map(box => box.bottom)) + 16;
   const left = Math.min(...boxes.map(box => box.left)) - elbow;
@@ -256,6 +267,17 @@ export function routeWorkflowEdges(nodes, edges) {
   }
 
   const routes = edges.map(edge => {
+    const path = orthogonal?.routes?.get(edge);
+    if (path) {
+      const points = path.points, first = points[0], last = points.at(-1);
+      const center = { x: (first.x + last.x) / 2, y: (first.y + last.y) / 2 };
+      let longest = 0;
+      for (let i = 1; i < path.segments.length; i++)
+        if (path.segments[i].hi - path.segments[i].lo > path.segments[longest].hi - path.segments[longest].lo) longest = i;
+      const a = points[longest], b = points[longest + 1];
+      const bend = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      return { ...roundedRoute(points, bend, center), legs: path.segments, sourceSide: path.sourceSide, targetSide: path.targetSide };
+    }
     const sides = portsFor(edge);
     return { ...route(edge, sides.sourceSide, sides.targetSide), ...sides };
   });
@@ -268,6 +290,6 @@ export function routeWorkflowEdges(nodes, edges) {
         sourceSide: route.sourceSide, targetSide: route.targetSide };
     }
   });
-  placeLabels(routes, edges, boxes);
+  placeLabels(routes, edges, automatic.length ? nodes.map(node => rectangle(node, 2)) : boxes);
   return routes;
 }

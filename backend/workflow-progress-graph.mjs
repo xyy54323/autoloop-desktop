@@ -58,7 +58,7 @@ export function workflowProgressGraph(run, agents = []) {
     const target = byId.get(edge.target);
     const taken = visual.edges.has(`${edge.source}:${edge.target}`);
     const label = clip(workflowEdgeLabel(edge, conditional.has(edge.source)), 30);
-    return { source, target, sourceSide: edge.sourceSide, targetSide: edge.targetSide,
+    return { source, target, sourceSide: edge.sourceSide, targetSide: edge.targetSide, autoRoute: edge.autoRoute,
       feedback: edge.feedback, bendOffset: edge.bendOffset, manualCurve: edge.manualCurve, labelOffset: edge.labelOffset, label,
       status: taken ? target.status === "running" ? "running" : "completed" : "pending" };
   });

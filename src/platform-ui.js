@@ -819,17 +819,27 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#flow-primary").innerHTML = `<div class="run-watch" id="run-watch"></div><div class="graph-toolbar" ${monitoring ? "hidden" : ""}><select id="node-kind" aria-label="节点类型">${Object.entries(NODE_TYPES).map(([value, name]) => `<option value="${value}">${name}</option>`).join("")}</select><button class="button" id="add-node">添加节点</button><button class="button subtle" id="add-edge">添加连线</button><button class="button subtle" id="auto-layout">自动布局</button><span class="graph-zoom"><button class="icon-button" id="zoom-out" aria-label="缩小流程图">−</button><span id="zoom-label">${Math.round(zoom * 100)}%</span><button class="icon-button" id="zoom-in" aria-label="放大流程图">+</button></span></div><div class="graph-canvas" id="graph-canvas" tabindex="0" aria-label="流程画布"><svg id="workflow-graph" role="img" aria-label="工作流图"></svg></div>`;
     renderWatch();
     $("#add-node").onclick = addNode;
-    $("#add-edge").onclick = () => { selectedNodes.clear(); selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); };
+    $("#add-edge").onclick = () => { selectedNodes.clear(); selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), autoRoute: true, source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); };
     const autoLayout = $("#auto-layout");
     autoLayout.onclick = () => act(async () => {
       autoLayout.disabled = true;
       const initial = JSON.stringify(workflow);
       try {
-        const positions = await layoutWorkflow(workflow);
+        if (drawer) { drawer = null; renderDrawer(); }
+        const canvas = $("#graph-canvas");
+        const positions = await layoutWorkflow(workflow, { width: canvas.clientWidth, height: canvas.clientHeight });
         if (!autoLayout.isConnected || initial !== JSON.stringify(workflow) || drag || linking || marquee) return;
         for (const [id, { x, y }] of positions) setPosition(id, x, y);
-        for (const edge of workflow.edges) { clearEdgeBend(edge); delete edge.labelOffset; }
+        for (const edge of workflow.edges) {
+          clearEdgeBend(edge);
+          delete edge.labelOffset;
+          delete edge.sourceSide;
+          delete edge.targetSide;
+          edge.autoRoute = true;
+        }
+        zoom = 1;
         change();
+        canvas.scrollTo(0, 0);
       } finally { autoLayout.disabled = false; }
     });
     const stepZoom = direction => {
@@ -981,7 +991,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function connectGraphPorts(from, to) {
     if (!validLinkPort(from, "source") || !validLinkPort(to, "target")) return;
     if (from.node === to.node && from.side === to.side) return;
-    workflow.edges.push({ id: crypto.randomUUID(), source: from.node, target: to.node,
+    workflow.edges.push({ id: crypto.randomUUID(), autoRoute: true, source: from.node, target: to.node,
       sourceSide: from.side, targetSide: to.side });
     change();
   }
@@ -1025,8 +1035,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       return source && target ? [{ ...edge, source, target, label: workflowEdgeLabel(edge, conditionalSources.has(edge.source)) }] : [];
     });
     const routeKey = JSON.stringify([nodes.map(({ id, x, y, width, height }) => [id, x, y, width, height]),
-      edges.map(({ id, source, target, sourceSide, targetSide, feedback, manualCurve, bendOffset, label, labelOffset }) =>
-        [id, source.id, target.id, sourceSide, targetSide, feedback, manualCurve, bendOffset, label, labelOffset])]);
+      edges.map(({ id, source, target, sourceSide, targetSide, autoRoute, feedback, manualCurve, bendOffset, label, labelOffset }) =>
+        [id, source.id, target.id, sourceSide, targetSide, autoRoute, feedback, manualCurve, bendOffset, label, labelOffset])]);
     if (svg._routeKey !== routeKey) {
       svg._routes = routeWorkflowEdges(nodes, edges);
       svg._edgeRoutes = new Map(edges.map((edge, index) => [edge.id, svg._routes[index]]));
@@ -1035,8 +1045,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const routes = svg._routes;
     const left = drag?.left ?? Math.min(0, ...routes.map(route => route.left - 12));
     const top = drag?.top ?? Math.min(0, ...routes.map(route => route.top - 12));
-    const width = Math.max(900, ...nodes.map(node => node.x + node.width + 60), ...routes.map(route => route.right + 40)) - left;
-    const height = Math.max(500, ...nodes.map(node => node.y + node.height + 80), ...routes.map(route => route.bottom + 50)) - top;
+    const compact = edges.some(edge => edge.autoRoute);
+    const width = Math.max(compact ? 1 : 900, ...nodes.map(node => node.x + node.width + (compact ? 8 : 60)), ...routes.map(route => route.right + (compact ? 8 : 40))) - left;
+    const height = Math.max(compact ? 1 : 500, ...nodes.map(node => node.y + node.height + (compact ? 8 : 80)), ...routes.map(route => route.bottom + (compact ? 8 : 50))) - top;
     svg.setAttribute("viewBox", `${left} ${top} ${width} ${height}`); svg.style.width = `${width * zoom}px`; svg.style.height = `${height * zoom}px`; svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
     const visual = monitoring ? runVisuals(runDetail) : { nodes: new Map(), edges: new Set() };
     const states = new Map(nodes.map(node => [node.id, visual.nodes.get(tracePath(node.id))?.status]));
@@ -1100,7 +1111,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       terminal.target = id;
       delete terminal.targetSide;
       clearEdgeBend(terminal);
-      workflow.edges.push({ id: crypto.randomUUID(), source: id, target: "__end__" });
+      workflow.edges.push({ id: crypto.randomUUID(), autoRoute: true, source: id, target: "__end__" });
     }
     workflow.nodes.push(node); change(); selectNode(id);
   }
@@ -1303,6 +1314,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if ($("#edge-reset-route")) $("#edge-reset-route").onclick = () => {
         clearEdgeBend(edge);
         delete edge.sourceSide; delete edge.targetSide;
+        edge.autoRoute = true;
         change();
         renderDrawer();
       };
