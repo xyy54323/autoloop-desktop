@@ -49,6 +49,8 @@ export function overviewRows(db, nativeRuns) {
       workflowName: bridge ? "尚未启动" : "未使用工作流", summary: native.error || native.summary || "等待输出",
     });
   }
+  const names = new Map((db.tasks || []).filter(task => task.displayName).map(task => [task.name, task.displayName]));
+  for (const row of rows) if (names.has(row.task)) row.taskLabel = names.get(row.task);
   return rows.sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)) || b.key.localeCompare(a.key));
 }
 
@@ -87,7 +89,7 @@ export function overviewGraph(rows) {
     const dispatchName = mode === "agent" ? row.dispatch.agentName || row.dispatch.agentId || "调度 Agent 未记录"
       : mode === "manual" ? "人工选择" : mode === "direct" ? "指定工作流"
       : mode === "direct-agent" ? row.dispatch.agentName || "直接执行" : mode === "pending" ? "等待调度" : "分配方式未记录";
-    const task = addNode(`task:${row.task}`, offset, row.task, "task", row, "done");
+    const task = addNode(`task:${row.task}`, offset, row.taskLabel || row.task, "task", row, "done");
     for (const event of row.events || []) {
       const feishu = event.source === feishuSource;
       const continued = event.source === followupSource;

@@ -239,10 +239,19 @@ export class DeskService {
       );
       if (input.originalName && !existing)
         throw new Error("任务已被删除，请刷新。");
-      if (!workspace && existing && name !== existing.name)
-        throw new Error("已保存的任务名称保持不变，请新建任务。");
-      if (rules.rules.some((rule) => rule !== existing && rule.name === name))
+      if (rules.rules.some(rule => rule !== existing && ((rule.displayName || rule.name) === name || workspace && rule.name === name)))
         throw new Error("任务名称已存在。");
+      // Pauses, active runs and schedules all refer to the original rule name.
+      let ruleName = workspace ? name : existing?.name || name;
+      if (!existing && !workspace && rules.rules.some(rule => rule.name === ruleName))
+        ruleName = `desk-task-${randomUUID()}`;
+      const named = { ...existing, name: ruleName };
+      if (name === ruleName) delete named.displayName;
+      else named.displayName = name;
+      if (input.renameOnly && existing && !workspace) {
+        rules.rules[rules.rules.indexOf(existing)] = named;
+        return;
+      }
       if (!input.workflowId && !Object.hasOwn(rules.agents, input.agent))
         throw new Error("请选择有效的智能体。");
       const folder = text(input.cwd, "工作目录", 2000);
@@ -268,7 +277,7 @@ export class DeskService {
         if (!workspace && input.workflowId === "auto" && !platform.workflows.some(isWorkflowEnabled)) throw new Error("请先创建并启用至少一个工作流");
         await this.platform.ensureBridge();
         const worker = rules.agents[input.agent]?.worker || await this.localWorker();
-        to = `desk-task-${hash(workspace || name).slice(0, 16)}`;
+        to = `desk-task-${hash(workspace || ruleName).slice(0, 16)}`;
         const initialState = input.initialState || (existing && this.platform.workflowOf(existing, rules.agents) === input.workflowId ? this.platform.stateOf(existing, rules.agents) : {});
         if (!input.initialState) delete initialState.input;
         const access = input.workspaceAccess ?? this.platform.workspaceAccessOf(existing, rules.agents);
@@ -294,8 +303,7 @@ export class DeskService {
           : { cron };
       }
       const value = {
-        ...existing,
-        name,
+        ...named,
         when,
         to,
         cwd,

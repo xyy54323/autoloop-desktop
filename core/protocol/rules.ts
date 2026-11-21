@@ -78,6 +78,7 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
   const when = isObject(rule) ? rule.when : undefined;
   checkFields(issues, where, rule, [
     ["name", isText, NOT_EMPTY],
+    ["displayName", isText, NOT_EMPTY, true],
     ["when", isObject, "要是一个对象"],
     ["to", isKeyOf(rules.agents), `不是已登记的 Agent：${isObject(rule) ? rule.to : ""}`],
     ["cwd", isFolder, FOLDER],

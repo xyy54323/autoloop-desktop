@@ -97,7 +97,7 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
         output = details.attempts?.map(attempt => attempt.output).filter(Boolean).join("\n\n---\n\n") || row.summary;
       }
       if (requested !== selected || epoch !== generation || getView() !== "overview") return;
-      const html = `<h2>${e(row.task)}</h2>${stateView({ output }, { title: "", key: "overview-output" })}`, target = $("#overview-output-body");
+      const html = `<h2>${e(row.taskLabel || row.task)}</h2>${stateView({ output }, { title: "", key: "overview-output" })}`, target = $("#overview-output-body");
       if (target._markup !== html) { const open = target.querySelector(".state-raw")?.open; target.innerHTML = html; target._markup = html; if (open) target.querySelector(".state-raw").open = true; }
     } catch (error) {
       if (requested === selected && generation === epoch && getView() === "overview") { $("#overview-output-body").textContent = error.message; $("#overview-output-body")._markup = null; }
@@ -106,7 +106,7 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
   function update(snapshot, nativeRuns) {
     db = snapshot; rows = overviewRows(db, nativeRuns);
     const select = $("#overview-run");
-    const options = '<option value="">最近执行</option>' + rows.map(row => `<option value="${e(row.key)}">${e(row.task)} · ${e(time(row.createdAt))} · ${e(statuses[row.status] || row.status)}</option>`).join("");
+    const options = '<option value="">最近执行</option>' + rows.map(row => `<option value="${e(row.key)}">${e(row.taskLabel || row.task)} · ${e(time(row.createdAt))} · ${e(statuses[row.status] || row.status)}</option>`).join("");
     if (select._markup !== options) { select.innerHTML = options; select._markup = options; if (!rows.some(row => row.key === chosenRun)) chosenRun = ""; select.value = chosenRun; }
     draw(); if (selected) readOutput();
   }

@@ -84,6 +84,26 @@ test("saving a task preserves settings, backs up old rules, and never returns th
   );
 });
 
+test("renaming a task preserves its scheduler key and allows reuse of the old title", async t => {
+  const f = await fixture(t);
+  const saved = await f.service.saveTask(await f.input());
+  const key = saved.tasks[0].name;
+  const before = (await f.service.configuration()).rules.rules[0];
+  const renamed = await f.service.saveTask({ revision: saved.revision, originalName: key, name: "文献研究", renameOnly: true });
+  assert.deepEqual((await f.service.configuration()).rules.rules[0], { ...before, displayName: "文献研究" });
+  assert.equal(renamed.tasks[0].name, key);
+  const reused = await f.service.saveTask(await f.input());
+  assert.equal(reused.tasks[1].displayName, key);
+  assert.notEqual(reused.tasks[1].name, key);
+  await assert.rejects(f.service.saveTask(await f.input({ originalName: reused.tasks[1].name, name: "文献研究" })), /已存在/);
+  await assert.rejects(f.service.saveTask(await f.input({ originalName: key, name: " " })), /不能为空/);
+  const edited = await f.service.saveTask(await f.input({ originalName: key, name: "研究进展", prompt: "编辑任务内容" }));
+  assert.equal(edited.tasks[0].name, key);
+  assert.equal(edited.tasks[0].displayName, "研究进展");
+  assert.equal(edited.tasks[0].prompt, "编辑任务内容");
+  assert.deepEqual(edited.tasks[0].when, before.when);
+});
+
 test("unchanged platform updates do not create repeated files or backups during automatic detection", async t => {
   const f = await fixture(t);
   const first = await f.service.platform.update(null, () => {});

@@ -99,6 +99,7 @@ if (!drafts || typeof drafts !== "object" || Array.isArray(drafts)) drafts = {};
 let taskDraftKey = null;
 let agentDraftKey = null;
 let formBase = null;
+let onlyTaskNameChanged = false;
 let autoSaveTimer;
 let autoSaving = null;
 let saveMessage = "自动保存";
@@ -169,6 +170,7 @@ const allRuns = () =>
     return workflow?.state === "failed" ? { ...run, state: "failed", error: workflow.error, summary: workflow.error || run.summary } : run;
   }).sort((a, b) => b.id - a.id);
 const currentTask = () => db?.tasks.find((task) => task.name === selectedTask);
+const taskTitle = name => db?.tasks.find(task => task.name === name)?.displayName || name;
 const currentLine = () =>
   db?.state?.lines.find((line) => line.name === selectedTask);
 
@@ -185,7 +187,8 @@ function toast(message, error = false) {
   );
 }
 
-function setDirty(value = true) {
+function setDirty(value = true, nameEdit = false) {
+  onlyTaskNameChanged = nameEdit && (!dirty || onlyTaskNameChanged);
   dirty = value;
   $("#dirty-indicator").hidden = !value;
   if (value) {
@@ -299,6 +302,7 @@ function persistDraft() {
       kind: view === "tasks" ? "task" : "agent",
       input: view === "tasks" ? captureTaskInput() : captureAgentInput(),
       base: formBase,
+      ...(view === "tasks" && onlyTaskNameChanged && currentTask() && { renameOnly: true }),
       updatedAt: Date.now(),
     };
     storeDrafts();
@@ -315,6 +319,7 @@ function persistDraft() {
 function completeDraft(record) {
   const input = record.input;
   if (!input.name?.trim()) return false;
+  if (record.renameOnly && input.originalName) return true;
   if (record.kind === "agent")
     return (
       ["read", "edit"].includes(input.access) &&
@@ -346,6 +351,18 @@ function savedTriggerMatches(target, input) {
   return cron === null ? Boolean(target.when.source) && !eventTrigger(target.when) : target.when.cron === cron;
 }
 
+function taskFieldsMatch(target, input) {
+  return (input.workflowId ? target.workflowId === input.workflowId : target.to === input.agent) &&
+    (input.workspaceAccess === undefined || target.workspaceAccess === input.workspaceAccess) &&
+    target.cwd === input.cwd.trim() && target.prompt === input.prompt.trim() &&
+    Boolean(target.resume) === Boolean(input.resume) && savedTriggerMatches(target, input);
+}
+
+function savedTaskForInput(tasks, input) {
+  return input.originalName ? tasks.find(task => task.name === input.originalName)
+    : tasks.find(task => (task.displayName || task.name) === input.name.trim());
+}
+
 function recoverCommittedDrafts() {
   // A close can happen after the main process saves, before its reply reaches this window.
   for (const record of Object.values(drafts)) {
@@ -353,22 +370,14 @@ function recoverCommittedDrafts() {
     const input = record.input;
     const target =
       record.kind === "task"
-        ? db.tasks.find(
-            (task) => task.name === (input.originalName || input.name.trim()),
-          )
+        ? savedTaskForInput(db.tasks, input)
         : db.agents.find((agent) =>
             input.id ? agent.id === input.id : agent.name === input.name.trim(),
           );
     if (!target) continue;
     const matches =
       record.kind === "task"
-        ? target.name === input.name.trim() &&
-          (input.workflowId ? target.workflowId === input.workflowId : target.to === input.agent) &&
-          (input.workspaceAccess === undefined || target.workspaceAccess === input.workspaceAccess) &&
-          target.cwd === input.cwd.trim() &&
-          target.prompt === input.prompt.trim() &&
-          Boolean(target.resume) === Boolean(input.resume) &&
-          savedTriggerMatches(target, input)
+        ? (target.displayName || target.name) === input.name.trim() && (record.renameOnly || taskFieldsMatch(target, input))
         : target.name === input.name.trim() &&
           target.access === input.access &&
           target.timeout === Number(input.timeout) &&
@@ -399,6 +408,7 @@ async function autosaveForm(force = false) {
   if (!record) return false;
   if (!force && !completeDraft(record)) return false;
   const input = record.input;
+  if (!force && record.kind === "task" && $("#task-name")?.dataset.composing) return false;
   const fingerprint = JSON.stringify(drafts[key].input);
   const newTask = record.kind === "task" && !input.originalName;
   if (newTask && currentDraftKey() === key) $("#task-name").readOnly = true;
@@ -409,11 +419,11 @@ async function autosaveForm(force = false) {
       if (input.revision !== latest.revision && JSON.stringify(latest.target) === JSON.stringify(record.base)) input.revision = latest.revision;
       const next = await window.desk.call(
         record.kind === "task" ? "saveTask" : "saveAgent",
-        input,
+        record.renameOnly ? { ...input, renameOnly: true } : input,
       );
       const target =
         record.kind === "task"
-          ? next.tasks.find((task) => task.name === input.name.trim())
+          ? savedTaskForInput(next.tasks, input)
           : next.agents.find(
               (agent) =>
                 agent.id === input.id ||
@@ -436,8 +446,8 @@ async function autosaveForm(force = false) {
         formBase = target;
         if (record.kind === "task") {
           selectedTask = target.name;
-          $("#task-name").readOnly = true;
-          $("#document-title").textContent = target.name;
+          $("#task-name").readOnly = false;
+          $("#document-title").textContent = target.displayName || target.name;
           if (newTask) {
             renderTaskToolbar();
             if ($(".task-panel-heading strong")) $(".task-panel-heading strong").textContent = "编辑任务";
@@ -590,8 +600,8 @@ function renderSidebar() {
       const target = item.key ? `data-draft="${escape(item.key)}"` : `data-task="${escape(item.name)}"`;
       const badge = item.draft ? '<span class="draft-label">草稿</span>' : item.active ? '<span class="tiny-dot"></span>' : "";
       return `<div class="sidebar-task-row ${selected ? "selected" : ""} ${item.completed ? "task-completed" : ""}">
-        <button class="list-item ${selected ? "selected" : ""}" ${target}>${icon("file")}<span class="item-title">${escape(item.name)}</span>${badge}</button>
-        <button type="button" class="sidebar-more" data-task-menu="${escape(item.key || item.name)}" ${item.key ? "data-task-is-draft" : ""} aria-label="${escape(item.name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
+        <button class="list-item ${selected ? "selected" : ""}" ${target}>${icon("file")}<span class="item-title">${escape(item.title)}</span>${badge}</button>
+        <button type="button" class="sidebar-more" data-task-menu="${escape(item.key || item.name)}" ${item.key ? "data-task-is-draft" : ""} aria-label="${escape(item.title)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
       </div>`;
     });
   }
@@ -684,12 +694,12 @@ function taskListEntries(query) {
     const label = line?.paused ? "已暂停" : waiting ? "待确认" : latest?.error ? "失败" : latest ? stateLabel(latest) : "尚未运行";
     const status = line?.paused ? "stopped" : waiting ? "waiting" : latest ? stateClass(latest) : "idle";
     const completed = status === "completed" && !running && !draft && scheduleOf(task).mode === "manual";
-    return { task, label, status, name: task.name, draft, completed, active: running || waiting };
+    return { task, label, status, name: task.name, title: task.displayName || task.name, draft, completed, active: running || waiting };
   });
   for (const [key, record] of Object.entries(drafts)) {
-    if (record.kind === "task" && !db?.tasks.some(task => task.name === record.input.originalName)) entries.push({ key, task: record.input, name: record.input.name || "未命名任务", label: "草稿", status: "idle", draft: true });
+    if (record.kind === "task" && !db?.tasks.some(task => task.name === record.input.originalName)) entries.push({ key, task: record.input, title: record.input.name || "未命名任务", label: "草稿", status: "idle", draft: true });
   }
-  return entries.filter(item => item.name.toLowerCase().includes(query));
+  return entries.filter(item => item.title.toLowerCase().includes(query));
 }
 
 function renderTaskList() {
@@ -701,10 +711,10 @@ function renderTaskList() {
     const status = item.status === "completed" ? icon("check") : escape(item.label);
     return `<div class="task-row ${selected ? "selected" : ""} ${item.completed ? "task-completed" : ""}">
       <button type="button" class="task-open" ${target}>
-        <span class="task-row-copy"><strong>${escape(item.name)}</strong><span>${escape(taskTarget(item.task, db.platform, db.agents))}</span></span>
+        <span class="task-row-copy"><strong>${escape(item.title)}</strong><span>${escape(taskTarget(item.task, db.platform, db.agents))}</span></span>
         <span class="task-row-trailing"><span class="task-row-status ${escape(item.status)}" aria-label="${escape(item.label)}">${status}</span><span>${escape(taskSchedule(item.task))}</span></span>
       </button>
-      <button type="button" class="icon-button task-delete" data-task-delete="${escape(item.key || item.name)}" ${item.key ? "data-task-is-draft" : ""} aria-label="删除任务 ${escape(item.name)}" title="删除任务">${icon("trash")}</button>
+      <button type="button" class="icon-button task-delete" data-task-delete="${escape(item.key || item.name)}" ${item.key ? "data-task-is-draft" : ""} aria-label="删除任务 ${escape(item.title)}" title="删除任务">${icon("trash")}</button>
     </div>`;
   }).join("") || `<div class="task-list-empty"><h2>${query ? "没有匹配的任务" : "还没有任务"}</h2><p>${query ? "试试其他名称。" : "新建任务，选择执行流程和时间。"}</p></div>`;
   if (list._markup === html) return;
@@ -728,14 +738,23 @@ function showTaskMenu(button, point) {
     item.dataset.taskMenu === target && item.hasAttribute("data-task-is-draft") === isDraft);
   openContextMenu({
     anchor, point, label: "任务操作",
-    items: [{ id: "delete", label: "删除", danger: true, action: () => action(() => removeTask(target, isDraft)) }],
+    items: [
+      { id: "rename", label: "重命名", action: async () => {
+        const editing = () => view === "tasks" && taskPanelOpen && (isDraft ? taskDraftKey === target : selectedTask === target);
+        if (!editing()) {
+          if (isDraft) await openDraft(target); else await openTask(target);
+        }
+        if (editing()) { $("#task-name").focus(); $("#task-name").select(); }
+      } },
+      { id: "delete", label: "删除", danger: true, action: () => action(() => removeTask(target, isDraft)) },
+    ],
     onError: error => toast(error.message, true),
   });
 }
 
 async function removeTask(target, isDraft) {
   const draft = isDraft ? drafts[target] : null;
-  const name = isDraft ? draft?.input.name || "未命名任务" : target;
+  const name = isDraft ? draft?.input.name || "未命名任务" : taskTitle(target);
   if (!await confirmAction({
     title: "删除任务", confirmLabel: "删除", danger: true,
     message: isDraft ? `删除草稿「${name}」？` : `删除任务「${name}」？已有运行记录会保留。`,
@@ -787,10 +806,11 @@ function renderTask() {
   formRevision = fields?.revision ?? db.revision;
   formBase = draft?.base ?? task ?? null;
   dirty = Boolean(draft);
-  $("#document-title").textContent = task?.name || "新建任务";
+  onlyTaskNameChanged = Boolean(draft?.renameOnly);
+  $("#document-title").textContent = task?.displayName || task?.name || "新建任务";
   renderTaskToolbar();
   taskPageContent(`<article class="document task-form">
-    <input class="document-title-input" id="task-name" aria-label="任务名称" placeholder="未命名任务" value="${escape(fields?.name ?? task?.name ?? "")}" maxlength="100" ${task ? "readonly" : ""}>
+    <input class="document-title-input" id="task-name" aria-label="任务名称" placeholder="未命名任务" value="${escape(fields?.name ?? task?.displayName ?? task?.name ?? "")}" maxlength="100">
     <div class="metadata">
       <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}<option value="auto">按调度设置选择</option>${(db.platform?.workflows || []).filter(isWorkflowEnabled).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
       <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
@@ -895,10 +915,22 @@ function renderTask() {
       ],
     }),
   });
+  const titleInput = $("#task-name");
+  titleInput.addEventListener("compositionstart", () => { titleInput.dataset.composing = "true"; });
+  titleInput.addEventListener("compositionend", () => {
+    delete titleInput.dataset.composing;
+    setDirty(true, true);
+  });
+  titleInput.onkeydown = event => {
+    if (event.key === "Enter" && !event.isComposing && !titleInput.dataset.composing) {
+      event.preventDefault();
+      action(saveTask);
+    }
+  };
   for (const input of $(".task-form").querySelectorAll("input, select"))
     input.addEventListener("input", () => {
       if (input.id === "task-event-source") $("#task-event-types").value = input.value === feishuSource ? feishuEvent : "";
-      setDirty();
+      setDirty(true, input === titleInput);
       updateSchedule();
       updateAccess();
     });
@@ -923,7 +955,7 @@ function renderTask() {
     toast(`测试事件 #${result.event} 已提交，查看总览了解进度`);
     await refresh();
   });
-  if (dirty) setDirty();
+  if (dirty) setDirty(true, onlyTaskNameChanged);
   else showSaveState("自动保存");
 }
 
@@ -998,7 +1030,7 @@ function renderInbox() {
   $("#document-title").textContent = "待你决定";
   $("#toolbar-actions").innerHTML = "";
   $("#status-left").textContent = `${cards.length} 条待处理`;
-  setPageContent(`<article class="document"><div class="eyebrow">INBOX</div><div class="section-header"><h1>待确认</h1><span class="number">${String(cards.length).padStart(2, "0")}</span></div>${cards.length ? cards.map((card) => `<section class="card-document" data-card="${card.id}"><div class="card-meta"><span>${escape(card.rule || "工作区通知")}</span><span>${escape(date(card.createdAt))}</span><span>#${card.id}</span></div><h2>${escape(card.title)}</h2><div class="card-text">${escape(card.text)}</div>${approvalSession(card) ? `<label class="approval-comment">审核意见（选填）<textarea data-approval-comment maxlength="${approvalCommentLimit}" rows="3"></textarea></label>` : ""}<div class="choice-buttons">${card.options.map((option, index) => `<button class="button ${card.recommend === index ? "primary" : ""}" data-choice="${index}" ${db.state ? "" : "disabled"}>${escape(option)}</button>`).join("")}<button class="button subtle" data-resolve>结束此事项</button></div>${card.kind === "ask" && !approvalSession(card) ? '<form class="card-response"><input name="answer" placeholder="或输入其他回答…" aria-label="其他回答" maxlength="10000"><button class="button" type="submit">发送</button></form>' : ""}</section>`).join("") : `<div class="empty">${icon("check")}<h2>暂时没有需要确认的事</h2><p>智能体需要你决定时，会出现在这里。</p></div>`}</article>`);
+  setPageContent(`<article class="document"><div class="eyebrow">INBOX</div><div class="section-header"><h1>待确认</h1><span class="number">${String(cards.length).padStart(2, "0")}</span></div>${cards.length ? cards.map((card) => `<section class="card-document" data-card="${card.id}"><div class="card-meta"><span>${escape(taskTitle(card.rule) || "工作区通知")}</span><span>${escape(date(card.createdAt))}</span><span>#${card.id}</span></div><h2>${escape(card.title)}</h2><div class="card-text">${escape(card.text)}</div>${approvalSession(card) ? `<label class="approval-comment">审核意见（选填）<textarea data-approval-comment maxlength="${approvalCommentLimit}" rows="3"></textarea></label>` : ""}<div class="choice-buttons">${card.options.map((option, index) => `<button class="button ${card.recommend === index ? "primary" : ""}" data-choice="${index}" ${db.state ? "" : "disabled"}>${escape(option)}</button>`).join("")}<button class="button subtle" data-resolve>结束此事项</button></div>${card.kind === "ask" && !approvalSession(card) ? '<form class="card-response"><input name="answer" placeholder="或输入其他回答…" aria-label="其他回答" maxlength="10000"><button class="button" type="submit">发送</button></form>' : ""}</section>`).join("") : `<div class="empty">${icon("check")}<h2>暂时没有需要确认的事</h2><p>智能体需要你决定时，会出现在这里。</p></div>`}</article>`);
   for (const section of $("#content").querySelectorAll("[data-card]")) {
     const id = Number(section.dataset.card);
     const comment = section.querySelector("[data-approval-comment]");
@@ -1094,7 +1126,7 @@ function renderHistory() {
     setPageContent(`<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => {
       const task = workflowTask(run.id);
       return renderRunRow({
-        id: run.id, name: task?.taskName || run.rule, summary: run.summary || run.error || "等待执行结果",
+        id: run.id, name: taskTitle(task?.taskName || run.rule), summary: run.summary || run.error || "等待执行结果",
         reference: task ? `任务 #${taskOf(task)} · 运行 #${run.id}` : `#${run.id}`, agent: db.agents.find(agent => agent.id === run.agent)?.name || run.agent,
       canDelete: Boolean(db.state) && run.canDelete, datetime: run.createdAt, time: date(run.createdAt), statusLabel: stateLabel(run), statusClass: stateClass(run),
       }, escape, icon);
@@ -1158,7 +1190,7 @@ async function renderRecord() {
   }
   bindHistoryDeletion($("#toolbar-actions"));
   bindRunButtons($("#toolbar-actions"));
-  setPageContent(`<article class="document"><button class="button subtle back-button" id="back-history">${icon("arrow")}运行记录</button><div class="eyebrow">RUN #${id}</div><h1 class="record-title">${escape(task?.taskName || run?.rule || "运行详情")}</h1><div class="record-meta"><span>${escape(run ? stateLabel(run) : "")}</span><span>${escape(date(run?.createdAt))}</span>${task ? `<span>任务 #${taskOf(task)}</span>` : ""}<span>${escape(db.agents.find((agent) => agent.id === run?.agent)?.name || run?.agent || "")}</span></div>
+  setPageContent(`<article class="document"><button class="button subtle back-button" id="back-history">${icon("arrow")}运行记录</button><div class="eyebrow">RUN #${id}</div><h1 class="record-title">${escape(taskTitle(task?.taskName || run?.rule) || "运行详情")}</h1><div class="record-meta"><span>${escape(run ? stateLabel(run) : "")}</span><span>${escape(date(run?.createdAt))}</span>${task ? `<span>任务 #${taskOf(task)}</span>` : ""}<span>${escape(db.agents.find((agent) => agent.id === run?.agent)?.name || run?.agent || "")}</span></div>
     ${task ? '<details class="details-toggle"><summary>继续此任务</summary><form id="continue-task"><label class="approval-comment">补充要求<textarea name="instruction" maxlength="4000" rows="3" required></textarea></label><button class="button primary" type="submit">加入任务</button></form></details>' : ""}
     <div id="record-output" class="markdown"><p class="muted">正在读取…</p></div><details class="details-toggle"><summary>执行详情</summary><pre id="record-timeline" class="timeline"></pre></details></article>`);
   const followup = $("#continue-task");

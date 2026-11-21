@@ -413,7 +413,7 @@ try {
   await page.locator("#save-task").click();
   await page.waitForFunction(
     () =>
-      document.querySelector("#task-name")?.readOnly &&
+      document.querySelector("#delete-task") && !document.querySelector("#task-name").readOnly &&
       document.querySelector("#task-name")?.value === "界面验收" &&
       document.querySelector("#dirty-indicator")?.hidden,
   );
@@ -493,6 +493,25 @@ try {
   await page.waitForFunction(() =>
     document.querySelector("#pause-task")?.textContent.includes("恢复"),
   );
+  await page.locator('[data-task-menu="界面验收"]').click();
+  await page.getByRole("menuitem", { name: "重命名" }).click();
+  assert(await page.locator("#task-name").evaluate(input => input === document.activeElement && input.selectionStart === 0 && input.selectionEnd === input.value.length));
+  const titleField = page.locator("#task-name");
+  const ime = await page.context().newCDPSession(page);
+  await ime.send("Input.imeSetComposition", { text: "文", selectionStart: 1, selectionEnd: 1 });
+  assert.equal(await titleField.inputValue(), "文");
+  await page.waitForTimeout(1100);
+  assert.equal(JSON.parse(await readFile(ruleFile)).rules.find(rule => rule.name === "界面验收").displayName, undefined);
+  await ime.send("Input.insertText", { text: "文献检索任务" });
+  await ime.detach();
+  await titleField.press("Enter");
+  await page.getByRole("button", { name: "文献检索任务的更多操作" }).waitFor();
+  await page.locator("#task-name").fill("研究文献验收");
+  await page.locator("#save-task").click();
+  await page.getByRole("button", { name: "研究文献验收的更多操作" }).waitFor();
+  assert.equal(await page.locator('[data-edit-task="界面验收"] strong').innerText(), "研究文献验收");
+  assert((await page.locator("#task-activity").innerText()).includes("摘要已生成"));
+  assert((await page.locator("#pause-task").innerText()).includes("恢复"));
   await page.locator("#pause-task").click();
   await page.waitForFunction(() =>
     document.querySelector("#pause-task")?.textContent.includes("暂停"),
@@ -525,6 +544,7 @@ try {
   assert((await page.locator('[data-run="2"] .history-card-meta').innerText()).includes("DeepSeek Harness"));
   await page.screenshot({ path: "artifacts/history-cards.png" });
   await page.locator('[data-run="3"]').click();
+  await page.getByRole("heading", { name: "研究文献验收", exact: true }).waitFor();
   await page.waitForFunction(() =>
     document.querySelector("#record-output")?.textContent.includes("整理结果"),
   );
@@ -1207,6 +1227,7 @@ try {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.waitForSelector("#task-name");
   assert.equal(await page.locator("#task-name").inputValue(), "重启草稿");
+  assert(await page.getByRole("button", { name: "研究文献验收的更多操作" }).isVisible());
   assert(
     (await page.locator(".cm-content").innerText()).includes("关闭后仍要恢复"),
   );
@@ -1447,7 +1468,7 @@ try {
   assert((await page.locator(".cm-content").innerText()).includes("关闭自动保存后的任务内容"));
   await page.locator("#save-task").click();
   await waitForRule(rules => rules.some(rule => rule.name === "手动保存验收"));
-  await page.waitForFunction(() => document.querySelector("#task-name")?.readOnly && document.querySelector("#dirty-indicator")?.hidden);
+  await page.waitForFunction(() => document.querySelector("#delete-task") && !document.querySelector("#task-name").readOnly && document.querySelector("#dirty-indicator")?.hidden);
   assert.equal(await page.locator("#save-state").isVisible(), false);
   assert(!(await page.locator(".editor-foot").innerText()).includes("自动保存"));
   assert.equal(await page.locator("#run-task").evaluate(element => getComputedStyle(element).backgroundColor), "rgb(56, 60, 54)");
@@ -2218,7 +2239,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator("#save-task").click();
   await page.waitForFunction(
     () =>
-      document.querySelector("#task-name")?.readOnly &&
+      document.querySelector("#delete-task") && !document.querySelector("#task-name").readOnly &&
       document.querySelector("#dirty-indicator")?.hidden,
   );
   assert(

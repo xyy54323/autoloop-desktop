@@ -52,6 +52,11 @@ const coreArchive = path.join(stage, "core.tar");
 await run(git, ["archive", "--format=tar", `--output=${coreArchive}`, externalCore ? coreCommit : "HEAD:core",
   "bin", "cli", "host", "kernel", "plugins", "protocol", "worker", "package.json", "LICENSE"], externalCore || root);
 await run("tar.exe", ["-xf", coreArchive, "-C", coreOut]);
+// An external upstream checkout also needs the desktop rule schema.
+if (externalCore) {
+  for (const file of ["kernel/rules.ts", "protocol/rules.ts"])
+    await copyFile(path.join(root, "core", file), path.join(coreOut, file));
+}
 await writeFile(path.join(coreOut, "autoloop-commit.txt"), coreCommit);
 
 const pythonFiles = (await readdir(python)).filter(name =>

@@ -18,6 +18,8 @@ type When = EventFilter | { cron: string };
 type RuleWords = { skill?: string; prompt?: string };
 /** A session's name for clients that take it from the first line: {subject} and {id} filled in by the worker. */
 type RuleOptions = RuleWords & {
+  /** Editable desktop task name. The name used by the scheduler stays stable. */
+  displayName?: string;
   title?: string;
   parallel?: number;
   maxActive?: number;

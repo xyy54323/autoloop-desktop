@@ -69,6 +69,14 @@ try {
   console.log("PASS draft test uses native approval/resume without enabling or publishing the workflow");
   const current = await desk.configuration();
   await desk.saveTask({ revision: current.revision, name: "人工分配验收", agent: Object.keys(current.rules.agents)[0], cwd: home, prompt: "请先选择流程", workflowId: "auto", schedule: "manual" });
+  await desk.taskAction({ name: "人工分配验收", action: "pause" });
+  const pausedTask = await desk.snapshot();
+  const pausedLine = pausedTask.state.lines.find(line => line.name === "人工分配验收");
+  assert(pausedLine.paused);
+  const renamedTask = await desk.saveTask({ revision: pausedTask.revision, originalName: "人工分配验收", name: "改名后的分配任务", renameOnly: true });
+  assert.equal(renamedTask.tasks.find(task => task.name === pausedLine.name).displayName, "改名后的分配任务");
+  assert.deepEqual(renamedTask.state.lines.find(line => line.name === pausedLine.name).paused, pausedLine.paused);
+  await desk.taskAction({ name: pausedLine.name, action: "resume" });
   await desk.taskAction({ name: "人工分配验收", action: "run" });
   const routed = await until(() => desk.snapshot(), value => value.state?.cards.some(card => card.title === "选择工作流"), "原生人工分配卡片");
   const routeCard = routed.state.cards.find(card => card.title === "选择工作流");
