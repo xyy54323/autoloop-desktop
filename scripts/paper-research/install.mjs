@@ -6,7 +6,7 @@ import { createWorkflow } from "../../shared/workflows.mjs";
 import { isWorkflowEnabled } from "../../shared/workflow-status.mjs";
 import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
 import { contributionField, paperAnalysisId, upgradePublishedAnalysis } from "../paper-analysis/install.mjs";
-import { upgradePublishedPaperDownload } from "../paper-download/install.mjs";
+import { installPaperTool, installZoteroTool, upgradePublishedPaperDownload } from "../paper-download/install.mjs";
 import { relocatePaperTools } from "./relocate-tools.mjs";
 
 const workflowId = "01340839-295d-4e72-a0a9-04e49cb2caaf";
@@ -116,6 +116,39 @@ function withReportExport(workflow, defaultWorkspace) {
   return flow;
 }
 
+async function installPaperExportTools(desk) {
+  const [exporter, download, translation] = await Promise.all([
+    installPaperTool(desk, new URL("./export.py", import.meta.url), "paper_research_export", "py"),
+    installZoteroTool(desk),
+    installPaperTool(desk, new URL("../paper-translate/workflow.py", import.meta.url), "paper_translate", "py"),
+  ]);
+  return { exporter, download, translation };
+}
+
+function withPaperFiles(workflow, workspace, { exporter, download, translation }) {
+  if (workflow.nodes.some(n => n.id === "export_papers")) return workflow;
+  const flow = structuredClone(workflow);
+  const next = flow.edges.find(e => e.source === "process_papers" && ["extract", "check_papers"].includes(e.target));
+  const target = flow.nodes.find(n => n.id === next?.target);
+  const report = flow.nodes.find(n => n.id === "export_report");
+  if (!target || !report) throw new Error("文献研究的论文处理或报告节点已自定义，请核对后更新。");
+  const script = `from runpy import run_path\nrecipe = run_path(${JSON.stringify(exporter)})`;
+  const args = [workspace, download, translation].map(value => JSON.stringify(value)).join(", ");
+  const pdf = { id: "export_papers", name: "保存论文到工作区", type: "python", x: target.x, y: target.y,
+    code: `${script}\nreturn recipe["export_papers"](state, context, ${args})` };
+  for (const position of [...flow.nodes, ...Object.values(flow.positions || {})])
+    if (position.x >= pdf.x) position.x += 244;
+  flow.nodes.splice(flow.nodes.indexOf(target), 0, pdf);
+  flow.edges[flow.edges.indexOf(next)] = { id: "process_papers-export_papers", source: "process_papers", target: pdf.id, autoRoute: true };
+  flow.edges.push({ id: pdf.id + "-" + target.id, source: pdf.id, target: target.id, autoRoute: true });
+  flow.fields.push(
+    { name: "paper_files", type: "list", default: [], reducer: "replace", description: "已保存到工作区的论文 PDF 清单" },
+    { name: "paper_file_issues", type: "list", default: [], reducer: "replace", description: "论文附件导出情况" },
+  );
+  report.code = `${script}\nreturn recipe["export_report"](state, context, ${JSON.stringify(workspace)})`;
+  return flow;
+}
+
 function matchesPublished(entry) {
   const { publishedAt, ...active } = entry.published || {};
   // Compare against the parent's own pins, including when a new child output still needs mapping.
@@ -138,12 +171,14 @@ export async function upgradeInstalledPaperResearch(desk) {
   if (!analysis?.draft.nodes.some(n => n.id === "synthesize")) return;
   if (![analysis, parent].filter(Boolean).every(matchesPublished)) return;
   const workspace = path.join(desk.home, "desk", "paper-analysis-workspace");
-  const workflow = parent && withContributionOutput(withReportExport(parent.draft, workspace), analysis.id);
+  let workflow = parent && withContributionOutput(withReportExport(parent.draft, workspace), analysis.id);
+  if (workflow && !workflow.nodes.some(n => n.id === "export_papers"))
+    workflow = withPaperFiles(workflow, workspace, await installPaperExportTools(desk));
   settings = await upgradePublishedAnalysis(desk, settings);
   if (parent && workflow !== parent.draft) await desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
 }
 
-export async function installPaperResearch(desk) {
+export async function installPaperResearch(desk, { pdfTools } = {}) {
   let settings = await desk.platform.read();
   const priorAnalysis = settings.workflows.find(w => w.id === paperAnalysisId);
   if (priorAnalysis?.draft.nodes.some(n => n.id === "synthesize"))
@@ -165,13 +200,16 @@ export async function installPaperResearch(desk) {
     const analysis = settings.workflows.find(item => item.id === paperAnalysisId);
     if (!isWorkflowEnabled(processing) || !isWorkflowEnabled(analysis))
       throw new Error("请先发布并启用论文处理与论文提取工作流。");
-    const workflow = paperResearchWorkflow(processing.published, analysis.published, workspace);
+    const draft = paperResearchWorkflow(processing.published, analysis.published, workspace);
+    const workflow = withPaperFiles(draft, workspace, pdfTools || await installPaperExportTools(desk));
     settings = await desk.saveWorkflow({ workflow, revision: settings.revision, publish: true });
     entry = settings.workflows.find(item => item.id === workflowId);
   } else {
     const analysis = settings.workflows.find(w => w.id === paperAnalysisId)?.published;
     const exported = withReportExport(entry.draft, workspace);
-    const workflow = analysis?.modulePorts?.outputs?.includes("existing_contributions") ? withContributionOutput(exported, analysis.id) : exported;
+    let workflow = analysis?.modulePorts?.outputs?.includes("existing_contributions") ? withContributionOutput(exported, analysis.id) : exported;
+    if (!workflow.nodes.some(n => n.id === "export_papers"))
+      workflow = withPaperFiles(workflow, workspace, pdfTools || await installPaperExportTools(desk));
     settings = await updatePublished(desk, settings, entry, workflow);
   }
   if (processing?.folderId && !entry.folderId) await desk.organizeWorkflows({

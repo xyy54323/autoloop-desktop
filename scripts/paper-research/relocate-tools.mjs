@@ -16,7 +16,7 @@ export async function relocatePaperTools(workflow, directory) {
         let source;
         try { source = JSON.parse(literal); } catch { continue; }
         const normalized = source.replaceAll("\\", "/");
-        const match = normalized.match(/\/desk\/workflow-tools\/(paper_(?:download|translate|translate_segment|analysis)_([0-9a-f]{16})\.(?:py|mjs))$/);
+        const match = normalized.match(/\/desk\/workflow-tools\/(paper_(?:download|translate|translate_segment|analysis|research_export)_([0-9a-f]{16})\.(?:py|mjs))$/);
         if (!match || !path.isAbsolute(source)) continue;
         const destination = path.join(directory, match[1]);
         if (path.relative(source, destination) === "" || replacements.has(literal)) continue;

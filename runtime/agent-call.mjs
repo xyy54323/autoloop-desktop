@@ -49,6 +49,9 @@ export async function executeAgent(job) {
   const baseline = previous?.baseline;
   const turn = { prompt: job.prompt, session: randomUUID(), resume: previous?.session || null, cwd: job.cwd, folder: job.cwd, contextFile: "", access: agent.access || "read", program: "__external_agent__", ...(agent.model && { model: agent.model }) };
   const native = adapter.command(turn);
+  // Codex accepts "-" in place of its final prompt argument for both exec and exec resume.
+  const stdinPrompt = agent.id === "codex" ? native.pop() : undefined;
+  if (stdinPrompt !== undefined) native.push("-");
   const args = [...agent.launch.args, ...native.slice(1)];
   const environment = { ...process.env }; delete environment.ELECTRON_RUN_AS_NODE;
   Object.assign(environment, agent.launch.env || {});
@@ -63,9 +66,11 @@ export async function executeAgent(job) {
       args.splice(agent.launch.args.length + 1, 0, "--patch", patch);
     }
     return await new Promise((resolve, reject) => {
-      const child = spawn(agent.launch.executable, args, { cwd: job.cwd, env: environment, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      const child = spawn(agent.launch.executable, args, {
+        cwd: job.cwd, env: environment, stdio: [stdinPrompt === undefined ? "ignore" : "pipe", "pipe", "pipe"], windowsHide: true,
+      });
       child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
-      let stdout = "", stderr = "", reading = {}, pending = Promise.resolve(), timedOut = false, cacheError;
+      let stdout = "", stderr = "", reading = {}, pending = Promise.resolve(), timedOut = false, cacheError, inputError;
       const timer = setTimeout(() => {
         timedOut = true;
         if (process.platform === "win32") execFile(path.join(process.env.SystemRoot || "C:/Windows", "System32/taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
@@ -92,6 +97,7 @@ export async function executeAgent(job) {
           if (timedOut) throw new Error("Agent 执行超时");
           const result = { ...reading, ...adapter.read(stdout, code, stderr) };
           if (result.error || code !== 0 || !result.text?.trim()) throw new Error(result.error || stderr.slice(-3000) || `Agent 退出码 ${code}`);
+          if (inputError) throw inputError;
           const response = { text: result.text, session: result.session, usage: { ...(result.sessionUsage || {}), ...(result.usage || {}) } };
           const cost = result.sessionUsage?.cost;
           if (typeof cost === "number" && typeof baseline?.cost === "number" && baseline.session === result.session) {
@@ -102,6 +108,10 @@ export async function executeAgent(job) {
           resolve(response);
         } catch (error) { reject(error); }
       });
+      if (child.stdin) {
+        child.stdin.on("error", error => { inputError = error; });
+        child.stdin.end(stdinPrompt, "utf8");
+      }
     });
   } finally { if (modelDirectory) await rm(modelDirectory, { recursive: true, force: true }); }
 }

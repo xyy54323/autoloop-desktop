@@ -84,7 +84,11 @@ def attachment_path(zotero, paper, attachments, translations):
         raise ValueError("没有原文 PDF，请先下载附件。")
     if len(originals) > 1:
         raise ValueError("有多份原文 PDF，请用要翻译的 PDF 附件链接。")
-    _, location = zotero.request(f"users/0/items/{originals[0]['key']}/file/view/url")
+    return local_pdf_path(zotero, originals[0]["key"])
+
+
+def local_pdf_path(zotero, key):
+    _, location = zotero.request(f"users/0/items/{key}/file/view/url")
     url = urlsplit(location.decode("utf-8").strip())
     if url.scheme != "file" or url.netloc:
         raise ValueError("此附件还未下载到本机。")

@@ -417,6 +417,32 @@ test("literature research exports project contributions even when the download l
   await mkdir(analysis.cwd);
   const projectDir = path.join(f.home, "研究项目");
   await mkdir(projectDir);
+  const zoteroFixture = path.join(f.home, "zotero-fixture.py");
+  const papers = { TEST1234: "%PDF-1.4\noriginal", CHINESE1: "%PDF-1.4\nChinese", BILING01: "%PDF-1.4\nbilingual" };
+  for (const [key, content] of Object.entries(papers)) await writeFile(path.join(f.home, key + ".pdf"), content);
+  await writeFile(zoteroFixture, `from pathlib import Path
+TRANSLATIONS = {"mono": "中文版", "dual": "中英对照版"}
+def normalized_doi(value):
+    return ""
+class Zotero:
+    def __init__(self, folder):
+        self.folder = folder
+    def get(self, endpoint):
+        if endpoint == "items/TEST1234":
+            return {"key": "TEST1234", "data":{"itemType":"attachment","parentItem":"PAPER001","contentType":"application/pdf"}}
+        if endpoint == "items/PAPER001":
+            return {"key":"PAPER001", "data":{"itemType":"journalArticle","title":"嵌入式研究 [样例]"}}
+        assert endpoint == "items/PAPER001/children"
+        return [{"key":key, "data":{"title":title,"contentType":"application/pdf"}}
+                for key,title in [("TEST1234","全文 PDF"),("CHINESE1","中文版"),("BILING01","中英对照版")]]
+    def request(self, endpoint):
+        return {}, (self.folder / (endpoint.split("/")[3] + ".pdf")).as_uri().encode("utf8")
+`);
+  const pdfTools = {
+    exporter: path.resolve(import.meta.dirname, "../scripts/paper-research/export.py"),
+    download: zoteroFixture,
+    translation: path.resolve(import.meta.dirname, "../scripts/paper-translate/workflow.py"),
+  };
   analysis.modulePorts = { inputs: ["input", "zotero_refs", "downloaded_refs"], outputs: ["output", "research_summary", "paper_analysis", "innovations"] };
   analysis.fields.push(field("zotero_refs", ""), field("downloaded_refs", []), field("research_summary", ""),
     field("paper_analysis", []), field("innovations", []));
@@ -428,7 +454,7 @@ test("literature research exports project contributions even when the download l
     ...(draft === process && { folderId: folder.id }),
   });
   await f.save();
-  const installed = await installPaperResearch(desk);
+  const installed = await installPaperResearch(desk, { pdfTools });
   const entry = (await desk.platform.read()).workflows.find(w => w.id === installed.id);
   assert.equal(entry.folderId, folder.id);
   assert.equal(entry.enabled, true);
@@ -458,7 +484,17 @@ test("literature research exports project contributions even when the download l
       assert(steps.some(e => e.node === "extract"));
       assert.deepEqual(run.state.innovations, []);
     } else {
-      assert.equal(out.text, "提取报告");
+      assert.match(out.text, /^提取报告\n\n## 本轮论文文件/);
+      const paper = run.state.paper_files[0];
+      assert.equal(paper.title, "嵌入式研究 [样例]");
+      assert.deepEqual(run.state.paper_file_issues, []);
+      assert(steps.findIndex(e => e.node === "export_papers") < steps.findIndex(e => e.node === "extract"));
+      for (const [index, label] of ["原文", "中文版", "中英对照版"].entries()) {
+        const file = paper.files[index];
+        assert.deepEqual(file, { label, path: `论文/PAPER001/${label}.pdf` });
+        assert.equal(await readFile(path.join(path.dirname(run.state.report_path), file.path), "utf8"), Object.values(papers)[index]);
+        assert(out.text.includes(`[${label}](${encodeURI(file.path)})`));
+      }
       assert.deepEqual(run.state.paper_analysis, ["zotero://select/library/items/TEST1234"]);
       assert.deepEqual(run.state.innovations, ["实验假设"]);
       const input = steps.find(e => e.node === "process_papers/process").input;
@@ -526,6 +562,26 @@ test("external CLI adapter preserves permissions, reuses completed output and co
   await writeFile(cmd, '@"%~dp0\\fake-harness.mjs" %*');
   assert.equal(resolveLaunch(cmd, process.execPath).args[0], path.join(f.home, "fake-harness.mjs"));
   await assert.rejects(() => executeAgent({ ...job, agent: { ...f.agent, enabled: false } }), /未接入/);
+});
+test("Codex receives a long workflow prompt byte-for-byte on stdin for new and resumed turns", async t => {
+  const f = await fixture(t);
+  const fake = path.join(f.home, "fake-codex.mjs");
+  await writeFile(fake, `import { createHash } from "node:crypto";
+    if(process.argv.at(-1) !== "-") process.exit(2);
+    const hash = createHash("sha256");
+    for await(const block of process.stdin) hash.update(block);
+    const text = JSON.stringify({digest:hash.digest("hex"),resume:process.argv.includes("resume")});
+    console.log(JSON.stringify({type:"thread.started",thread_id:"5a8079bf-d24e-4c6a-93b8-df9667bf0955"}));
+    console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text}}));
+    console.log(JSON.stringify({type:"turn.completed"}));`);
+  const prompt = "86 篇候选，保留全文摘要。\n".repeat(6000);
+  const job = { core, cwd: f.home, prompt, cacheFile: path.join(f.home, "long-codex.json"),
+    agent: { ...f.agent, id: "codex", launch: { executable: process.execPath, args: [fake] } } };
+  const adapter = (await import(pathToFileURL(path.join(core, "plugins/codex/agent.ts")).href)).default;
+  const digest = createHash("sha256").update(adapter.command({ prompt, access: "read", program: "codex" }).at(-1)).digest("hex");
+  assert.deepEqual(JSON.parse((await executeAgent(job)).text), { digest, resume: false });
+  await writeFile(job.cacheFile, JSON.stringify({ session: "5a8079bf-d24e-4c6a-93b8-df9667bf0955" }));
+  assert.deepEqual(JSON.parse((await executeAgent(job)).text), { digest, resume: true });
 });
 test("real LangGraph runs generated Python and checkpoints the result", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
