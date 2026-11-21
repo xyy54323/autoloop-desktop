@@ -293,23 +293,33 @@ def contributions(state, context, agent, prompt, default_cwd):
     return result(items, "" if items else "本轮未找到可用项目文件及原文片段核对的已实现贡献。")
 
 
-def synthesize(state, context, agent, prompt):
-    evidence_ids = {claim["id"] for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])}
+def literature_limitations(state):
+    return [claim for paper in state["paper_analysis"] for claim in paper.get("unsolved", [])
+            if claim["kind"] in ("作者局限", "实验未覆盖")]
+
+
+def synthesize(state, context, agent, prompt, literature_only=False):
+    evidence = (literature_limitations(state) if literature_only else
+                [claim for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])])
+    evidence_ids = {claim["id"] for claim in evidence}
     if not evidence_ids:
         return {"innovations": []}
     update = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis", "existing_contributions"])
     raw_ideas = decoded_object(update.pop("paper_draft")).get("ideas")
     ideas = []
+    known_project = not state["existing_contributions"].get("note", "").startswith("只提供了研究方向")
+    fields = ("title", "proposal") if literature_only else ("title", "project_problem", "gap", "proposal", "experiment")
     for raw in raw_ideas if isinstance(raw_ideas, list) else []:
         if not isinstance(raw, dict) or not isinstance(raw.get("evidence_ids"), list) or raw.get("project_status") == "implemented":
             continue
         cited = list(dict.fromkeys(key for key in raw["evidence_ids"] if isinstance(key, str) and key in evidence_ids))
-        idea = {key: summarize_text(raw.get(key)) for key in ("title", "project_problem", "gap", "proposal", "experiment")}
+        idea = {key: summarize_text(raw.get(key)) for key in fields}
         if cited and all(idea.values()):
             difference = summarize_text(raw.get("project_difference"))
             source = project_source(Path(context.request["cwd"]).resolve(), raw.get("project_source"))
-            known_project = not state["existing_contributions"].get("note", "").startswith("只提供了研究方向")
             confirmed = known_project and raw.get("project_status") == "unimplemented" and difference and source
+            if literature_only and known_project and not confirmed:
+                continue
             terms = raw.get("search_terms")
             terms = dict.fromkeys(term.strip().lower() for term in terms if isinstance(term, str) and
                                   re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 \-]{9,119}", term.strip())) if isinstance(terms, list) else {}
@@ -420,6 +430,34 @@ def markdown_cell(value):
 
 def paper_link(paper):
     return paper.get("link") or f"zotero://select/library/items/{paper['key']}"
+
+
+def brief_markdown(text, limit):
+    text = summarize_text(text, limit + 1)
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return re.sub(r"([\\`*_\[\]<>&!~])", r"\\\1", text)
+
+
+def literature_report(state):
+    limitations = list(dict.fromkeys(claim["claim"] for claim in literature_limitations(state)))[:5]
+    contributions = [f"{brief_markdown(item['title'], 24)}（项目已实现）。{brief_markdown(item['implementation'], 45)}，"
+                     f"与对照论文的差异是{brief_markdown(item['difference'], 45)}。"
+                     for item in state["existing_contributions"].get("items", [])
+                     if item["comparison"] == "different" and item["closest"]][:2]
+    proposals = [f"{brief_markdown(idea['title'], 24)}。{brief_markdown(idea['proposal'], 80)}"
+                 for idea in state["innovations"] if idea["status"] != "已有等价方案"]
+    innovations = list(dict.fromkeys([*contributions, *proposals]))
+    if not limitations and not innovations:
+        return {"output": "本轮没有足够的论文原文证据确认现有研究的不足或创新点。"}
+    return {"output": "\n".join([
+        "## 现有研究的不足", "",
+        *([f"- 不足{i}：{brief_markdown(claim, 80)}" for i, claim in enumerate(limitations, 1)]
+          or ["- 本轮未核实到明确的文献不足。"]),
+        "", "## 可挖掘的创新点", "",
+        *([f"- 创新点{i}：{item}" for i, item in enumerate(innovations, 1)]
+          or ["- 本轮未核实到有文献依据的创新点。"]),
+    ])}
 
 
 def report(state):

@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DeskService } from "../backend/service.mjs";
+import { markdownResultPosts } from "../backend/feishu-cards.mjs";
+import { taskRunResult } from "../backend/feishu-run-results.mjs";
 import { createWorkflow, generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs";
 import { installPaperAnalysis, paperAnalysisWorkflow } from "../scripts/paper-analysis/install.mjs";
 import { paperProcessingWorkflow, publishPaperProcessingReferences } from "../scripts/paper-processing/install.mjs";
@@ -265,6 +267,7 @@ test("published literature research downloads, translates and analyzes local PDF
   const neutral = path.join(home, "desk", "paper-analysis-workspace");
   await mkdir(workspace);
   await mkdir(neutral, { recursive: true });
+  await writeFile(path.join(workspace, "prototype.txt"), "Uses isolated device sessions\n");
   const desk = new DeskService({ home, python });
   await writeFile(desk.platform.file, JSON.stringify({ version: 1, agents: [agent, { ...agent, id: "dsh" }], workflows: [] }));
   const download = paperWorkflow("codex", path.join(root, "scripts/paper-download/workflow.py"));
@@ -288,7 +291,7 @@ test("published literature research downloads, translates and analyzes local PDF
   assert.equal((await desk.platform.read()).revision, settings.revision);
 
   const pdf = path.join(home, "sample.pdf");
-  const quote = "We measure precision on a held-out test collection.";
+  const quote = "We measure precision only on a single held-out test collection.";
   await exec(pdfPython, ["-B", "-c", `from pypdf import PdfWriter
 from pypdf.generic import NameObject, DictionaryObject, DecodedStreamObject
 import sys
@@ -309,6 +312,7 @@ w.write(sys.argv[1])`, pdf]);
 from pathlib import Path
 import workflow_runtime as runtime
 raw = Path(sys.argv[2]).read_bytes()
+mode = sys.argv[3]
 real = runpy.run_path
 def denied(*args):
     raise AssertionError("Zotero was called")
@@ -319,6 +323,9 @@ def recipes(file):
         tool["Zotero"] = denied
         papers = [{"id":"W1234", "title":"Open embedded lab", "doi":"10.1234/example", "pdf_url":"https://example.org/paper.pdf"},
                   {"id":"W5678", "title":"Unavailable paper", "doi":"10.1234/missing", "pdf_url":""}]
+        if mode == "empty":
+            papers = []
+        tool["search"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False}
         tool["search_workspace_papers"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False,"search_note":""}
         def open_pdf(paper, deadline, inspect):
             if not paper["pdf_url"]:
@@ -347,12 +354,38 @@ class Fixture(runtime.WorkflowContext):
         if step == "screen":
             return {output:'["W1234","W5678"]'}
         if step == "focus":
-            return {output:"项目需要测试远程实验。"}
+            assert "禁止评价本项目的不足" in prompt
+            return {output:"研究方向是远程实验。"}
         if step == "analyze":
             assert state["paper"]["link"].endswith(".pdf")
             claim = {"page":1,"claim":"使用留出测试集","quote":"${quote}"}
-            return {output:json.dumps({"research_method":[claim]})}
-        return {output:'{"items":[],"ideas":[]}'}
+            limits = [{**claim,"claim":"缺少跨测试集验证","kind":"实验未覆盖"}]
+            if mode == "inconclusive":
+                limits[0]["quote"] = "Quote absent from the full text"
+            return {output:json.dumps({"research_method":[claim],"unsolved":[*limits,
+                {**claim,"claim":"模型推断的不足","kind":"分析推断"}]})}
+        source = {"path":"prototype.txt","line":1,"quote":"Uses isolated device sessions"}
+        if step == "contributions":
+            assert "禁止评价项目不足" in prompt
+            items = [{"title":"会话级隔离","implementation":"按设备会话隔离实验", "source":source,
+                      "closest_evidence_id":"P1.unsolved.1" if mode == "supported" else "P9.invented",
+                      "comparison":"different","difference":"验证单位落实到独立设备会话","missing":"项目整改建议"}]
+            return {output:json.dumps({"items":items})}
+        if step == "synthesize":
+            assert mode == "supported"
+            idea = {"title":"跨环境对照","proposal":"在独立设备会话间对照同一机制的迁移效果。",
+                    "evidence_ids":["P1.unsolved.1"],"project_status":"unimplemented",
+                    "project_difference":"现有代码按会话隔离", "project_source":source,
+                    "search_terms":["remote embedded labs", "isolated experiment sessions"]}
+            return {output:json.dumps({"ideas":[
+                {**idea,"title":"只援引研究方法","evidence_ids":["P1.research_method.1"]},
+                {**idea,"title":"项目依据无效","project_source":{**source,"line":2}},
+                idea, {**idea,"title":"已有同类方案"},
+            ]})}
+        if step == "verify":
+            checks = [{"work_id":"W1234","comparison":"equivalent","difference":"机制相同","page":1,"quote":"${quote}"}]
+            return {output:json.dumps({"checks":checks if state["innovation"]["title"] == "已有同类方案" else []})}
+        raise AssertionError(step)
 runtime.WorkflowContext = Fixture
 request = json.loads(Path(sys.argv[1]).read_text(encoding="utf8"))
 scope = {}
@@ -362,10 +395,13 @@ initial["input"] = "remote embedded labs"
 final = scope["build_graph"](Fixture(request),None).invoke(initial,{"recursion_limit":500})
 print(json.dumps(final,ensure_ascii=False))
 `);
-  const { stdout } = await exec(python, ["-B", runner, request, pdf], {
-    timeout: 45000, maxBuffer: 4_000_000, env: { ...process.env, PYTHONPATH: path.join(root, "runtime"), PYTHONIOENCODING: "utf-8" },
-  });
-  const state = JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
+  const run = async mode => {
+    const { stdout } = await exec(python, ["-B", runner, request, pdf, mode], {
+      timeout: 45000, maxBuffer: 4_000_000, env: { ...process.env, PYTHONPATH: path.join(root, "runtime"), PYTHONIOENCODING: "utf-8" },
+    });
+    return JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
+  };
+  const state = await run("supported");
   const folder = path.join(workspace, "文献研究", "workspace-fixture");
   assert.equal(state.report_path, path.join(folder, "研究报告.md"));
   assert.deepEqual(state.downloaded_refs, [path.join(folder, "论文", "W1234", "原文.pdf")]);
@@ -373,8 +409,22 @@ print(json.dumps(final,ensure_ascii=False))
   const content = await readFile(pdf);
   for (const label of ["原文", "中文版", "中英对照版"])
     assert.deepEqual(await readFile(path.join(folder, "论文", "W1234", label + ".pdf")), content);
-  assert.match(state.output, /缺少开放 PDF/);
-  assert.match(state.output, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
-  assert.match(state.output, /\[原文\]\(/);
-  assert.doesNotMatch(state.output, /zotero:\/\//i);
+  assert.match(state.processing_summary, /缺少开放 PDF/);
+  assert.match(state.processing_summary, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
+  assert.equal(state.innovations.find(idea => idea.title === "已有同类方案").status, "已有等价方案");
+  const expected = ["## 现有研究的不足", "", "- 不足1：缺少跨测试集验证", "", "## 可挖掘的创新点", "",
+    "- 创新点1：会话级隔离（项目已实现）。按设备会话隔离实验，与对照论文的差异是验证单位落实到独立设备会话。",
+    "- 创新点2：跨环境对照。在独立设备会话间对照同一机制的迁移效果。"].join("\n");
+  assert.equal(state.output, expected);
+  assert.equal(await readFile(state.report_path, "utf8"), expected + "\n");
+  const { summary } = taskRunResult({ state: "done", summary: "" }, { state: "done", summary: state.output });
+  const [message] = markdownResultPosts(summary, 1);
+  assert.equal(message.post.zh_cn.content[0][0].text, expected);
+
+  for (const mode of ["inconclusive", "empty"]) {
+    const result = await run(mode);
+    assert.equal(result.output, "本轮没有足够的论文原文证据确认现有研究的不足或创新点。");
+    assert.equal((await readFile(result.report_path, "utf8")).trim(), result.output);
+    assert.equal(result.downloaded_refs.length, mode === "empty" ? 0 : 1);
+  }
 });

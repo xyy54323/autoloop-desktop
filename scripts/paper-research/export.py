@@ -348,10 +348,10 @@ def markdown_text(text):
     return re.sub(r"([\\`*_\[\]<>])", r"\\\1", " ".join(text.split()))
 
 
-def export_report(state, context, default_workspace):
+def export_report(state, context, default_workspace, include_details=True):
     folder = output_folder(context, default_workspace)
     text = state["output"].rstrip()
-    if state["paper_files"] or state["paper_file_issues"]:
+    if include_details and (state["paper_files"] or state["paper_file_issues"]):
         lines = ["## 本轮论文文件"]
         for paper in state["paper_files"]:
             links = "、".join(f"[{file['label']}]({quote(file['path'])})" for file in paper["files"])
@@ -360,7 +360,7 @@ def export_report(state, context, default_workspace):
             lines.extend(["", "附件导出情况", *[f"- {markdown_text(issue)}" for issue in state["paper_file_issues"]]])
         text = "\n\n".join(filter(None, [text, "\n".join(lines)]))
     processing = state.get("processing_summary", "").strip()
-    if processing and processing not in text and state.get("downloaded_refs"):
+    if include_details and processing and processing not in text and state.get("downloaded_refs"):
         text = "\n\n".join(filter(None, [text, "## 检索、下载和翻译记录\n\n" + processing]))
     report = folder / "研究报告.md"
     write_atomic(report, lambda dest: dest.write((text + "\n").encode("utf-8")))
