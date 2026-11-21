@@ -286,7 +286,10 @@ test("published literature research downloads, translates and analyzes local PDF
   await upgradeInstalledPaperResearch(desk);
   settings = await desk.platform.read();
   const workflow = published(research.id);
-  assert(workflow.modules.process_papers.modules.download.nodes.some(n => n.name === "下载原文到工作区"));
+  const publishedProcessing = workflow.modules.process_papers;
+  assert(publishedProcessing.modules.download.nodes.some(n => n.name === "下载原文到工作区"));
+  assert.deepEqual(publishedProcessing.modules.translate.nodes.map(n => n.id), ["resolve", "translate_queue"]);
+  assert(!publishedProcessing.edges.some(e => e.feedback));
   await upgradeInstalledPaperResearch(desk);
   assert.equal((await desk.platform.read()).revision, settings.revision);
 
@@ -334,8 +337,9 @@ def recipes(file):
             return raw, paper["pdf_url"]
         tool["download_open_pdf"] = open_pdf
     if name.startswith("paper_translate_"):
-        def fragment(source, scratch, *args):
+        def fragment(source, scratch, *args, paper_key):
             assert source.read_bytes() == raw
+            assert scratch.name == "paper-" + paper_key
             scratch.mkdir(exist_ok=True)
             out = {}
             for mode in ["mono", "dual"]:

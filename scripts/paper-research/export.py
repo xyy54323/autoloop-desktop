@@ -4,6 +4,8 @@ import re
 import json
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from hashlib import sha256
 from pathlib import Path
 from runpy import run_path
@@ -43,6 +45,17 @@ def copy_pdf(source, target):
             raise ValueError("PDF 附件为空。")
         pdf.seek(0)
         write_atomic(target, lambda dest: copyfileobj(pdf, dest))
+
+
+def valid_translation(source):
+    try:
+        with source.open("rb") as pdf:
+            if source.is_symlink() or pdf.read(5) != b"%PDF-":
+                return False
+            pdf.seek(max(0, source.stat().st_size - 2048))
+            return b"%%EOF" in pdf.read()
+    except OSError:
+        return False
 
 
 VERSIONS = {"mono": "中文版.pdf", "dual": "中英对照版.pdf"}
@@ -185,20 +198,35 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
 
 def resolve_local(state, context, default_workspace):
     values = list(dict.fromkeys(line.strip().strip('"') for line in state["input"].splitlines() if line.strip()))
-    if not 1 <= len(values) <= 5:
-        raise ValueError("每行填写一个 PDF 路径，一次输入 1–5 篇。")
+    if not values:
+        raise ValueError("请每行填写一个 PDF 路径。")
     folder = output_folder(context, default_workspace)
     found, errors = {}, []
     for value in values:
         try:
             source = workspace_pdf(value, context, default_workspace)
             key = sha256(str(source).encode("utf-8")).hexdigest()[:20]
-            info = paper_metadata(source, folder)
+            previous = source.parents[2] if len(source.parents) > 2 else None
+            from_research = (
+                previous is not None and previous.parent == folder.parent
+                and source.parent.parent.name == "论文" and source.name == "原文.pdf"
+            )
+            info = paper_metadata(source, previous if from_research else folder)
+            prior_versions = [
+                name for name in VERSIONS.values() if valid_translation(source.with_name(name))
+            ] if from_research and previous != folder else []
+            if len(prior_versions) == len(VERSIONS):
+                found[key] = {"key": key, "path": str(source), **info, "already_archived": True}
+                continue
             if not (source.is_relative_to((folder / "论文").resolve()) and source.name == "原文.pdf"):
                 destination = folder / "论文" / key
                 destination.resolve().relative_to(folder.resolve())
                 destination.mkdir(parents=True, exist_ok=True)
                 copy_pdf(source, destination / "原文.pdf")
+                for name in prior_versions:
+                    target = destination / name
+                    if not target.is_file():
+                        copy_pdf(source.with_name(name), target)
                 source = destination / "原文.pdf"
             found[key] = {"key": key, "path": str(source), **info}
         except (OSError, ValueError, RuntimeError):
@@ -210,38 +238,67 @@ def translate_local_slot(state, context, recipe, command, bridge, index):
     if index >= len(state["papers"]):
         return {}
     paper = state["papers"][index]
+    return {"paper_results": {paper["key"]: translate_local_paper(paper, context, recipe, command, bridge)}}
+
+
+def translate_local_paper(paper, context, recipe, command, bridge):
     source = Path(paper["path"])
     scratch = Path(context.request["runDirectory"]) / f"paper-{paper['key']}"
     result = {"files": {}, "error": ""}
     try:
         missing = {mode for mode, filename in VERSIONS.items() if not source.with_name(filename).is_file()}
         if missing:
-            result["files"] = recipe["translate_fragments"](source, scratch, context, command, bridge, missing)
+            result["files"] = recipe["translate_fragments"](
+                source, scratch, context, command, bridge, missing, paper_key=paper["key"],
+            )
     except (ValueError, RuntimeError) as error:
         result["error"] = str(error)
     except OSError:
         result["error"] = "读取原文或生成译稿失败"
-    return {"paper_results": {paper["key"]: result}}
+    return result
+
+
+def archive_local_paper(paper, result):
+    source = Path(paper["path"])
+    for mode, filename in VERSIONS.items():
+        file = result["files"].get(mode)
+        target = source.with_name(filename)
+        if file and not target.is_file():
+            try:
+                copy_pdf(Path(file), target)
+            except (OSError, ValueError):
+                result = {**result, "error": "译稿写入工作区失败"}
+    missing = [name for name in VERSIONS.values() if not source.with_name(name).is_file()]
+    if missing:
+        return False, f"- {paper['title']} · {result['error'] or '缺少译稿'}（{'、'.join(missing)}）"
+    return True, f"- {paper['title']} · 已保存两种译稿"
+
+
+def translation_summary(results, lookup_errors):
+    saved = sum(ok for ok, _ in results)
+    return {"output": "\n".join([f"已保存双版本 {saved} 篇。", *(note for _, note in results), *lookup_errors])}
 
 
 def archive_local(state):
-    saved, notes = 0, []
+    results = []
     for paper in state["papers"]:
         result = state["paper_results"].get(paper["key"], {"files": {}, "error": "未收到译稿"})
-        source = Path(paper["path"])
-        for mode, file in result["files"].items():
-            if mode in VERSIONS:
-                try:
-                    copy_pdf(Path(file), source.with_name(VERSIONS[mode]))
-                except (OSError, ValueError):
-                    result = {**result, "error": "译稿写入工作区失败"}
-        missing = [filename for filename in VERSIONS.values() if not source.with_name(filename).is_file()]
-        if missing:
-            notes.append(f"- {paper['title']} · {result['error'] or '缺少译稿'}（{'、'.join(missing)}）")
-        else:
-            saved += 1
-            notes.append(f"- {paper['title']} · 已保存两种译稿")
-    return {"output": "\n".join([f"已保存双版本 {saved} 篇。", *notes, *state["lookup_errors"]])}
+        results.append(archive_local_paper(paper, result))
+    return translation_summary(results, state["lookup_errors"])
+
+
+def translate_local_queue(state, context, recipe, command, bridge):
+    def translate(paper, worker_context):
+        if paper.get("already_archived"):
+            return True, f"- {paper['title']} · 沿用已有两种译稿"
+        result = worker_context.run(translate_local_paper, paper, context, recipe, command, bridge)
+        return archive_local_paper(paper, result)
+
+    papers = state["papers"]
+    # Each worker saves its outputs before it takes the next queued paper.
+    with ThreadPoolExecutor(max_workers=recipe["CONCURRENCY"]) as pool:
+        results = list(pool.map(translate, papers, (copy_context() for _ in papers)))
+    return translation_summary(results, state["lookup_errors"])
 
 
 def prepare_local(state, context, default_workspace):

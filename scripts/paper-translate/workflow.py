@@ -182,15 +182,19 @@ def translated_modes(attachments, translations):
     return {mode for mode, title in translations.items() if title in done}
 
 
-def translate_fragments(source, scratch, context, command, bridge, missing):
+def translate_fragments(source, scratch, context, command, bridge, missing, *, paper_key=None):
     scratch.mkdir(exist_ok=True)
     node = context.nodes[context.current_node.get()]
     callback_context = copy_context()
 
     def fragment(text):
+        data = {"segment": text}
+        if paper_key is not None:
+            # Keep simultaneous translations of identical segments in separate agent caches.
+            data["paper_id"] = paper_key
         outcome = callback_context.run(
             context.agent, node["agentId"], node["prompt"], "paper_segment",
-            {"segment": text}, ["segment"], context_key="", cwd=str(scratch), timeout=2,
+            data, list(data), context_key="", cwd=str(scratch), timeout=2,
         )
         return outcome["paper_segment"]
 

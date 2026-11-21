@@ -43,6 +43,56 @@ function canMigrate(entry) {
   return Boolean(publishedAt && isDeepStrictEqual(resolveWorkflowModules(entry.draft, pins), active));
 }
 
+function configureWorkspaceTranslation(flow, exporter, translator, workspace) {
+  flow.description = "同时翻译最多 5 篇工作区论文，逐篇保存中文版和中英对照版，空闲时接下一篇。";
+  describe(flow, "input", "每行填写一份工作区 PDF 路径");
+  describe(flow, "papers", "待翻译的工作区原文");
+  const resolve = node(flow, "resolve");
+  resolve.name = "定位工作区原文";
+  resolve.code = code(exporter, `return recipe["resolve_local"](state, context, ${workspace})`);
+  const queue = flow.nodes.find(n => n.id === "translate_queue");
+  const source = queue || node(flow, "paper_1");
+  const args = queue
+    ? source.agentProcedure?.match(/^return recipe\["translate_local_queue"\]\(state, context, translate, (.*)\)$/m)?.[1]
+    : source.agentProcedure?.match(/^return recipe\["translate_local_slot"\]\(state, context, translate, (.*), 0\)$/m)?.[1]
+      ?? source.agentProcedure?.match(/^return recipe\["translate_slot"\]\(state, context, common, zotero_file\.parent, (.*), 0\)$/m)?.[1];
+  if (!args) throw new Error("无法识别已发布的论文翻译命令。");
+  const procedure = code(exporter, `return recipe["translate_local_queue"](state, context, translate, ${args})`, [setup(translator, "translate")]);
+  if (queue) {
+    queue.agentProcedure = procedure;
+    return;
+  }
+  const slotIds = Array.from({ length: 5 }, (_, index) => `paper_${index + 1}`);
+  const previousEdges = ["__start__:resolve", ...slotIds.map(id => `resolve:${id}`), ...slotIds.map(id => `${id}:archive`), "archive:__end__"];
+  if (flow.nodes.length !== 7 || flow.edges.length !== previousEdges.length ||
+      !slotIds.every(id => flow.nodes.some(n => n.id === id && n.agentId === source.agentId && n.prompt === source.prompt)) ||
+      !flow.edges.every(e => !e.condition && previousEdges.includes(`${e.source}:${e.target}`)))
+    throw new Error("论文翻译的节点或连线已自定义，需单独迁移。");
+  const archive = node(flow, "archive");
+  flow.nodes = [resolve, { ...source, id: "translate_queue", name: "并行翻译并逐篇保存", y: archive.y,
+    outputField: "output", agentProcedure: procedure }];
+  flow.fields = flow.fields.filter(field => field.name !== "paper_results");
+  flow.edges = [flow.edges.find(e => e.source === "__start__"),
+    { id: "resolve-translate_queue", source: "resolve", target: "translate_queue" },
+    { id: "translate_queue-end", source: "translate_queue", target: "__end__" }];
+}
+
+function configureWorkspaceProcessing(flow) {
+  flow.description = "下载原文到工作区，按空闲名额逐篇翻译并保存两种译稿。";
+  describe(flow, "downloaded_refs", "工作区内可翻译的原文 PDF 路径");
+  const batch = node(flow, "batch");
+  batch.name = "准备翻译队列";
+  batch.code = 'return {"batch_input": "\\n".join(dict.fromkeys(state["downloaded_refs"]))}';
+  node(flow, "summarize").code = [
+    'translation = state["batch_summary"] or "本次没有可翻译的原文 PDF。"',
+    'return {"output": "\\n\\n".join(filter(None, [state["download_summary"], translation]))}',
+  ].join("\n");
+  flow.fields = flow.fields.filter(field => !["processed_count", "translation_summaries"].includes(field.name));
+  flow.edges = flow.edges.map(edge => edge.source === "translate" && edge.target === "batch"
+    ? { ...edge, target: "summarize", feedback: false, label: "翻译汇总" }
+    : edge);
+}
+
 export async function upgradeWorkspacePaperResearch(desk, settings, researchId) {
   const byId = id => settings.workflows.find(w => w.id === id);
   const research = byId(researchId);
@@ -84,23 +134,8 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
     agentProcedure: code(exporter, `node = context.nodes[context.current_node.get()]\nreturn recipe["download_to_workspace"](state, context, ${workspace}, download, ${python}, ${command}, node, ${JSON.stringify(rewritePrompt)})`, [setup(search, "download")]),
   });
 
-  trans.description = "读取工作区原文 PDF，生成中文版和中英对照版。";
-  describe(trans, "input", "每行填写一份工作区 PDF 路径，一次输入 1–5 篇");
-  describe(trans, "papers", "工作区原文 PDF");
-  const resolve = node(trans, "resolve");
-  resolve.name = "定位工作区原文";
-  resolve.code = code(exporter, `return recipe["resolve_local"](state, context, ${workspace})`);
-  for (const slot of trans.nodes.filter(n => /^paper_[1-5]$/.test(n.id))) {
-    if (slot.agentProcedure.includes('recipe["translate_local_slot"]')) continue;
-    const args = slot.agentProcedure.match(/^return recipe\["translate_slot"\]\(state, context, common, zotero_file\.parent, (.*)\)$/m)?.[1];
-    if (!args) throw new Error(`无法识别「${slot.name}」的翻译配置。`);
-    slot.agentProcedure = code(exporter, `return recipe["translate_local_slot"](state, context, translate, ${args})`, [setup(translator, "translate")]);
-  }
-  node(trans, "archive").name = "保存译稿到工作区";
-  node(trans, "archive").code = code(exporter, 'return recipe["archive_local"](state)');
-
-  process.description = "下载原文到工作区，再分批生成中文版和中英对照版。";
-  describe(process, "downloaded_refs", "工作区内可翻译的原文 PDF 路径");
+  configureWorkspaceTranslation(trans, exporter, translator, workspace);
+  configureWorkspaceProcessing(process);
   describe(process, "project", "兼容旧任务配置，论文输出使用当前工作区");
 
   extract.description = "核对论文中的现有研究不足及有依据的创新点。";

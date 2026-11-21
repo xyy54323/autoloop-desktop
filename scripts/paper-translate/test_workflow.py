@@ -3,7 +3,10 @@ import runpy
 import subprocess
 import unittest
 from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,9 +14,93 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parent
 recipe = runpy.run_path(str(ROOT / "workflow.py"))
 common = runpy.run_path(str(ROOT.parent / "paper-download" / "workflow.py"))
+workspace = runpy.run_path(str(ROOT.parent / "paper-research" / "export.py"))
 
 
 class PaperWorkflowTest(unittest.TestCase):
+    def test_local_queue_refills_before_slow_papers_finish_and_skips_archived_versions(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            cwd = directory / "project"
+            run = directory / "run"
+            run.mkdir()
+            previous = cwd / "文献研究" / "previous" / "论文" / "p0"
+            previous.mkdir(parents=True)
+            pdf = b"%PDF-1.7\n%%EOF\n"
+            (previous / "原文.pdf").write_bytes(pdf)
+            (previous / "中文版.pdf").write_bytes(pdf)
+            (previous / "中英对照版.pdf").write_bytes(b"partial")
+            (previous / "文献信息.json").write_text('{"title": "Prior Paper", "doi": "10.1/example"}', encoding="utf-8")
+            inputs = [str(previous / "原文.pdf")]
+            for index in range(1, 7):
+                source = cwd / f"{index}.pdf"
+                source.write_bytes(pdf)
+                inputs.append(str(source))
+            complete = previous.with_name("complete")
+            complete.mkdir()
+            for name in ("原文.pdf", "中文版.pdf", "中英对照版.pdf"):
+                (complete / name).write_bytes(pdf)
+            inputs.append(str(complete / "原文.pdf"))
+            inputs.append(inputs[0])
+            current_node = ContextVar("node")
+            current_node.set("translate_queue")
+            context = SimpleNamespace(request={"cwd": str(cwd), "runDirectory": str(run), "session": "new"})
+            state = workspace["resolve_local"]({"input": "\n".join(inputs)}, context, directory / "default")
+            self.assertEqual(len(state["papers"]), 8)
+            self.assertEqual(state["papers"][0]["title"], "Prior Paper")
+            self.assertTrue(state["papers"][-1]["already_archived"])
+            self.assertEqual(Path(state["papers"][-1]["path"]), complete / "原文.pdf")
+            self.assertEqual(len(list((cwd / "文献研究" / "new" / "论文").iterdir())), 7)
+            papers = {item["key"]: (i, Path(item["path"])) for i, item in enumerate(state["papers"])}
+            first_five, sixth_started, lock = Barrier(5), Event(), Lock()
+            active = set()
+            processed = {}
+
+            def translate(source, scratch, ctx, command, bridge, missing, *, paper_key):
+                self.assertIs(ctx, context)
+                self.assertEqual(current_node.get(), "translate_queue")
+                index, _ = papers[paper_key]
+                with lock:
+                    active.add(index)
+                    self.assertLessEqual(len(active), 5)
+                    processed[index] = set(missing)
+                try:
+                    if index < 5:
+                        first_five.wait(10)
+                    if index < 4:
+                        self.assertTrue(sixth_started.wait(10), "A free worker must take the next paper")
+                    if index == 5:
+                        fast = Path(state["papers"][4]["path"])
+                        self.assertTrue(fast.with_name("中文版.pdf").is_file())
+                        self.assertTrue(fast.with_name("中英对照版.pdf").is_file())
+                        sixth_started.set()
+                        raise RuntimeError("模拟片段翻译失败")
+                    scratch.mkdir(exist_ok=True)
+                    outputs = {mode: scratch / f"{mode}.pdf" for mode in missing}
+                    for file in outputs.values():
+                        file.write_bytes(pdf)
+                    return {mode: str(file) for mode, file in outputs.items()}
+                finally:
+                    with lock:
+                        active.remove(index)
+
+            translator = {"CONCURRENCY": recipe["CONCURRENCY"], "translate_fragments": translate}
+            result = workspace["translate_local_queue"](state, context, translator, [], "")
+            self.assertIn("已保存双版本 7 篇", result["output"])
+            self.assertIn("模拟片段翻译失败", result["output"])
+            self.assertEqual(processed[0], {"dual"})
+            self.assertEqual(set(processed), set(range(7)))
+            self.assertEqual((previous / "中英对照版.pdf").read_bytes(), b"partial")
+            archived = Path(state["papers"][0]["path"]).with_name("中文版.pdf")
+            saved_stamp = archived.stat().st_mtime_ns
+            resumed = workspace["resolve_local"]({"input": "\n".join(inputs)}, context, directory / "default")
+            retry = Mock(return_value={"mono": archived, "dual": archived})
+            retry_result = workspace["translate_local_queue"](resumed, context, {**translator, "translate_fragments": retry}, [], "")
+            self.assertIn("已保存双版本 8 篇", retry_result["output"])
+            self.assertEqual(retry.call_count, 1)
+            self.assertEqual(retry.call_args.kwargs["paper_key"], state["papers"][5]["key"])
+            self.assertEqual(archived.stat().st_mtime_ns, saved_stamp)
+
     def test_empty_agent_slot_does_not_invoke_zotero_or_harness(self):
         result = recipe["translate_slot"]({"papers": [{"key": "one"}]}, None, {}, None, [], "", 1)
         self.assertEqual(result, {})
