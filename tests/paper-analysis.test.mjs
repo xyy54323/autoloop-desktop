@@ -10,6 +10,7 @@ import { DeskService } from "../backend/service.mjs";
 import { createWorkflow, generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs";
 import { installPaperAnalysis, paperAnalysisWorkflow } from "../scripts/paper-analysis/install.mjs";
 import { publishPaperProcessingReferences } from "../scripts/paper-processing/install.mjs";
+import { paperResearchWorkflow, upgradeInstalledPaperResearch } from "../scripts/paper-research/install.mjs";
 
 const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, "..");
@@ -53,11 +54,41 @@ test("publishing the paper analysis keeps the old processing graph and exposes i
   const analysis = after.workflows.find(entry => entry.id === fresh.id);
   assert.equal(analysis.enabled, true);
   assert.deepEqual(analysis.published.nodes.map(node => node.type),
-    ["agent", "python", "python", "agent", "python", "agent", "agent", "python"]);
+    ["agent", "python", "python", "agent", "python", "agent", "agent", "agent", "python"]);
+  assert(analysis.published.modulePorts.outputs.includes("existing_contributions"));
   assert(analysis.published.modulePorts.inputs.includes("downloaded_refs"));
   assert.equal((await installPaperAnalysis(desk)).existing, true);
   assert.equal(await publishPaperProcessingReferences(desk, after), false);
   assert.equal((await desk.platform.read()).revision, after.revision);
+});
+
+test("the installer can finish a parent migration after the child has already published its new output", { skip: !existsSync(python) }, async t => {
+  const home = await temp(t);
+  const desk = new DeskService({ home, python });
+  await mkdir(path.dirname(desk.platform.file), { recursive: true });
+  await writeFile(desk.platform.file, JSON.stringify({ version: 1, agents: [agent], workflows: [] }));
+  const processing = createWorkflow("", "code");
+  processing.name = "论文处理";
+  processing.fields.push({ name: "project", type: "string", default: "", reducer: "replace" },
+    { name: "downloaded_refs", type: "list", default: [], reducer: "replace" });
+  processing.modulePorts = { inputs: ["input", "project"], outputs: ["output", "downloaded_refs"] };
+  const published = await desk.saveWorkflow({ workflow: processing, publish: true });
+  const child = paperAnalysisWorkflow({ agentId: agent.id, script, zotero: script, translation, pdfPython, defaultCwd: home });
+  const old = structuredClone(child);
+  old.modulePorts.outputs = old.modulePorts.outputs.filter(name => name !== "existing_contributions");
+  let settings = await desk.saveWorkflow({ workflow: old, revision: published.revision, publish: true });
+  const parent = paperResearchWorkflow(published.workflows[0].published, settings.workflows.find(w => w.id === old.id).published, home);
+  settings = await desk.saveWorkflow({ workflow: parent, revision: settings.revision, publish: true });
+  settings = await desk.saveWorkflow({ workflow: child, revision: settings.revision, publish: true });
+  assert(settings.workflows.find(w => w.id === parent.id).moduleSyncErrors?.length);
+  await upgradeInstalledPaperResearch(desk);
+  const ready = await desk.platform.read();
+  const updated = ready.workflows.find(w => w.id === parent.id);
+  assert.deepEqual(updated.errors, []);
+  assert(updated.published.modules.extract.modulePorts.outputs.includes("existing_contributions"));
+  assert.equal(updated.draft.nodes.find(n => n.id === "extract").outputs.existing_contributions, "existing_contributions");
+  await upgradeInstalledPaperResearch(desk);
+  assert.equal((await desk.platform.read()).revision, ready.revision);
 });
 
 test("LangGraph processes five Zotero papers, preserves only source-backed claims and handles individual failures", { skip: !existsSync(python) }, async t => {
@@ -114,6 +145,8 @@ for index in range(1, 6):
   const workflow = paperAnalysisWorkflow({ agentId: "codex", script, zotero, translation, pdfPython, defaultCwd: path.join(folder, "neutral") });
   assert.deepEqual(validateWorkflow(workflow, [agent]), []);
   const runner = path.join(folder, "run.py");
+  await writeFile(path.join(folder, "device.py"), "# prototype\ndef retry_device(): return reconnect()\n");
+  await writeFile(path.join(folder, "bench.csv"), "baseline,metric,result\nFIFO,success_rate,93%\n");
   const request = path.join(folder, "request.json");
   await writeFile(request, JSON.stringify({ workflow, source: generateWorkflowCode(workflow), cwd: folder, runDirectory: folder }));
   await writeFile(runner, `from workflow_runtime import WorkflowContext
@@ -136,8 +169,17 @@ class Fixture(WorkflowContext):
             claim = {"claim": "使用留出测试集评估精度", "page": 1, "quote": quote}
             return {output: json.dumps({"research_method": [claim], "experimental_method": [claim],
                 "solved": [claim], "unsolved": [{**claim, "kind": "实验未覆盖"}]})}
+        if step == "contributions":
+            assert self.nodes[step]["workspaceAccess"] == "read"
+            source = {"path":"device.py","line":2,"quote":"def retry_device(): return reconnect()"}
+            experiment = {"source":{"path":"bench.csv","line":2,"quote":"FIFO,success_rate,93%"},"baseline":"FIFO","metric":"success_rate","result":"93%"}
+            item = dict(title="实测设备重连", implementation="已实现重试", source=source, experiment=experiment,
+                        closest_evidence_id="P1.solved.1", comparison="different", difference="设备重连与留出集基线评估场景不同", missing="增加负载场景")
+            return {output:json.dumps({"items":[item, {**item,"title":"仅有实现","closest_evidence_id":"P9.fake","experiment":{**experiment,"result":"100%"}},
+                {**item,"source":{**source,"line":1}}, {**item,"source":{**source,"path":"../device.py"}}]})}
         if step == "synthesize":
             assert len(state["paper_analysis"]) == 5
+            assert len(state["existing_contributions"]["items"]) == 2
             valid = dict(title="跨测试集对照", project_problem="外部泛化", gap="仅有留出测试集", proposal="新增独立测试集", experiment="与原基线比较精度")
             return {output: json.dumps({"ideas": [
                 {**valid, "evidence_ids": ["P3.solved.1"]},
@@ -169,6 +211,35 @@ print(json.dumps(final, ensure_ascii=False))
   assert.equal(result.paper_analysis[4].solved[0].id, "P5.solved.1");
   assert.equal(result.innovations.length, 1);
   assert.equal(result.innovations[0].closest_work.id, "W456");
-  assert.match(result.output, /本项目研究问题摘要[\s\S]*逐篇论文分析表[\s\S]*本项目候选创新点/);
+  const [measured, implemented] = result.existing_contributions.items;
+  assert.equal(measured.closest.page, 1);
+  assert.equal(measured.experiment.result, "93%");
+  assert.equal(implemented.experiment, null);
+  assert.equal(implemented.closest, null);
+  assert.match(result.output, /本项目研究问题摘要[\s\S]*逐篇论文分析表[\s\S]*本项目已有创新点[\s\S]*device\.py 第 2 行[\s\S]*bench\.csv 第 2 行[\s\S]*本项目候选创新点/);
   assert.doesNotMatch(result.output, /P3\.solved\.1/);
+});
+
+test("direction-only input and missing papers produce distinct contribution evidence", { skip: !existsSync(pdfPython) }, async t => {
+  const root = await temp(t);
+  const run = `from runpy import run_path
+from pathlib import Path
+from types import SimpleNamespace
+import json, sys
+tool = run_path(sys.argv[1])
+root = Path(sys.argv[2])
+neutral = root / "neutral"
+state = {"research_summary":"方向", "innovations":[], "paper_analysis":[], "paper_issues":[]}
+context = SimpleNamespace(request={"cwd":str(neutral)})
+direction = tool["contributions"](state, context, "codex", "", str(neutral))
+assert "只提供了研究方向" in tool["report"]({**state, **direction})["output"]
+context.request["cwd"] = str(root)
+(root/"prototype.txt").write_text("Implemented device reconnection", encoding="utf-8")
+context.agent = lambda *args: {"paper_draft":json.dumps({"items":[{"title":"重连","implementation":"已实现重连","source":{"path":"prototype.txt","line":1,"quote":"Implemented device reconnection"},"closest_evidence_id":"unknown","difference":"不可验证"}]})}
+project = tool["contributions"](state,context,"codex","",str(neutral))
+assert len(project["existing_contributions"]["items"]) == 1
+report = tool["report"]({**state,**project})["output"]
+assert "文献差异待核对" in report and "对比效果仍需验证" in report and "不可验证" not in report
+`;
+  await exec(pdfPython, ["-B", "-c", run, script, root]);
 });

@@ -399,7 +399,7 @@ test("paper tool relocation preserves the pinned recipe and verifies its content
   await assert.rejects(relocatePaperTools(draft, directory), /校验/);
 });
 
-test("literature research forwards the same topic and this run's PDFs, and skips extraction for an empty result", { skip: !runtimeAvailable }, async t => {
+test("literature research exports project contributions even when the download list is empty", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const desk = new DeskService({ home: f.home });
   const folder = { id: randomUUID(), name: "论文", group: "module", parentId: "" };
@@ -420,7 +420,9 @@ test("literature research forwards the same topic and this run's PDFs, and skips
   analysis.modulePorts = { inputs: ["input", "zotero_refs", "downloaded_refs"], outputs: ["output", "research_summary", "paper_analysis", "innovations"] };
   analysis.fields.push(field("zotero_refs", ""), field("downloaded_refs", []), field("research_summary", ""),
     field("paper_analysis", []), field("innovations", []));
-  analysis.nodes[0].code = 'assert not state["zotero_refs"]\nassert state["downloaded_refs"]\nreturn {"output":"提取报告","research_summary":state["input"],"paper_analysis":state["downloaded_refs"],"innovations":["实验假设"]}';
+  analysis.modulePorts.outputs.push("existing_contributions");
+  analysis.fields.push({ name: "existing_contributions", type: "object", default: {}, reducer: "replace" });
+  analysis.nodes[0].code = 'assert not state["zotero_refs"]\nreturn {"output":"提取报告","research_summary":state["input"],"paper_analysis":state["downloaded_refs"],"existing_contributions":{"items":["项目证据"]},"innovations":["实验假设"] if state["downloaded_refs"] else []}';
   for (const draft of [process, analysis]) f.settings.workflows.push({
     id: draft.id, draft, enabled: true, published: { ...draft, publishedAt: new Date().toISOString() },
     ...(draft === process && { folderId: folder.id }),
@@ -447,12 +449,13 @@ test("literature research forwards the same topic and this run's PDFs, and skips
     assert.ok(!out.error, out.error);
     const run = await desk.platform.runRecord(session);
     assert.equal(run.status, "done");
+    assert.deepEqual(run.state.existing_contributions.items, ["项目证据"]);
     const root = workspace === analysis.cwd ? f.home : projectDir;
     assert.equal(run.state.report_path, path.join(root, "文献研究", session, "研究报告.md"));
     assert.equal(await readFile(run.state.report_path, "utf8"), out.text + "\n");
     if (session === "empty") {
-      assert.equal(out.text, "检索下载记录");
-      assert(!steps.some(e => e.node === "extract"));
+      assert.equal(out.text, "提取报告\n\n检索下载记录");
+      assert(steps.some(e => e.node === "extract"));
       assert.deepEqual(run.state.innovations, []);
     } else {
       assert.equal(out.text, "提取报告");

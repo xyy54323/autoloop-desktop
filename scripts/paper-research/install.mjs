@@ -5,7 +5,7 @@ import { DeskService } from "../../backend/service.mjs";
 import { createWorkflow } from "../../shared/workflows.mjs";
 import { isWorkflowEnabled } from "../../shared/workflow-status.mjs";
 import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
-import { paperAnalysisId } from "../paper-analysis/install.mjs";
+import { contributionField, paperAnalysisId, upgradePublishedAnalysis } from "../paper-analysis/install.mjs";
 import { relocatePaperTools } from "./relocate-tools.mjs";
 
 const workflowId = "01340839-295d-4e72-a0a9-04e49cb2caaf";
@@ -52,7 +52,37 @@ export function paperResearchWorkflow(processing, analysis, defaultWorkspace) {
     ["check_papers", "extract", { label: "有论文", condition: { field: "downloaded_refs", op: "truthy" } }],
     ["check_papers", "no_papers", { label: "无论文" }], ["extract", "__end__"], ["no_papers", "__end__"],
   ].map(([source, target, options]) => ({ id: source + "-" + target, source, target, autoRoute: true, ...options }));
-  return withReportExport(flow, defaultWorkspace);
+  const exported = withReportExport(flow, defaultWorkspace);
+  return analysis.modulePorts?.outputs?.includes("existing_contributions") ? withContributionOutput(exported, analysis.id) : exported;
+}
+
+function withContributionOutput(workflow, analysisId) {
+  if (workflow.nodes.find(n => n.id === "extract")?.outputs.existing_contributions) return workflow;
+  const flow = structuredClone(workflow);
+  const extract = flow.nodes.find(n => n.id === "extract" && n.moduleId === analysisId);
+  const gate = flow.nodes.find(n => n.id === "check_papers");
+  const empty = flow.nodes.find(n => n.id === "no_papers");
+  if (!extract || !gate || !empty) throw new Error("文献研究流程的提取或分支节点已自定义，请核对后更新。");
+  const edges = [
+    ["process_papers", gate.id, "process_papers", extract.id],
+    [gate.id, extract.id, gate.id, "export_report"],
+    [extract.id, "export_report", extract.id, gate.id],
+  ];
+  for (const [from, to, source, target] of edges) {
+    const index = workflow.edges.findIndex(e => e.source === from && e.target === to);
+    if (index < 0) throw new Error("无法升级文献研究的自定义连线。");
+    const edge = workflow.edges[index];
+    flow.edges[index] = { id: source + "-" + target, source, target, autoRoute: true,
+      ...(edge.condition && { condition: edge.condition, label: edge.label }) };
+  }
+  [extract.x, gate.x] = [gate.x, extract.x];
+  [extract.y, gate.y] = [gate.y, extract.y];
+  empty.x = gate.x;
+  empty.name = "附上检索和下载结果";
+  empty.code = 'return {"output": "\\n\\n".join(filter(None, [state["output"], state["processing_summary"]]))}';
+  flow.fields.push(contributionField());
+  extract.outputs.existing_contributions = "existing_contributions";
+  return flow;
 }
 
 function withReportExport(workflow, defaultWorkspace) {
@@ -85,16 +115,38 @@ function withReportExport(workflow, defaultWorkspace) {
   return flow;
 }
 
+function matchesPublished(entry) {
+  const { publishedAt, ...active } = entry.published || {};
+  // Compare against the parent's own pins, including when a new child output still needs mapping.
+  const pins = Object.values(active.modules || {}).map(published => ({ id: published.id, published }));
+  return Boolean(publishedAt && isWorkflowEnabled(entry) && isDeepStrictEqual(resolveWorkflowModules(entry.draft, pins), active));
+}
+
 async function updatePublished(desk, settings, entry, workflow) {
   if (workflow === entry.draft) return settings;
-  const { publishedAt, ...active } = entry.published || {};
-  if (!isWorkflowEnabled(entry) || !isDeepStrictEqual(resolveWorkflowModules(entry.draft, settings.workflows), active))
+  if (!matchesPublished(entry))
     throw new Error(`「${entry.draft.name}」含未发布的修改或已停用，无法直接更新正式版本。`);
   return desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
 }
 
+// Only upgrade an existing published template during a desktop update.
+export async function upgradeInstalledPaperResearch(desk) {
+  let settings = await desk.platform.read();
+  const analysis = settings.workflows.find(w => w.id === paperAnalysisId);
+  const parent = settings.workflows.find(w => w.id === workflowId);
+  if (!analysis?.draft.nodes.some(n => n.id === "synthesize")) return;
+  if (![analysis, parent].filter(Boolean).every(matchesPublished)) return;
+  const workspace = path.join(desk.home, "desk", "paper-analysis-workspace");
+  const workflow = parent && withContributionOutput(withReportExport(parent.draft, workspace), analysis.id);
+  settings = await upgradePublishedAnalysis(desk, settings);
+  if (parent && workflow !== parent.draft) await desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
+}
+
 export async function installPaperResearch(desk) {
   let settings = await desk.platform.read();
+  const priorAnalysis = settings.workflows.find(w => w.id === paperAnalysisId);
+  if (priorAnalysis?.draft.nodes.some(n => n.id === "synthesize"))
+    settings = await upgradePublishedAnalysis(desk, settings);
   let entry = settings.workflows.find(item => item.id === workflowId);
   const existing = Boolean(entry);
   const processingId = entry?.published?.nodes.find(n => n.id === "process_papers")?.moduleId
@@ -116,7 +168,10 @@ export async function installPaperResearch(desk) {
     settings = await desk.saveWorkflow({ workflow, revision: settings.revision, publish: true });
     entry = settings.workflows.find(item => item.id === workflowId);
   } else {
-    settings = await updatePublished(desk, settings, entry, withReportExport(entry.draft, workspace));
+    const analysis = settings.workflows.find(w => w.id === paperAnalysisId)?.published;
+    const exported = withReportExport(entry.draft, workspace);
+    const workflow = analysis?.modulePorts?.outputs?.includes("existing_contributions") ? withContributionOutput(exported, analysis.id) : exported;
+    settings = await updatePublished(desk, settings, entry, workflow);
   }
   if (processing?.folderId && !entry.folderId) await desk.organizeWorkflows({
     revision: settings.revision, action: "move", id: workflowId, folderId: processing.folderId,

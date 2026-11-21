@@ -133,7 +133,12 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     else if (mode === "prepare") {
       const core = pathToFileURL(path.join(install, "resources", "core", "host", "files.ts"));
       const { privateDirectory } = await import(core.href);
-      await prepareInstalledData(install, first, second, privateDirectory);
+      const home = await prepareInstalledData(install, first, second, privateDirectory);
+      if (await entry(path.join(home, "desk", "platform.json"))) {
+        const { DeskService } = await import("./service.mjs");
+        const { upgradeInstalledPaperResearch } = await import("../scripts/paper-research/install.mjs");
+        await upgradeInstalledPaperResearch(new DeskService({ home, python: path.join(install, "resources", "python", "python.exe") }));
+      }
     } else throw new Error("安装数据操作无效。");
   } catch (error) {
     if (errorFile) await writeFile(errorFile, "\uFEFF" + error.message, "utf8");

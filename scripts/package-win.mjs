@@ -40,7 +40,8 @@ await cp(electron, payload, {
 });
 await rename(path.join(payload, "electron.exe"), path.join(payload, "Autoloop.exe"));
 await Promise.all([app, coreOut, nodeOut, pythonOut].map(dir => mkdir(dir, { recursive: true })));
-await Promise.all(["package.json", "package-lock.json", "dist", "electron", "backend", "shared", "runtime"].map(entry =>
+await Promise.all(["package.json", "package-lock.json", "dist", "electron", "backend", "shared", "runtime",
+  "scripts/paper-research", "scripts/paper-analysis", "scripts/paper-download", "scripts/paper-processing", "scripts/paper-translate"].map(entry =>
   cp(path.join(root, entry), path.join(app, entry), {
     recursive: true,
     filter: src => !["__pycache__", ".pytest_cache"].includes(path.basename(src)),

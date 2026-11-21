@@ -7,6 +7,7 @@ import subprocess
 import sys
 import unicodedata
 from pathlib import Path
+from itertools import islice
 from runpy import run_path
 from urllib.parse import urlsplit
 
@@ -218,11 +219,78 @@ def save_paper(state):
     return {"paper_analysis": [result], "paper_issues": issues, "paper": {}, "paper_draft": ""}
 
 
+def project_source(root, ref):
+    if not isinstance(ref, dict):
+        return None
+    name, line, quote = (ref.get(k) for k in ("path", "line", "quote"))
+    if not isinstance(name, str) or not name or ":" in name or "\x00" in name:
+        return None
+    relative = Path(name.replace("\\", "/"))
+    if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts:
+        return None
+    if type(line) is not int or line < 1 or not isinstance(quote, str) or not 8 <= len(quote.strip()) <= 500:
+        return None
+    try:
+        file = (root / relative).resolve()
+        rel = file.relative_to(root)
+        if not file.is_file() or (file.name == "研究报告.md" and "文献研究" in rel.parts):
+            return None
+        with file.open(encoding="utf-8-sig") as source:
+            block = "".join(islice(source, line - 1, line - 1 + len(quote.strip().splitlines())))
+        if quote.strip() not in block:
+            return None
+        return {"path": rel.as_posix(), "line": line, "quote": quote.strip()}
+    except (OSError, UnicodeError, ValueError, OverflowError, RuntimeError):
+        return None
+
+
+def contributions(state, context, agent, prompt, default_cwd):
+    root = Path(context.request["cwd"]).resolve()
+    def result(items, note):
+        return {"existing_contributions": {"items": items, "note": note}}
+    if root == Path(default_cwd).resolve():
+        return result([], "只提供了研究方向，缺少项目材料，无法判断项目已有贡献。")
+    try:
+        response = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis"])
+        proposals = decoded_object(response["paper_draft"]).get("items")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return result([], "项目材料分析未完成。请检查 Agent 连接后重试。")
+    if not isinstance(proposals, list):
+        return result([], "项目材料分析结果格式异常，需要重新核查。")
+    citations = {claim["id"]: {"title": paper["title"], "key": paper["key"], "page": claim["page"], "id": claim["id"]}
+                 for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])}
+    items = []
+    for raw in proposals:
+        if not isinstance(raw, dict):
+            continue
+        title, implementation = (summarize_text(raw.get(k)) for k in ("title", "implementation"))
+        source = project_source(root, raw.get("source"))
+        if not title or not implementation or not source:
+            continue
+        experiment = raw.get("experiment")
+        verified = None
+        if isinstance(experiment, dict):
+            record = project_source(root, experiment.get("source"))
+            values = {k: summarize_text(experiment.get(k)) for k in ("baseline", "metric", "result")}
+            if record and all(value and value in record["quote"] for value in values.values()):
+                verified = {**values, "source": record}
+        citation = citations.get(summarize_text(raw.get("closest_evidence_id")))
+        difference = summarize_text(raw.get("difference")) if citation else ""
+        comparison = summarize_text(raw.get("comparison"))
+        items.append({"title": title, "implementation": implementation, "source": source, "experiment": verified,
+                      "closest": citation if difference else None, "difference": difference,
+                      "comparison": comparison if difference and comparison in ("different", "covered") else "uncertain",
+                      "missing": summarize_text(raw.get("missing"))})
+        if len(items) == 5:
+            break
+    return result(items, "" if items else "本轮未找到可用项目文件及原文片段核对的已实现贡献。")
+
+
 def synthesize(state, context, agent, prompt):
     evidence_ids = {claim["id"] for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])}
     if not evidence_ids:
         return {"innovations": []}
-    update = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis"],
+    update = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis", "existing_contributions"],
                            cwd=context.request["runDirectory"])
     raw_ideas = decoded_object(update.pop("paper_draft")).get("ideas")
     ideas = []
@@ -321,7 +389,29 @@ def report(state):
     if state["paper_issues"]:
         lines.append("")
         lines.extend(f"- {markdown_cell(issue['reference'])}：{markdown_cell(issue['reason'])}" for issue in state["paper_issues"])
-    lines.extend(["", "## 3. 本项目候选创新点"])
+    lines.extend(["", "## 3. 本项目已有创新点（按项目证据核对）"])
+    existing = state["existing_contributions"]
+    if existing.get("note"):
+        lines.append(existing["note"])
+    for item in existing.get("items", []):
+        source = item["source"]
+        lines.extend(["", f"### {item['title']}", f"- 已实现：{item['implementation']}",
+                      f"- 项目依据：{source['path']} 第 {source['line']} 行 · {summarize_text(source['quote'])}"])
+        closest = item["closest"]
+        if closest:
+            lines.append(f"- 本轮最接近的论文：[{markdown_cell(closest['title'])}](zotero://select/library/items/{closest['key']})，PDF 第 {closest['page']} 页（{closest['id']}）。{item['difference']}")
+            comparison = {"different": "与该论文存在上述差异", "covered": "该论文已覆盖此做法，当前仅能确认项目实现", "uncertain": "尚不能判断差异"}
+            lines.append(f"- 文献对比结论：{comparison[item['comparison']]}。")
+        else:
+            lines.append("- 文献差异待核对，本轮缺少可用于比较的论文证据。")
+        exp = item["experiment"]
+        if exp:
+            lines.append(f"- 已有对比实验支持：基线 {exp['baseline']}，指标 {exp['metric']}，结果 {exp['result']}（{exp['source']['path']} 第 {exp['source']['line']} 行）。")
+        else:
+            lines.append("- 已实现，对比效果仍需验证。缺少可核对基线、指标和结果的实验记录。")
+        if item["missing"]:
+            lines.append(f"- 待验证：{item['missing']}")
+    lines.extend(["", "## 4. 本项目候选创新点（下一步可尝试）"])
     if not state["innovations"]:
         lines.append("未形成有原文证据支撑的候选创新点。")
     for idea in state["innovations"]:
