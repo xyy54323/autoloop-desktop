@@ -42,7 +42,7 @@ class PaperWorkflowTest(unittest.TestCase):
             recipe["resolve"]({"input": "\n".join(map(str, range(6)))}, {}, None)
 
     def test_search_shares_five_minutes_and_keeps_candidates_on_timeout(self):
-        result = SimpleNamespace(stdout=json.dumps({"papers": [{"paper_id": "W1", "title": "Paper"}]}))
+        result = SimpleNamespace(stderr="", stdout=json.dumps({"papers": [{"paper_id": "W1", "title": "Paper"}]}))
         run = Mock(side_effect=[result, subprocess.TimeoutExpired("paper-search", 25)])
         clock = iter([100.0, 100.0, 375.0])
         queries = ["first query", "slow query", "later query"]
@@ -65,6 +65,44 @@ class PaperWorkflowTest(unittest.TestCase):
         state = {"candidates": papers, "selected_papers": json.dumps(selected)}
         self.assertEqual(common["selected_papers"](state), papers[:30])
         self.assertEqual(common["selected_papers"]({**state, "max_papers": 12}), papers[:12])
+
+    def test_long_search_is_sent_first_and_rewritten_once_after_rejection(self):
+        original = " AND ".join(["remote embedded hardware laboratories"] * 5)
+        rewritten = "remote microcontroller laboratory"
+        state = {"queries": json.dumps([original])}
+        empty = json.dumps({"papers": [], "errors": {}})
+        retry_result = SimpleNamespace(stderr="", stdout=json.dumps({"papers": [{"paper_id": "W1", "title": "Paper"}]}))
+        rejection = SimpleNamespace(stderr="ERROR: OpenAlex search failed with status 414\n", stdout=empty)
+        run = Mock(side_effect=[rejection, retry_result])
+        agent = Mock(return_value={"queries": json.dumps([rewritten])})
+        context = SimpleNamespace(agent=agent, request={"runDirectory": "sandbox"})
+        node = {"agentId": "codex", "prompt": "rewrite"}
+        with patch.object(subprocess, "run", run):
+            found = common["search_with_rewrite"](state, context, node, ["paper-search"])
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list], [original, rewritten])
+        self.assertEqual(agent.call_count, 1)
+        self.assertIn("HTTP 414", agent.call_args.args[3]["rejection_reason"])
+        self.assertEqual([paper["id"] for paper in found["candidates"]], ["W1"])
+        self.assertEqual(found["failed_queries"], [])
+
+        with patch.object(subprocess, "run", return_value=rejection) as repeated:
+            found = common["search_with_rewrite"](state, context, node, ["paper-search"])
+        self.assertEqual(repeated.call_count, 2)
+        self.assertEqual(agent.call_count, 2)
+        self.assertEqual(found["failed_queries"], [original])
+
+    def test_rate_limit_and_empty_model_output_allow_a_partial_report(self):
+        node = {"agentId": "codex", "prompt": "rewrite"}
+        context = SimpleNamespace(agent=Mock(), request={"runDirectory": "sandbox"})
+        response = SimpleNamespace(stderr="ERROR: OpenAlex search failed with status 429\n",
+                                   stdout=json.dumps({"papers": [], "errors": {}}))
+        with patch.object(subprocess, "run", return_value=response) as run:
+            found = common["search_with_rewrite"]({"queries": '["remote lab"]'}, context, node, ["paper-search"])
+            empty = common["search_with_rewrite"]({"queries": "[]"}, context, node, ["paper-search"])
+        self.assertEqual(run.call_count, 1)
+        context.agent.assert_not_called()
+        self.assertIn("OpenAlex 文献检索未完成", common["save"](found)["output"])
+        self.assertIn("模型没有返回可用的检索词", common["save"](empty)["output"])
 
     def test_download_returns_only_successful_original_attachment_links(self):
         class Library:

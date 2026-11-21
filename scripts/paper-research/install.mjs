@@ -6,6 +6,7 @@ import { createWorkflow } from "../../shared/workflows.mjs";
 import { isWorkflowEnabled } from "../../shared/workflow-status.mjs";
 import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
 import { contributionField, paperAnalysisId, upgradePublishedAnalysis } from "../paper-analysis/install.mjs";
+import { upgradePublishedPaperDownload } from "../paper-download/install.mjs";
 import { relocatePaperTools } from "./relocate-tools.mjs";
 
 const workflowId = "01340839-295d-4e72-a0a9-04e49cb2caaf";
@@ -131,7 +132,7 @@ async function updatePublished(desk, settings, entry, workflow) {
 
 // Only upgrade an existing published template during a desktop update.
 export async function upgradeInstalledPaperResearch(desk) {
-  let settings = await desk.platform.read();
+  let settings = await upgradePublishedPaperDownload(desk, await desk.platform.read());
   const analysis = settings.workflows.find(w => w.id === paperAnalysisId);
   const parent = settings.workflows.find(w => w.id === workflowId);
   if (!analysis?.draft.nodes.some(n => n.id === "synthesize")) return;

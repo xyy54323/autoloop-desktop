@@ -52,11 +52,49 @@ def source_url(paper):
     return "https://openalex.org/" + paper["id"]
 
 
-def search(state, command):
-    queries = dict.fromkeys(" ".join(term.split()) for term in model_list(state["queries"], "检索词"))
-    queries = [query for query in queries if 3 <= len(query) <= 160][:3]
+class QueryRejected(RuntimeError):
+    pass
+
+
+def openalex_papers(command, query, limit, remaining):
+    result = subprocess.run(
+        [*command, "search", "-s", "openalex", "-n", str(max(12, limit)), "--", query],
+        capture_output=True, check=True, timeout=remaining, encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    payload = json.loads(result.stdout)
+    # The pinned CLI sometimes reports upstream errors on stderr and still exits with code 0.
+    errors = payload.get("errors") or {}
+    diagnostic = (result.stderr or "") + "\n" + str(errors.get("openalex", ""))
+    status = re.search(r"OpenAlex search failed with status (\d{3})\b", diagnostic, re.I)
+    if not status:
+        status = re.search(r"\b(\d{3})\s+Client Error\b", diagnostic, re.I)
+    if status and status[1] in {"400", "413", "414", "422"}:
+        reason = "请求过长" if status[1] in {"413", "414"} else "请求参数或检索式无效"
+        raise QueryRejected(f"OpenAlex HTTP {status[1]}：{reason}")
+    if status or errors or "OpenAlex search error:" in diagnostic:
+        raise RuntimeError("OpenAlex 检索请求失败。")
+    return payload["papers"]
+
+
+def query_strings(raw):
+    terms = (" ".join(term.split()) for term in model_list(raw, "检索词"))
+    return list(dict.fromkeys(term for term in terms if term))[:3]
+
+
+def search(state, command, rewrite=None):
+    try:
+        queries = query_strings(state["queries"])
+    except ValueError:
+        if rewrite is None:
+            raise
+        queries = []
     if not queries:
-        raise ValueError("没有可用的检索词，请提供具体的研究方向。")
+        note = "模型没有返回可用的检索词，本轮未完成文献检索。"
+        if rewrite is None:
+            raise ValueError(note)
+        return {"candidates": [], "failed_queries": [], "search_timed_out": False, "search_note": note}
     max_papers = download_setting(state, "max_papers", 30, "最多下载篇数")
     minutes = download_setting(state, "search_timeout_minutes", 5, "搜索时限（分钟）")
     deadline = time.monotonic() + minutes * 60
@@ -70,24 +108,26 @@ def search(state, command):
             failed.extend(queries[index:])
             break
         try:
-            result = subprocess.run(
-                [*command, "search", "-s", "openalex", "-n", str(max(12, max_papers)), "--", query],
-                capture_output=True, check=True, timeout=remaining, encoding="utf-8",
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            payload = json.loads(result.stdout)
-            if payload.get("errors"):
-                failed.append(query)
-                continue
+            try:
+                papers = openalex_papers(command, query, max_papers, remaining)
+            except QueryRejected as error:
+                if rewrite is None:
+                    raise
+                revised = rewrite(query, str(error), deadline - time.monotonic())
+                if not revised or revised == query:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, 0)
+                papers = openalex_papers(command, revised, max_papers, remaining)
         except subprocess.TimeoutExpired:
             timed_out = True
             failed.extend(queries[index:])
             break
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
             failed.append(query)
             continue
-        for result_paper in payload["papers"]:
+        for result_paper in papers:
             paper_id = result_paper["paper_id"]
             title = result_paper["title"].strip()
             doi = normalized_doi(result_paper.get("doi") or "")
@@ -109,9 +149,27 @@ def search(state, command):
                 bool(previous["pdf_url"]), bool(previous["doi"])
             ):
                 candidates[key] = paper
-    if len(failed) == len(queries) and not timed_out:
-        raise RuntimeError("OpenAlex 文献检索失败，请检查本机网络、paper-search CLI 或接口限流后重试。")
-    return {"candidates": list(candidates.values()), "failed_queries": failed, "search_timed_out": timed_out}
+    note = ""
+    if len(failed) == len(queries):
+        note = "OpenAlex 文献检索未完成，本轮没有可用于对照的论文。"
+        if rewrite is None and not timed_out:
+            raise RuntimeError(note)
+    result = {"candidates": list(candidates.values()), "failed_queries": failed, "search_timed_out": timed_out}
+    return {**result, "search_note": note} if rewrite is not None else result
+
+
+def search_with_rewrite(state, context, node, command):
+    def rewrite(query, reason, remaining):
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, 0)
+        update = context.agent(node["agentId"], node["prompt"], "queries",
+                               {"rejected_query": query, "rejection_reason": reason},
+                               ["rejected_query", "rejection_reason"], cwd=context.request["runDirectory"],
+                               timeout=min(1, remaining / 60))
+        terms = query_strings(update["queries"])
+        return terms[0] if len(terms) == 1 else ""
+
+    return search(state, command, rewrite)
 
 
 def selected_papers(state):
@@ -426,7 +484,8 @@ def save(state):
     if prefix:
         prefix.append("")
     if not papers:
-        return {"output": "\n".join([*prefix, "没有找到符合研究方向的论文。"]), "downloaded_refs": []}
+        note = state.get("search_note") or "没有找到符合研究方向的论文。"
+        return {"output": "\n".join([*prefix, note]), "downloaded_refs": []}
     project = (state.get("project") or "").strip() or Path.cwd().name
     if not project or len(project) > 120:
         raise ValueError("请填写不超过 120 字的研究方向或项目名称。")
