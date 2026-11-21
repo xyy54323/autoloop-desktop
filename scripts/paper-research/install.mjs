@@ -1,9 +1,12 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { DeskService } from "../../backend/service.mjs";
 import { createWorkflow } from "../../shared/workflows.mjs";
 import { isWorkflowEnabled } from "../../shared/workflow-status.mjs";
+import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
 import { paperAnalysisId } from "../paper-analysis/install.mjs";
+import { relocatePaperTools } from "./relocate-tools.mjs";
 
 const workflowId = "01340839-295d-4e72-a0a9-04e49cb2caaf";
 const name = "文献研究";
@@ -49,22 +52,71 @@ export function paperResearchWorkflow(processing, analysis, defaultWorkspace) {
     ["check_papers", "extract", { label: "有论文", condition: { field: "downloaded_refs", op: "truthy" } }],
     ["check_papers", "no_papers", { label: "无论文" }], ["extract", "__end__"], ["no_papers", "__end__"],
   ].map(([source, target, options]) => ({ id: source + "-" + target, source, target, autoRoute: true, ...options }));
+  return withReportExport(flow, defaultWorkspace);
+}
+
+function withReportExport(workflow, defaultWorkspace) {
+  if (workflow.nodes.some(n => n.id === "export_report")) return workflow;
+  const flow = structuredClone(workflow);
+  const end = flow.positions?.end || { x: Math.max(...flow.nodes.map(n => n.x ?? 0)) + 250, y: 64 };
+  flow.fields.push({ name: "report_path", type: "string", default: "", reducer: "replace", description: "本轮 Markdown 报告的完整路径" });
+  flow.nodes.push({ id: "export_report", name: "保存研究报告", type: "python", x: end.x, y: end.y - 16, code: [
+    "from pathlib import Path",
+    "from tempfile import NamedTemporaryFile",
+    'root = Path(context.request["cwd"]).resolve()',
+    `if root == Path(${JSON.stringify(defaultWorkspace)}).resolve():`,
+    '    root = Path(context.request["runDirectory"]).resolve().parents[2]',
+    'folder = root / "文献研究" / context.request["session"]',
+    'folder.mkdir(parents=True, exist_ok=True)',
+    'report = folder / "研究报告.md"',
+    'with NamedTemporaryFile(dir=folder, delete=False) as temp:',
+    '    temporary = Path(temp.name)',
+    'try:',
+    '    text = state["output"]',
+    '    temporary.write_bytes((text if text.endswith("\\n") else text + "\\n").encode("utf-8"))',
+    '    temporary.replace(report)',
+    'finally:',
+    '    temporary.unlink(missing_ok=True)',
+    'return {"report_path": str(report)}',
+  ].join("\n") });
+  for (const edge of flow.edges) if (edge.target === "__end__") edge.target = "export_report";
+  flow.edges.push({ id: "export_report-end", source: "export_report", target: "__end__", autoRoute: true });
+  flow.positions = { ...flow.positions, end: { x: end.x + 244, y: end.y } };
   return flow;
+}
+
+async function updatePublished(desk, settings, entry, workflow) {
+  if (workflow === entry.draft) return settings;
+  const { publishedAt, ...active } = entry.published || {};
+  if (!isWorkflowEnabled(entry) || !isDeepStrictEqual(resolveWorkflowModules(entry.draft, settings.workflows), active))
+    throw new Error(`「${entry.draft.name}」含未发布的修改或已停用，无法直接更新正式版本。`);
+  return desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
 }
 
 export async function installPaperResearch(desk) {
   let settings = await desk.platform.read();
   let entry = settings.workflows.find(item => item.id === workflowId);
   const existing = Boolean(entry);
-  const processing = settings.workflows.find(entry => entry.published?.name === "论文处理");
+  const processingId = entry?.published?.nodes.find(n => n.id === "process_papers")?.moduleId
+    || settings.workflows.find(item => item.published?.name === "论文处理")?.id;
+  let processing = settings.workflows.find(item => item.id === processingId);
+  const workspace = path.join(desk.home, "desk", "paper-analysis-workspace");
+  for (const id of new Set(processing?.published?.nodes.filter(n => n.type === "module").map(n => n.moduleId))) {
+    const child = settings.workflows.find(item => item.id === id);
+    const repaired = await relocatePaperTools(child.draft, path.join(desk.home, "desk", "workflow-tools"));
+    settings = await updatePublished(desk, settings, child, repaired);
+  }
+  processing = settings.workflows.find(item => item.id === processingId);
+  entry = settings.workflows.find(item => item.id === workflowId);
   if (!entry) {
     const analysis = settings.workflows.find(item => item.id === paperAnalysisId);
     if (!isWorkflowEnabled(processing) || !isWorkflowEnabled(analysis))
       throw new Error("请先发布并启用论文处理与论文提取工作流。");
-    const workspace = path.join(desk.home, "desk", "paper-analysis-workspace");
     const workflow = paperResearchWorkflow(processing.published, analysis.published, workspace);
     settings = await desk.saveWorkflow({ workflow, revision: settings.revision, publish: true });
     entry = settings.workflows.find(item => item.id === workflowId);
+  } else {
+    settings = await updatePublished(desk, settings, entry, withReportExport(entry.draft, workspace));
   }
   if (processing?.folderId && !entry.folderId) await desk.organizeWorkflows({
     revision: settings.revision, action: "move", id: workflowId, folderId: processing.folderId,

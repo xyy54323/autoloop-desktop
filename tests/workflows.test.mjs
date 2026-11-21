@@ -24,9 +24,10 @@ import { translationWorkflow } from "../scripts/paper-translate/install.mjs";
 import { paperProcessingWorkflow } from "../scripts/paper-processing/install.mjs";
 import { paperAnalysisId } from "../scripts/paper-analysis/install.mjs";
 import { installPaperResearch } from "../scripts/paper-research/install.mjs";
+import { relocatePaperTools } from "../scripts/paper-research/relocate-tools.mjs";
 import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { pathToFileURL } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
 const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
 const runtimeAvailable = existsSync(python);
@@ -379,6 +380,25 @@ test("paper processing reuses one translation node until every five-paper batch 
   }
 });
 
+test("paper tool relocation preserves the pinned recipe and verifies its contents", async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.home, "desk", "workflow-tools");
+  await mkdir(directory);
+  const code = "def save(state): return state";
+  const hash = createHash("sha256").update(code).digest("hex").slice(0, 16);
+  const file = "paper_download_" + hash + ".py";
+  const source = path.join(f.home, "old", "desk", "workflow-tools", file);
+  const target = path.join(directory, file);
+  const nodeCode = value => "from runpy import run_path\nrecipe = run_path(" + JSON.stringify(value) + ")";
+  const draft = { nodes: [{ code: nodeCode(source) }, { agentProcedure: nodeCode(source), prompt: source }] };
+  await writeFile(target, code);
+  const migrated = await relocatePaperTools(draft, directory);
+  assert.deepEqual(migrated.nodes, [{ code: nodeCode(target) }, { agentProcedure: nodeCode(target), prompt: source }]);
+  assert.strictEqual(await relocatePaperTools(migrated, directory), migrated);
+  await writeFile(target, "other revision");
+  await assert.rejects(relocatePaperTools(draft, directory), /校验/);
+});
+
 test("literature research forwards the same topic and this run's PDFs, and skips extraction for an empty result", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const desk = new DeskService({ home: f.home });
@@ -395,6 +415,8 @@ test("literature research forwards the same topic and this run's PDFs, and skips
   analysis.name = "用户重命名的提取模块";
   analysis.cwd = path.join(f.home, "desk", "paper-analysis-workspace");
   await mkdir(analysis.cwd);
+  const projectDir = path.join(f.home, "研究项目");
+  await mkdir(projectDir);
   analysis.modulePorts = { inputs: ["input", "zotero_refs", "downloaded_refs"], outputs: ["output", "research_summary", "paper_analysis", "innovations"] };
   analysis.fields.push(field("zotero_refs", ""), field("downloaded_refs", []), field("research_summary", ""),
     field("paper_analysis", []), field("innovations", []));
@@ -411,8 +433,8 @@ test("literature research forwards the same topic and this run's PDFs, and skips
   assert.deepEqual(entry.errors, []);
   assert((await installPaperResearch(desk)).existing);
   for (const [session, topic, project, workspace] of [
-    ["topic", "开放研究问题", "papers", analysis.cwd], ["workspace", "", "papers", f.home],
-    ["empty", "研究问题", "empty", f.home], ["no-input", "", "", analysis.cwd],
+    ["topic", "开放研究问题", "papers", analysis.cwd], ["workspace", "", "papers", projectDir],
+    ["empty", "研究问题", "empty", projectDir], ["no-input", "", "", analysis.cwd],
   ]) {
     const start = f.events.length;
     const out = await f.invoke({ workflow: entry.id, session, cwd: workspace, initialState: { input: topic, project } });
@@ -425,6 +447,9 @@ test("literature research forwards the same topic and this run's PDFs, and skips
     assert.ok(!out.error, out.error);
     const run = await desk.platform.runRecord(session);
     assert.equal(run.status, "done");
+    const root = workspace === analysis.cwd ? f.home : projectDir;
+    assert.equal(run.state.report_path, path.join(root, "文献研究", session, "研究报告.md"));
+    assert.equal(await readFile(run.state.report_path, "utf8"), out.text + "\n");
     if (session === "empty") {
       assert.equal(out.text, "检索下载记录");
       assert(!steps.some(e => e.node === "extract"));
