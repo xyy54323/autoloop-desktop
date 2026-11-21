@@ -2,14 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DeskService } from "../backend/service.mjs";
 import { createWorkflow, generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs";
 import { installPaperAnalysis, paperAnalysisWorkflow } from "../scripts/paper-analysis/install.mjs";
-import { publishPaperProcessingReferences } from "../scripts/paper-processing/install.mjs";
+import { paperProcessingWorkflow, publishPaperProcessingReferences } from "../scripts/paper-processing/install.mjs";
+import { paperWorkflow } from "../scripts/paper-download/install.mjs";
+import { translationWorkflow } from "../scripts/paper-translate/install.mjs";
 import { paperResearchWorkflow, upgradeInstalledPaperResearch } from "../scripts/paper-research/install.mjs";
 
 const exec = promisify(execFile);
@@ -242,4 +244,119 @@ report = tool["report"]({**state,**project})["output"]
 assert "文献差异待核对" in report and "对比效果仍需验证" in report and "不可验证" not in report
 `;
   await exec(pdfPython, ["-B", "-c", run, script, root]);
+});
+
+test("published literature research downloads, translates and analyzes local PDFs with Zotero unavailable", { skip: !existsSync(python) }, async t => {
+  if (!await hasPdfModule(t)) return;
+  const home = await temp(t);
+  const workspace = path.join(home, "项目工作区");
+  const neutral = path.join(home, "desk", "paper-analysis-workspace");
+  await mkdir(workspace);
+  await mkdir(neutral, { recursive: true });
+  const desk = new DeskService({ home, python });
+  await writeFile(desk.platform.file, JSON.stringify({ version: 1, agents: [agent, { ...agent, id: "dsh" }], workflows: [] }));
+  const download = paperWorkflow("codex", path.join(root, "scripts/paper-download/workflow.py"));
+  download.modulePorts = { inputs: ["input", "project"], outputs: ["output", "downloaded_refs"] };
+  const translate = translationWorkflow({ script: translation, zotero: script, bridge: "unused" });
+  translate.modulePorts = { inputs: ["input"], outputs: ["output"] };
+  const analysis = paperAnalysisWorkflow({ agentId: "codex", script, zotero: script, translation, pdfPython, defaultCwd: neutral });
+  let settings = await desk.platform.read();
+  const publish = async draft => { settings = await desk.saveWorkflow({ revision: settings.revision, workflow: draft, publish: true }); };
+  const published = id => settings.workflows.find(w => w.id === id).published;
+  for (const item of [download, translate, analysis]) await publish(item);
+  const processing = paperProcessingWorkflow(published(download.id), published(translate.id));
+  await publish(processing);
+  const research = paperResearchWorkflow(published(processing.id), published(analysis.id), neutral);
+  await publish(research);
+  await upgradeInstalledPaperResearch(desk);
+  settings = await desk.platform.read();
+  const workflow = published(research.id);
+  assert(workflow.modules.process_papers.modules.download.nodes.some(n => n.name === "下载原文到工作区"));
+  await upgradeInstalledPaperResearch(desk);
+  assert.equal((await desk.platform.read()).revision, settings.revision);
+
+  const pdf = path.join(home, "sample.pdf");
+  const quote = "We measure precision on a held-out test collection.";
+  await exec(pdfPython, ["-B", "-c", `from pypdf import PdfWriter
+from pypdf.generic import NameObject, DictionaryObject, DecodedStreamObject
+import sys
+w = PdfWriter()
+p = w.add_blank_page(300,300)
+f = DictionaryObject({NameObject("/Type"):NameObject("/Font"),NameObject("/Subtype"):NameObject("/Type1"),NameObject("/BaseFont"):NameObject("/Helvetica")})
+p[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"):DictionaryObject({NameObject("/F1"): f})})
+s = DecodedStreamObject()
+s.set_data(b"BT /F1 11 Tf 20 240 Td (${quote}) Tj ET")
+p[NameObject("/Contents")] = w._add_object(s)
+w.write(sys.argv[1])`, pdf]);
+  const request = path.join(home, "request.json");
+  const runner = path.join(home, "run.py");
+  const runDirectory = path.join(home, "desk", "runs", "workspace-fixture");
+  await mkdir(runDirectory, { recursive: true });
+  await writeFile(request, JSON.stringify({ workflow, source: generateWorkflowCode(workflow), cwd: workspace, session: "workspace-fixture", runDirectory }));
+  await writeFile(runner, `import json, runpy, sys
+from pathlib import Path
+import workflow_runtime as runtime
+raw = Path(sys.argv[2]).read_bytes()
+real = runpy.run_path
+def denied(*args):
+    raise AssertionError("Zotero was called")
+def recipes(file):
+    tool = real(file)
+    name = Path(file).name
+    if name.startswith("paper_download_") or "paper-download" in str(file):
+        tool["Zotero"] = denied
+        papers = [{"id":"W1234", "title":"Open embedded lab", "doi":"10.1234/example", "pdf_url":"https://example.org/paper.pdf"},
+                  {"id":"W5678", "title":"Unavailable paper", "doi":"10.1234/missing", "pdf_url":""}]
+        tool["search_with_rewrite"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False,"search_note":""}
+        tool["download_pdf"] = lambda url: raw
+    if name.startswith("paper_translate_"):
+        def fragment(source, scratch, *args):
+            assert source.read_bytes() == raw
+            scratch.mkdir(exist_ok=True)
+            out = {}
+            for mode in ["mono", "dual"]:
+                path = scratch / (mode + ".pdf")
+                path.write_bytes(raw)
+                out[mode] = str(path)
+            return out
+        tool["translate_fragments"] = fragment
+    return tool
+runpy.run_path = recipes
+class Fixture(runtime.WorkflowContext):
+    def agent(self, aid, prompt, output, state, inputs, **kwargs):
+        step = self.current_node.get()
+        if step == "plan":
+            return {output:'["remote embedded labs"]'}
+        if step == "screen":
+            return {output:'["W1234","W5678"]'}
+        if step == "focus":
+            return {output:"项目需要测试远程实验。"}
+        if step == "analyze":
+            assert state["paper"]["link"].endswith(".pdf")
+            claim = {"page":1,"claim":"使用留出测试集","quote":"${quote}"}
+            return {output:json.dumps({"research_method":[claim]})}
+        return {output:'{"items":[],"ideas":[]}'}
+runtime.WorkflowContext = Fixture
+request = json.loads(Path(sys.argv[1]).read_text(encoding="utf8"))
+scope = {}
+exec(request["source"],scope)
+initial = {field["name"]:field["default"] for field in request["workflow"]["fields"]}
+initial["input"] = "remote embedded labs"
+final = scope["build_graph"](Fixture(request),None).invoke(initial,{"recursion_limit":500})
+print(json.dumps(final,ensure_ascii=False))
+`);
+  const { stdout } = await exec(python, ["-B", runner, request, pdf], {
+    timeout: 45000, maxBuffer: 4_000_000, env: { ...process.env, PYTHONPATH: path.join(root, "runtime"), PYTHONIOENCODING: "utf-8" },
+  });
+  const state = JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
+  const folder = path.join(workspace, "文献研究", "workspace-fixture");
+  assert.equal(state.report_path, path.join(folder, "研究报告.md"));
+  assert.deepEqual(state.downloaded_refs, [path.join(folder, "论文", "W1234", "原文.pdf")]);
+  assert.equal(state.paper_analysis[0].research_method[0].page, 1);
+  const content = await readFile(pdf);
+  for (const label of ["原文", "中文版", "中英对照版"])
+    assert.deepEqual(await readFile(path.join(folder, "论文", "W1234", label + ".pdf")), content);
+  assert.match(state.output, /缺少开放 PDF/);
+  assert.match(state.output, /\[原文\]\(/);
+  assert.doesNotMatch(state.output, /zotero:\/\//i);
 });

@@ -8,6 +8,7 @@ import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
 import { contributionField, paperAnalysisId, upgradePublishedAnalysis } from "../paper-analysis/install.mjs";
 import { installPaperTool, installZoteroTool, upgradePublishedPaperDownload } from "../paper-download/install.mjs";
 import { relocatePaperTools } from "./relocate-tools.mjs";
+import { upgradeWorkspacePaperResearch } from "./workspace.mjs";
 
 const workflowId = "01340839-295d-4e72-a0a9-04e49cb2caaf";
 const name = "文献研究";
@@ -175,7 +176,9 @@ export async function upgradeInstalledPaperResearch(desk) {
   if (workflow && !workflow.nodes.some(n => n.id === "export_papers"))
     workflow = withPaperFiles(workflow, workspace, await installPaperExportTools(desk));
   settings = await upgradePublishedAnalysis(desk, settings);
-  if (parent && workflow !== parent.draft) await desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
+  if (parent && workflow !== parent.draft)
+    settings = await desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
+  await upgradeWorkspacePaperResearch(desk, settings, workflowId);
 }
 
 export async function installPaperResearch(desk, { pdfTools } = {}) {
@@ -215,6 +218,7 @@ export async function installPaperResearch(desk, { pdfTools } = {}) {
   if (processing?.folderId && !entry.folderId) await desk.organizeWorkflows({
     revision: settings.revision, action: "move", id: workflowId, folderId: processing.folderId,
   });
+  if (!pdfTools) await upgradeWorkspacePaperResearch(desk, await desk.platform.read(), workflowId);
   return { id: workflowId, name: entry.draft.name, existing, enabled: isWorkflowEnabled(entry) };
 }
 

@@ -147,6 +147,8 @@ def extract_pages(filename):
 def read_paper(state, python):
     current, *remaining = state["paper_queue"]
     paper = {key: current[key] for key in ("id", "key", "title", "doi")}
+    if current.get("link"):
+        paper["link"] = current["link"]
     try:
         completed = subprocess.run(
             [python, "-B", __file__, "--extract", current["path"]],
@@ -206,6 +208,8 @@ def verified_claims(raw, paper):
 def save_paper(state):
     paper = state["paper"]
     result = {key: paper[key] for key in ("id", "key", "title", "doi")}
+    if paper.get("link"):
+        result["link"] = paper["link"]
     result["partial"] = bool(paper.get("omitted_pages")) or any(page["partial"] for page in paper.get("pages", []))
     issues = []
     if paper.get("error"):
@@ -257,7 +261,7 @@ def contributions(state, context, agent, prompt, default_cwd):
         return result([], "项目材料分析未完成。请检查 Agent 连接后重试。")
     if not isinstance(proposals, list):
         return result([], "项目材料分析结果格式异常，需要重新核查。")
-    citations = {claim["id"]: {"title": paper["title"], "key": paper["key"], "page": claim["page"], "id": claim["id"]}
+    citations = {claim["id"]: {"title": paper["title"], "key": paper["key"], "link": paper_link(paper), "page": claim["page"], "id": claim["id"]}
                  for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])}
     items = []
     for raw in proposals:
@@ -368,13 +372,17 @@ def markdown_cell(value):
     return summarize_text(value, 1000).replace("|", r"\|")
 
 
+def paper_link(paper):
+    return paper.get("link") or f"zotero://select/library/items/{paper['key']}"
+
+
 def report(state):
     lines = ["## 1. 本项目研究问题摘要", state["research_summary"], "", "## 2. 逐篇论文分析表"]
     papers = state["paper_analysis"]
     if papers:
         lines.extend(["| 论文 | " + " | ".join(FIELDS.values()) + " |", "|---|---|---|---|---|"])
     for paper in papers:
-        title = f"[{markdown_cell(paper['title'])}](zotero://select/library/items/{paper['key']})"
+        title = f"[{markdown_cell(paper['title'])}]({paper_link(paper)})"
         if paper.get("partial"):
             title += "（部分页或文字未提取）"
         cells = []
@@ -399,7 +407,7 @@ def report(state):
                       f"- 项目依据：{source['path']} 第 {source['line']} 行 · {summarize_text(source['quote'])}"])
         closest = item["closest"]
         if closest:
-            lines.append(f"- 本轮最接近的论文：[{markdown_cell(closest['title'])}](zotero://select/library/items/{closest['key']})，PDF 第 {closest['page']} 页（{closest['id']}）。{item['difference']}")
+            lines.append(f"- 本轮最接近的论文：[{markdown_cell(closest['title'])}]({paper_link(closest)})，PDF 第 {closest['page']} 页（{closest['id']}）。{item['difference']}")
             comparison = {"different": "与该论文存在上述差异", "covered": "该论文已覆盖此做法，当前仅能确认项目实现", "uncertain": "尚不能判断差异"}
             lines.append(f"- 文献对比结论：{comparison[item['comparison']]}。")
         else:

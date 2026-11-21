@@ -182,6 +182,21 @@ def translated_modes(attachments, translations):
     return {mode for mode, title in translations.items() if title in done}
 
 
+def translate_fragments(source, scratch, context, command, bridge, missing):
+    scratch.mkdir(exist_ok=True)
+    node = context.nodes[context.current_node.get()]
+    callback_context = copy_context()
+
+    def fragment(text):
+        outcome = callback_context.run(
+            context.agent, node["agentId"], node["prompt"], "paper_segment",
+            {"segment": text}, ["segment"], context_key="", cwd=str(scratch), timeout=2,
+        )
+        return outcome["paper_segment"]
+
+    return translate_pdf(source, scratch, command, context.request["node"], bridge, fragment, missing)
+
+
 def translate_slot(state, context, common, folder, command, bridge, index):
     if index >= len(state["papers"]):
         return {}
@@ -196,19 +211,7 @@ def translate_slot(state, context, common, folder, command, bridge, index):
         if missing:
             source = attachment_path(zotero, paper, attachments, versions)
             scratch = Path(context.request["runDirectory"]) / f"paper-{key}"
-            scratch.mkdir(exist_ok=True)
-            node = context.nodes[context.current_node.get()]
-            callback_context = copy_context()
-
-            def fragment(text):
-                outcome = callback_context.run(
-                    context.agent, node["agentId"], node["prompt"],
-                    "paper_segment", {"segment": text}, ["segment"],
-                    context_key="", cwd=str(scratch), timeout=2,
-                )
-                return outcome["paper_segment"]
-
-            result["files"] = translate_pdf(source, scratch, command, context.request["node"], bridge, fragment, missing)
+            result["files"] = translate_fragments(source, scratch, context, command, bridge, missing)
     except (ValueError, RuntimeError) as error:
         result["error"] = str(error)
     except OSError:
