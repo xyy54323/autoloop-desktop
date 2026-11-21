@@ -23,7 +23,7 @@ export function paperProcessingWorkflow(download, translate) {
     { name: "processed_count", type: "number", default: 0, reducer: "replace", description: "已处理的原文数量" },
     { name: "translation_summaries", type: "list", default: [], reducer: "append", description: "各批翻译结果" },
   );
-  workflow.modulePorts = { inputs: ["input", "project"], outputs: ["output"] };
+  workflow.modulePorts = { inputs: ["input", "project"], outputs: ["output", "downloaded_refs"] };
   const call = (id, label, source, inputs, outputs, x) => ({
     id, name: label, type: "module", moduleId: source.id, moduleVersion: source.publishedAt,
     inputs, outputs, x, y: 110,
@@ -107,6 +107,17 @@ async function publishPorts(desk, entry, workflow, inputs, outputs, revision) {
   if (entry.enabled === false) await desk.setWorkflowEnabled({ revision: saved.revision, id: entry.id, enabled: false });
 }
 
+export async function publishPaperProcessingReferences(desk, settings) {
+  const entry = settings.workflows.find(item => item.published?.name === name);
+  if (!entry || entry.enabled === false || entry.published.modulePorts?.outputs?.includes("downloaded_refs")) return false;
+  assertPublishedDraft(entry, settings.workflows);
+  if (!entry.draft.fields.some(field => field.name === "downloaded_refs" && field.type === "list")) {
+    throw new Error("「论文处理」缺少论文附件清单，请先更新该模块。");
+  }
+  await publishPorts(desk, entry, structuredClone(entry.draft), [], ["downloaded_refs"], settings.revision);
+  return true;
+}
+
 export async function installPaperProcessing(desk = new DeskService({ home: process.env.AUTOLOOP_DESK_HOME })) {
   let settings = await desk.platform.read();
   const existing = settings.workflows.find(entry => entry.draft.name === name);
@@ -115,9 +126,16 @@ export async function installPaperProcessing(desk = new DeskService({ home: proc
   if (existing) {
     if (!existing.published) throw new Error("已有同名未发布工作流，请核对后再安装。");
     assertPublishedDraft(existing, settings.workflows);
-    if (existing.draft.nodes.some(node => node.id === "translate" && node.type === "module" && node.moduleId === translate.id))
-      return { id: existing.id, name, enabled: existing.enabled, existing: true };
+    if (existing.draft.nodes.some(node => node.id === "translate" && node.type === "module" && node.moduleId === translate.id)) {
+      const updated = await publishPaperProcessingReferences(desk, settings);
+      return { id: existing.id, name, enabled: existing.enabled, existing: true, updated };
+    }
     const workflow = upgradePaperProcessing(existing.draft, download.published, translate.published);
+    const ports = existing.draft.modulePorts;
+    workflow.modulePorts = {
+      inputs: ports?.inputs || ["input", "project"],
+      outputs: [...new Set([...(ports?.outputs || ["output"]), "downloaded_refs"])],
+    };
     const saved = await desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
     if (existing.enabled === false)
       await desk.setWorkflowEnabled({ revision: saved.revision, id: workflow.id, enabled: false });
