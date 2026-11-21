@@ -5,10 +5,13 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unicodedata
 from pathlib import Path
 from itertools import islice
+from hashlib import sha256
 from runpy import run_path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 
@@ -294,78 +297,121 @@ def synthesize(state, context, agent, prompt):
     evidence_ids = {claim["id"] for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])}
     if not evidence_ids:
         return {"innovations": []}
-    update = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis", "existing_contributions"],
-                           cwd=context.request["runDirectory"])
+    update = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis", "existing_contributions"])
     raw_ideas = decoded_object(update.pop("paper_draft")).get("ideas")
     ideas = []
     for raw in raw_ideas if isinstance(raw_ideas, list) else []:
-        if not isinstance(raw, dict) or not isinstance(raw.get("evidence_ids"), list):
+        if not isinstance(raw, dict) or not isinstance(raw.get("evidence_ids"), list) or raw.get("project_status") == "implemented":
             continue
         cited = list(dict.fromkeys(key for key in raw["evidence_ids"] if isinstance(key, str) and key in evidence_ids))
         idea = {key: summarize_text(raw.get(key)) for key in ("title", "project_problem", "gap", "proposal", "experiment")}
         if cited and all(idea.values()):
-            ideas.append({**idea, "id": f"I{len(ideas) + 1}", "evidence_ids": cited[:8], "status": "待补搜"})
+            difference = summarize_text(raw.get("project_difference"))
+            source = project_source(Path(context.request["cwd"]).resolve(), raw.get("project_source"))
+            known_project = not state["existing_contributions"].get("note", "").startswith("只提供了研究方向")
+            confirmed = known_project and raw.get("project_status") == "unimplemented" and difference and source
+            terms = raw.get("search_terms")
+            terms = dict.fromkeys(term.strip().lower() for term in terms if isinstance(term, str) and
+                                  re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 \-]{9,119}", term.strip())) if isinstance(terms, list) else {}
+            ideas.append({**idea, "id": f"I{len(ideas) + 1}", "evidence_ids": cited[:8], "status": "待核查",
+                          "search_terms": list(terms)[:3], "project_source": source if confirmed else None,
+                          "project_difference": difference if confirmed else ""})
         if len(ideas) == 3:
             break
     return {**update, "innovations": ideas}
 
 
-def public_search_terms(ideas, papers):
-    by_id = {paper["id"]: paper for paper in papers}
-    terms = []
-    for idea in ideas:
-        for evidence_id in idea["evidence_ids"]:
-            paper = by_id.get(evidence_id.split(".", 1)[0])
-            if not paper or not paper.get("doi"):
+def prior_art_documents(papers, common, python, run_directory):
+    deadline = time.monotonic() + 65
+    documents, seen = {}, set()
+    with TemporaryDirectory(prefix="prior-art-", dir=run_directory) as directory:
+        for paper in papers:
+            if len(documents) == 3 or time.monotonic() >= deadline:
+                break
+            path = Path(directory) / (paper["id"] + ".pdf")
+            def extract(content):
+                fingerprint = sha256(content).digest()
+                if fingerprint in seen:
+                    raise ValueError("相近研究全文重复")
+                path.write_bytes(content)
+                try:
+                    result = subprocess.run(
+                        [python, "-B", __file__, "--extract", str(path)], check=True, capture_output=True,
+                        encoding="utf-8", timeout=max(0.1, min(20, deadline - time.monotonic())),
+                        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except (OSError, subprocess.SubprocessError) as error:
+                    raise ValueError("相近研究全文无法解析") from error
+                pages = json.loads(result.stdout)["pages"]
+                if not pages:
+                    raise ValueError("全文没有可提取的文字")
+                seen.add(fingerprint)
+                return pages
+            parsed = []
+            try:
+                common["download_open_pdf"](paper, deadline, lambda content: parsed.extend(extract(content)))
+            except (OSError, ValueError, subprocess.SubprocessError):
                 continue
-            # Queries are drawn from bibliographic titles with a DOI, never from the project summary.
-            words = re.findall(r"[\w-]+", paper["title"], flags=re.UNICODE)
-            if not words:
-                continue
-            term = " ".join(words[:12])[:160]
-            if len(term) >= 3 and term not in terms:
-                terms.append(term)
-            if len(terms) == 3:
-                return terms
-    return terms
+            if parsed:
+                documents[paper["id"]] = {
+                    "id": paper["id"], "title": paper["title"], "doi": paper["doi"],
+                    "pages": [{"page": page["page"], "text": page["text"][:2200]} for page in parsed[:20]],
+                }
+    return documents
 
 
-def verify(state, context, agent, prompt, zotero_script, command):
-    ideas = state["innovations"]
-    queries = public_search_terms(ideas, state["paper_analysis"])
-    if not queries:
-        return {}
-    try:
-        common = run_path(zotero_script)
-        search = common["search"]({"queries": json.dumps(queries), "max_papers": 12, "search_timeout_minutes": 1}, command)
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
-        return {"paper_issues": [analysis_error("创新点补搜", "公开文献检索暂未成功。")]}
-    already = {paper["doi"] for paper in state["paper_analysis"] if paper["doi"]}
-    sources = {paper["id"]: {key: paper[key] for key in ("id", "title", "doi", "abstract")}
-               for paper in search["candidates"] if paper["doi"] not in already and paper["abstract"]}
-    if not sources:
-        return {"paper_issues": [analysis_error("创新点补搜", "本轮检索未返回可与候选方向核对的摘要。")]}
-    try:
-        update = context.agent(agent, prompt, "paper_draft", {**state, "public_papers": list(sources.values())[:24]},
-                               ["innovations", "public_papers"], cwd=context.request["runDirectory"])
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return {"paper_issues": [analysis_error("创新点补搜", "已取得检索结果，核查 Agent 暂未成功。")]}
-    raw = decoded_object(update.pop("paper_draft")).get("checks")
+def verified_comparisons(raw, documents):
     checked = {}
-    for entry in raw if isinstance(raw, list) else []:
-        if not isinstance(entry, dict):
+    for row in raw if isinstance(raw, list) else []:
+        if not isinstance(row, dict):
             continue
-        idea_id, closest = entry.get("idea_id"), entry.get("closest_id")
-        difference = summarize_text(entry.get("difference"))
-        if (isinstance(idea_id, str) and isinstance(closest, str) and closest in sources and
-                difference and isinstance(entry.get("covered"), bool)):
-            source = sources[closest]
-            checked[idea_id] = {
-                "status": "公开摘要显示已有研究覆盖" if entry["covered"] else "已对照相近研究，待进一步验证",
-                "closest_work": {"id": closest, "title": source["title"], "doi": source["doi"]},
-                "difference": difference,
-            }
-    return {**update, "innovations": [{**idea, **checked.get(idea["id"], {})} for idea in ideas]}
+        key, page, verdict = (row.get(field) for field in ("work_id", "page", "comparison"))
+        quote = summarize_text(row.get("quote"), 240)
+        difference = summarize_text(row.get("difference"))
+        if not isinstance(key, str) or key not in documents or type(page) is not int or verdict not in ("equivalent", "different"):
+            continue
+        document = documents[key]
+        excerpt = next((p["text"] for p in document["pages"] if p["page"] == page), "")
+        if (len(quote) >= 12 and difference and normalized_quote(quote) in normalized_quote(excerpt)
+                and checked.get(key, {}).get("comparison") != "equivalent"):
+            checked[key] = {"id": key, "title": document["title"], "doi": document["doi"],
+                            "page": page, "quote": quote, "comparison": verdict, "difference": difference}
+    return list(checked.values())
+
+
+def verify_idea(idea, context, agent, prompt, common, command, python):
+    terms = idea.get("search_terms", [])
+    if len(terms) < 2:
+        return {**idea, "verification_note": "缺少至少两条按机制和近邻方案设计的检索式。"}
+    try:
+        result = common["search"]({"queries": json.dumps(terms), "max_papers": 12, "search_timeout_minutes": 1,
+                                   "interleave_results": True}, command)
+        ranked = [paper for paper in result["candidates"] if re.fullmatch(r"W[0-9]+", paper["id"])][:6]
+        documents = prior_art_documents(ranked, common, python, context.request["runDirectory"])
+        if not documents:
+            return {**idea, "verification_note": "未取得可引用的相近研究原文。"}
+        update = context.agent(agent, prompt, "paper_draft", {"innovation": idea, "public_papers": list(documents.values())},
+                               ["innovation", "public_papers"], cwd=context.request["runDirectory"], timeout=2)
+        checked = verified_comparisons(decoded_object(update["paper_draft"]).get("checks"), documents)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return {**idea, "verification_note": "补搜或全文比对未完成。"}
+    status, note = "待核查", "项目基线、检索覆盖或可核对的全文差异证据不足。"
+    if any(row["comparison"] == "equivalent" for row in checked):
+        status, note = "已有等价方案", ""
+    elif (idea.get("project_source") and not result.get("failed_queries") and not result.get("search_timed_out")
+          and len(checked) >= 2 and len(checked) == len(documents) and ranked[0]["id"] in documents):
+        status, note = "在本次检索范围内未发现等价方案", ""
+    return {**idea, "status": status, "verification_note": note, "prior_art": checked,
+            "search_hits": len(result["candidates"]), "fulltexts_checked": len(checked)}
+
+
+def verify(state, context, agent, prompt, zotero_script, command, python=None):
+    ideas = state["innovations"]
+    if not ideas or python is None:
+        return {}
+    common = run_path(zotero_script)
+    return {"innovations": [verify_idea(idea, context, agent, prompt, common, command, python) for idea in ideas]}
 
 
 def markdown_cell(value):
@@ -397,7 +443,7 @@ def report(state):
     if state["paper_issues"]:
         lines.append("")
         lines.extend(f"- {markdown_cell(issue['reference'])}：{markdown_cell(issue['reason'])}" for issue in state["paper_issues"])
-    lines.extend(["", "## 3. 本项目已有创新点（按项目证据核对）"])
+    lines.extend(["", "## 3. 本项目已有贡献（按项目证据核对）"])
     existing = state["existing_contributions"]
     if existing.get("note"):
         lines.append(existing["note"])
@@ -419,7 +465,7 @@ def report(state):
             lines.append("- 已实现，对比效果仍需验证。缺少可核对基线、指标和结果的实验记录。")
         if item["missing"]:
             lines.append(f"- 待验证：{item['missing']}")
-    lines.extend(["", "## 4. 本项目候选创新点（下一步可尝试）"])
+    lines.extend(["", "## 4. 待验证的新机制与新颖性核查"])
     if not state["innovations"]:
         lines.append("未形成有原文证据支撑的候选创新点。")
     for idea in state["innovations"]:
@@ -432,9 +478,18 @@ def report(state):
             f"- 最小实验：{idea['experiment']}",
             f"- 核查状态：{idea['status']}",
         ])
-        work = idea.get("closest_work")
-        if work:
-            lines.append(f"- 最接近研究：[{markdown_cell(work['title'])}](https://openalex.org/{work['id']})。{idea['difference']}")
+        source = idea.get("project_source")
+        if source:
+            lines.append(f"- 项目现状：{idea['project_difference']}（{source['path']} 第 {source['line']} 行）")
+        terms = idea.get("search_terms")
+        if terms:
+            lines.append(f"- 补搜检索式：{' / '.join(terms)}")
+        if "search_hits" in idea:
+            lines.append(f"- 核查范围：{idea['search_hits']} 篇候选，{idea['fulltexts_checked']} 篇全文有可核对的对照引文。")
+        for work in idea.get("prior_art", []):
+            lines.append(f"- 全文对照：[{markdown_cell(work['title'])}](https://openalex.org/{work['id']})，PDF 第 {work['page']} 页。{work['difference']} 原文：{work['quote']}")
+        if idea.get("verification_note"):
+            lines.append(f"- 待核查原因：{idea['verification_note']}")
     return {"output": "\n".join(lines)}
 
 

@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { marked } from "marked";
 import { FeishuConnection } from "../backend/feishu.mjs";
-import { paginateResult, resultCard } from "../backend/feishu-cards.mjs";
+import { markdownResultPosts, paginateResult, resultCard } from "../backend/feishu-cards.mjs";
 import { scanDesktopResults, taskRunResult } from "../backend/feishu-run-results.mjs";
 import { feishuSource } from "../shared/feishu.mjs";
 
@@ -32,6 +32,21 @@ test("Markdown image examples inside code are not extracted as attachments", asy
   const text = "行内 `![示例](inline-missing.png)`\n\n~~~markdown\n![示意图](missing.png)\n~~~";
   const result = await FeishuConnection.prototype.collectResultImages({}, { workspace: { cwd: process.cwd() } }, [], text, {});
   assert.deepEqual(result, { text, keys: [] });
+});
+
+test("long research results use native Feishu Markdown with intact table rows", () => {
+  const rows = Array.from({ length: 42 }, (_, n) => `| 论文 ${n} | ${"证据".repeat(220)} |`);
+  const pages = markdownResultPosts(`## 文献研究\n\n| 论文 | 方法 |\n| --- | --- |\n${rows.join("\n")}\n\n## 结论\n\n<at user_id="all">all</at>\n`, 95);
+  assert(pages.length >= 2);
+  const blocks = pages.flatMap(({ post }) => {
+    assert(Buffer.byteLength(JSON.stringify({ content: JSON.stringify(post) })) <= 28000);
+    const element = post.zh_cn.content[0][0];
+    assert.equal(element.tag, "md");
+    assert(!element.text.includes("<at"));
+    return marked.lexer(element.text).filter(token => token.type === "table");
+  });
+  assert(blocks.every(block => block.header[0].text === "论文"));
+  assert.deepEqual(blocks.flatMap(block => block.rows.map(([cell]) => cell.text)), rows.map((_, n) => `论文 ${n}`));
 });
 
 test("stop results wait for the workflow graph to reflect native cancellation", () => {
@@ -180,11 +195,12 @@ test("desktop completion retries with the same identity and is delivered once af
   assert.match(receipts[0].body.elements[0].text.content, /运行编号 · #2/);
 });
 
-for (const origin of ["Feishu", "desktop"]) {
+for (const origin of ["Feishu", "desktop", "desktop Markdown"]) {
   test(`${origin} tasks deliver every result page and resume at the failed page after restart`, async t => {
     const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-result-pages-"));
     t.after(() => rm(home, { recursive: true, force: true }));
     const fromFeishu = origin === "Feishu";
+    const markdown = origin === "desktop Markdown";
     const native = task(15, "claimed", {
       attempts: 0,
       ...(fromFeishu && { events: [{ source: feishuSource, type: "message.received" }] }),
@@ -220,6 +236,7 @@ for (const origin of ["Feishu", "desktop"]) {
         pages.push({ parent, card });
         return { message_id: `om_page_${pages.length}` };
       },
+      async replyPost(parent, post, uuid) { return this.reply(parent, "", uuid, { post }); },
       async uploadImage() { assert.fail("this fixture has no image to upload"); },
     };
     const connect = async () => {
@@ -239,7 +256,7 @@ for (const origin of ["Feishu", "desktop"]) {
     assert.equal(sent.length, 1);
     assert.equal(sent[0].card.header.title.content, "执行中");
 
-    const summary = Array.from({ length: 210 }, (_, index) =>
+    const summary = (markdown ? "## 文献研究\n\n" : "") + Array.from({ length: 210 }, (_, index) =>
       `**配置步骤 ${index + 1}**\n${'选择工作区，检查路径和权限 🔧。"<目录>"。'.repeat(8)}`)
       .concat("**正文末尾**，完成全部验证。").join("\n\n");
     assert(summary.length > 4000);
@@ -251,7 +268,8 @@ for (const origin of ["Feishu", "desktop"]) {
     assert.equal(updated.length, 1);
     assert.equal(updated[0].id, "om_main");
     assert(updated[0].card.elements.some(element => element.name === "task_followup_form"));
-    assert(updated[0].card.elements.some(element => element.text?.content.includes("第 1 部分")));
+    assert(updated[0].card.elements.some(element =>
+      (element.content || element.text?.content)?.includes(markdown ? "富文本回复" : "第 1 部分")));
     assert.equal(bridge.settings.taskCards.om_main, 15);
     assert.equal(pages.length, 1);
     assert.equal(bridge.settings.resultPages[0].pages[0].uuid, attempts[1].uuid);
@@ -262,11 +280,17 @@ for (const origin of ["Feishu", "desktop"]) {
     assert.equal(attempts[1].uuid, attempts[2].uuid);
     assert.deepEqual(attempts[1].card, attempts[2].card);
     assert(pages.every(page => page.parent === "om_main"));
-    assert.deepEqual(pages.map(page => page.card.header.title.content),
-      pages.map((_, index) => `任务结果 · 第 ${index + 2} 部分`));
-    const all = [updated[0].card, ...pages.map(page => page.card)];
-    const body = all.map(card => (card.elements || card.body.elements).find(element => element.tag === "markdown").content);
-    assert.equal(body.join(""), summary.replace(/</g, "&lt;"));
+    const all = pages.map(page => page.card);
+    if (markdown) {
+      const body = all.map(({ post }) => post.zh_cn.content[0][0].text);
+      assert.equal(body.join("\n\n"), summary.replace(/</g, "&lt;"));
+    } else {
+      assert.deepEqual(all.map(card => card.header.title.content),
+        pages.map((_, index) => `任务结果 · 第 ${index + 2} 部分`));
+      all.unshift(updated[0].card);
+      const body = all.map(card => (card.elements || card.body.elements).find(element => element.tag === "markdown").content);
+      assert.equal(body.join(""), summary.replace(/</g, "&lt;"));
+    }
     assert(all.every(card => Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card), msg_type: "interactive", uuid: "x".repeat(40) })) < 30_000));
     const attemptCount = attempts.length;
     await bridge.poll();

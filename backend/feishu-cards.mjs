@@ -1,4 +1,5 @@
 import { approvalCommentLimit } from "../shared/approval-card.mjs";
+import { marked } from "marked";
 import { taskNumber } from "../shared/task-identity.mjs";
 import { workspaceAccessLabels } from "../shared/workspace-access.mjs";
 import { fencedCodeRanges, transformMarkdownProse } from "./feishu-markdown.mjs";
@@ -18,7 +19,7 @@ const card = (title, color, elements) => ({
 const resultContinuesLabel = "结果 · 第 1 部分。其余内容见此卡片的回复。";
 const fitsMessageCard = card => Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) })) <= 28_000;
 
-export function paginateResult(summary, renderFirst, taskId, titlePrefix = "任务结果") {
+export function paginateResult(summary, renderFirst, taskId, titlePrefix = "任务结果", renderContinuation) {
   const whole = renderFirst(summary, false);
   if (fitsMessageCard(whole)) return { first: whole, preview: summary, following: [] };
 
@@ -76,13 +77,71 @@ export function paginateResult(summary, renderFirst, taskId, titlePrefix = "任�
   const following = [];
   while (offset < summary.length) {
     const title = `${titlePrefix} · 第 ${following.length + 2} 部分`;
-    const render = text => card(title, "green", [
+    const render = renderContinuation || (text => card(title, "green", [
       ...(taskId ? [paragraph(`任务编号 · #${taskId}`)] : []),
       formatted(text),
-    ]);
+    ]));
     following.push(render(take(render)));
   }
   return { first: renderFirst(preview, true), preview, following };
+}
+
+export const markdownResultNotice = "完整结果见此卡片下方的富文本回复。";
+
+export function markdownResultPosts(summary = "", taskId) {
+  const tokens = marked.lexer(summary, { gfm: true });
+  if (!tokens.some(token => ["heading", "table", "blockquote"].includes(token.type))) return [];
+  const posts = [];
+  const title = taskId ? `任务 #${taskId} · 完整结果` : "完整结果";
+  const message = text => ({ zh_cn: { title, content: [[{ tag: "md",
+    text: transformMarkdownProse(text, prose => prose.replace(/<(?!https?:\/\/[^>\s]+>)/gi, "&lt;")) }]] } });
+  let page = "";
+  const flush = () => {
+    if (page.trim()) posts.push({ post: message(page.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd()) });
+    page = "";
+  };
+  const append = text => {
+    if (fitsMessageCard(message(page + text))) {
+      page += text;
+      return;
+    }
+    flush();
+    if (fitsMessageCard(message(text))) page = text;
+    else {
+      const { first, following } = paginateResult(text, message, taskId, title, message);
+      posts.push(...[first, ...following].map(post => ({ post })));
+    }
+  };
+  for (const token of tokens) {
+    if (token.type !== "table" || fitsMessageCard(message(page + token.raw))) {
+      append(token.raw);
+      continue;
+    }
+    if (fitsMessageCard(message(token.raw))) {
+      flush();
+      append(token.raw);
+      continue;
+    }
+    const [header, delimiter, ...rows] = token.raw.trimEnd().split("\n");
+    const columns = `${header}\n${delimiter}\n`;
+    let chunk = columns;
+    for (const [index, row] of rows.entries()) {
+      if (!fitsMessageCard(message(chunk + row))) {
+        if (chunk !== columns) append(chunk + "\n");
+        flush();
+        chunk = columns;
+      }
+      if (fitsMessageCard(message(columns + row))) chunk += row + "\n";
+      else {
+        const fields = token.rows[index].map((cell, col) => `**${token.header[col].text}**\n\n${cell.text}\n\n`);
+        for (const field of fields) append(field);
+        flush();
+      }
+    }
+    if (chunk !== columns) append(chunk + "\n");
+  }
+  flush();
+  return posts;
 }
 
 export function taskCard(workspaces, issuedAt = Date.now(), workflows = []) {

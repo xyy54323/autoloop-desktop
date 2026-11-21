@@ -15,7 +15,7 @@ from socket import getaddrinfo
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 
 def download_setting(state, name, default, label):
@@ -78,9 +78,9 @@ def openalex_papers(command, query, limit, remaining):
     return payload["papers"]
 
 
-def query_strings(raw):
+def query_strings(raw, limit=3):
     terms = (" ".join(term.split()) for term in model_list(raw, "检索词"))
-    return list(dict.fromkeys(term for term in terms if term))[:3]
+    return list(dict.fromkeys(term for term in terms if term))[:limit]
 
 
 def search(state, command, rewrite=None):
@@ -95,10 +95,10 @@ def search(state, command, rewrite=None):
         if rewrite is None:
             raise ValueError(note)
         return {"candidates": [], "failed_queries": [], "search_timed_out": False, "search_note": note}
-    max_papers = download_setting(state, "max_papers", 30, "最多下载篇数")
+    max_papers = download_setting(state, "search_limit", state.get("max_papers", 30), "每条检索候选篇数")
     minutes = download_setting(state, "search_timeout_minutes", 5, "搜索时限（分钟）")
     deadline = time.monotonic() + minutes * 60
-    candidates = {}
+    candidates, ranks = {}, {}
     seen_ids, seen_dois, failed = set(), set(), []
     timed_out = False
     for index, query in enumerate(queries):
@@ -127,7 +127,7 @@ def search(state, command, rewrite=None):
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
             failed.append(query)
             continue
-        for result_paper in papers:
+        for rank, result_paper in enumerate(papers):
             paper_id = result_paper["paper_id"]
             title = result_paper["title"].strip()
             doi = normalized_doi(result_paper.get("doi") or "")
@@ -144,6 +144,7 @@ def search(state, command, rewrite=None):
                 "abstract": (result_paper.get("abstract") or "")[:1400],
                 "pdf_url": result_paper.get("pdf_url") or "",
             }
+            ranks[paper_id] = (rank, index)
             previous = candidates.get(key)
             if previous is None or (bool(paper["pdf_url"]), bool(doi)) > (
                 bool(previous["pdf_url"]), bool(previous["doi"])
@@ -154,7 +155,8 @@ def search(state, command, rewrite=None):
         note = "OpenAlex 文献检索未完成，本轮没有可用于对照的论文。"
         if rewrite is None and not timed_out:
             raise RuntimeError(note)
-    result = {"candidates": list(candidates.values()), "failed_queries": failed, "search_timed_out": timed_out}
+    ordered = sorted(candidates.values(), key=lambda paper: ranks[paper["id"]]) if state.get("interleave_results") else list(candidates.values())
+    result = {"candidates": ordered, "failed_queries": failed, "search_timed_out": timed_out}
     return {**result, "search_note": note} if rewrite is not None else result
 
 
@@ -172,12 +174,18 @@ def search_with_rewrite(state, context, node, command):
     return search(state, command, rewrite)
 
 
-def selected_papers(state):
+def search_workspace_papers(state, context, node, command):
+    target = download_setting(state, "max_papers", 30, "原文目标篇数")
+    return search_with_rewrite({**state, "search_limit": min(60, target * 2)}, context, node, command)
+
+
+def selected_papers(state, limit=None):
     if not state["candidates"]:
         return []
     papers = {paper["id"]: paper for paper in state["candidates"]}
     selected = dict.fromkeys(model_list(state["selected_papers"], "论文筛选"))
-    limit = download_setting(state, "max_papers", 30, "最多下载篇数")
+    if limit is None:
+        limit = download_setting(state, "max_papers", 30, "最多下载篇数")
     return [papers[paper_id] for paper_id in selected if paper_id in papers][:limit]
 
 
@@ -189,7 +197,7 @@ def check_pdf_url(url):
         raise ValueError("PDF 链接需要使用公开 HTTPS 地址。")
 
 
-def download_pdf(url):
+def download_pdf(url, deadline=None):
     limit = 50 * 1024 * 1024
     curl = Path(os.environ["SystemRoot"]) / "System32" / "curl.exe"
     with NamedTemporaryFile(suffix=".pdf", delete=False) as temporary:
@@ -197,12 +205,15 @@ def download_pdf(url):
     try:
         for attempt in range(5):
             check_pdf_url(url)
+            remaining = min(25, deadline - time.monotonic()) if deadline is not None else 25
+            if remaining <= 0:
+                raise ValueError("达到全文下载时限")
             try:
                 result = subprocess.run(
                     [str(curl), "-q", "--silent", "--show-error", "--proto", "=https",
-                     "--max-time", "25", "--max-filesize", str(limit), "--output", str(target),
+                     "--max-time", str(remaining), "--max-filesize", str(limit), "--output", str(target),
                      "--write-out", "%{http_code}\n%{redirect_url}", "--", url],
-                    capture_output=True, timeout=30, check=True, encoding="utf-8", errors="replace",
+                    capture_output=True, timeout=remaining + 2, check=True, encoding="utf-8", errors="replace",
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except (OSError, subprocess.SubprocessError) as error:
@@ -220,6 +231,44 @@ def download_pdf(url):
         raise ValueError("PDF 链接重定向次数过多。")
     finally:
         target.unlink(missing_ok=True)
+
+
+def public_pdf_locations(paper_id, deadline):
+    if not re.fullmatch(r"W[0-9]+", paper_id):
+        return []
+    remaining = min(6, deadline - time.monotonic())
+    if remaining <= 0:
+        return []
+    params = {"select": "best_oa_location,locations"}
+    if os.environ.get("OPENALEX_API_KEY"):
+        params["api_key"] = os.environ["OPENALEX_API_KEY"]
+    request = Request(f"https://api.openalex.org/works/{paper_id}?{urlencode(params)}")
+    try:
+        with urlopen(request, timeout=remaining) as response:
+            work = json.loads(response.read(2_000_000))
+        return [location["pdf_url"] for location in [work.get("best_oa_location"), *work.get("locations", [])]
+                if isinstance(location, dict) and location.get("is_oa") and isinstance(location.get("pdf_url"), str)]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
+def download_open_pdf(paper, deadline, inspect_pdf):
+    failures, tried = [], set()
+    initial = paper.get("pdf_url")
+    for sources in (lambda: [initial], lambda: public_pdf_locations(paper["id"], deadline)):
+        for url in dict.fromkeys(filter(None, sources())):
+            if url in tried or len(tried) >= 4 or time.monotonic() >= deadline:
+                continue
+            tried.add(url)
+            try:
+                content = download_pdf(url, deadline)
+                inspect_pdf(content)
+                return content, url
+            except ValueError as error:
+                failures.append(str(error))
+    if not failures and time.monotonic() >= deadline:
+        failures.append("达到全文下载时限")
+    raise ValueError("；".join(dict.fromkeys(failures)) or "缺少开放 PDF")
 
 
 class DataBlob(ctypes.Structure):

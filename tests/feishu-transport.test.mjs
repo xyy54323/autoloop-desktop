@@ -101,6 +101,12 @@ test("Feishu verifies and sends interactive cards with the current OAuth endpoin
   assert.equal(requests[2].url, "https://open.feishu.cn/open-apis/im/v1/messages/om_fixture");
   assert.equal(requests[2].options.method, "PATCH");
   assert.deepEqual(JSON.parse(requests[2].options.body), { content: JSON.stringify(card) });
+  const post = { zh_cn: { content: [[{ tag: "md", text: "## 结论\n\n| 论文 | 证据 |\n| --- | --- |\n| A | B |" }]] } };
+  await transport.replyPost("om_fixture", post, "result-post");
+  assert.match(requests[3].url, /\/im\/v1\/messages\/om_fixture\/reply$/);
+  assert.deepEqual(JSON.parse(requests[3].options.body), {
+    msg_type: "post", content: JSON.stringify(post), uuid: "result-post",
+  });
 });
 
 test("Feishu access policy rejection includes its safe request ID", async t => {

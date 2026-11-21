@@ -5,7 +5,7 @@ import { replaceFile } from "../shared/atomic-file.mjs";
 import { feishuDispatchDetail, feishuEvent, feishuEventDetailLimit, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
-import { cardInputLimit, paginateResult, resultCard, statusCard, taskCard, taskPermissionCard, taskProgressCard } from "./feishu-cards.mjs";
+import { cardInputLimit, markdownResultNotice, markdownResultPosts, paginateResult, resultCard, statusCard, taskCard, taskPermissionCard, taskProgressCard } from "./feishu-cards.mjs";
 import { chooseFeishuAction, defaultFeishuWorkspace, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
 import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
 import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
@@ -68,6 +68,8 @@ function queueResultPages(queue, parent, following) {
 }
 
 function renderResult(summary, fields) {
+  const following = fields.success ? markdownResultPosts(summary, fields.taskId) : [];
+  if (following.length) return { first: resultCard({ ...fields, summary: markdownResultNotice }), following };
   return paginateResult(summary, (text, resultContinues) => resultCard({ ...fields, summary: text, resultContinues }), fields.taskId);
 }
 
@@ -1100,11 +1102,14 @@ export class FeishuConnection {
     };
     const before = progressFields(item);
     const after = progressFields({ ...item, ...next });
-    const { first: card, following, preview } = status === "已完成" && !refreshingResult
-      ? paginateResult(summary, (text, resultContinues) => statusCard({ ...after, summary: text, resultContinues }), taskId)
-      : { first: statusCard(after), preview: after.summary, following: [] };
+    const posts = status === "已完成" && !refreshingResult ? markdownResultPosts(summary, taskId) : [];
+    const { first: card, following, preview } = posts.length
+      ? { first: statusCard({ ...after, summary: markdownResultNotice }), following: posts, preview: markdownResultNotice }
+      : status === "已完成" && !refreshingResult
+        ? paginateResult(summary, (text, resultContinues) => statusCard({ ...after, summary: text, resultContinues }), taskId)
+        : { first: statusCard(after), preview: after.summary, following: [] };
     next.cardSummary = after.summary = preview;
-    after.resultContinues ||= following.length > 0;
+    after.resultContinues ||= following.length > 0 && !posts.length;
     next.cardResultContinues = after.resultContinues || undefined;
     next.cardImageOnly = !card.header;
     if (item.cardId && Boolean(item.cardImageOnly) === next.cardImageOnly && JSON.stringify(before) === JSON.stringify(after)) {
@@ -1142,7 +1147,9 @@ export class FeishuConnection {
         if (attemptsLeft === 0) break;
         attemptsLeft--;
         try {
-          const response = await transport.reply(entry.parent, "", page.uuid, page.card);
+          const response = page.card.post
+            ? await transport.replyPost(entry.parent, page.card.post, page.uuid)
+            : await transport.reply(entry.parent, "", page.uuid, page.card);
           if (!isFeishuMessageId(response?.message_id)) throw new Error("飞书未返回结果分段的消息编号");
           sent++;
           sentAny = true;
@@ -1154,7 +1161,7 @@ export class FeishuConnection {
       if (sent < entry.pages.length) remaining.push({ ...entry, pages: entry.pages.slice(sent) });
     }
     if (sentAny) await this.save({ ...this.settings, resultPages: remaining.length ? remaining : undefined });
-    this.resultPagesProblem = failed ? "飞书后续结果卡片暂时无法发送，稍后重试。" : "";
+    this.resultPagesProblem = failed ? "飞书结果分段暂时无法发送，稍后重试。" : "";
   }
 
   async poll() {

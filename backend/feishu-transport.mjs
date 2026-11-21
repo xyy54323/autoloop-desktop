@@ -147,6 +147,11 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onB
         msg_type: card ? "interactive" : "text", content: JSON.stringify(card || { text }), uuid,
       });
     },
+    replyPost(messageId, post, uuid) {
+      return send(`/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
+        msg_type: "post", content: JSON.stringify(post), uuid,
+      });
+    },
     updateCard(messageId, card) {
       return send(`/im/v1/messages/${encodeURIComponent(messageId)}`, { content: JSON.stringify(card) }, "PATCH");
     },

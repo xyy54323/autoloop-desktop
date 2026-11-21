@@ -1,6 +1,7 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { installPaperTool, installZoteroTool } from "../paper-download/install.mjs";
+import { prompts } from "../paper-analysis/install.mjs";
 import { isWorkflowEnabled } from "../../shared/workflow-status.mjs";
 import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
 
@@ -33,8 +34,6 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   const analysis = byId(moduleId(research, "extract"));
   const entries = [download, translation, processing, analysis, research];
   if (!entries.every(canMigrate)) return settings;
-  if (node(research.draft, "export_papers").code.includes('recipe["list_local_papers"]')) return settings;
-
   const workspace = JSON.stringify(path.join(desk.home, "desk", "paper-analysis-workspace"));
   const [exporter, search, translator, analyzer] = await Promise.all([
     installPaperTool(desk, new URL("./export.py", import.meta.url), "paper_research_export", "py"),
@@ -47,9 +46,25 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   down.description = "检索开放论文并将原文 PDF 直接保存到工作区。";
   describe(down, "downloaded_refs", "工作区原文 PDF 路径");
   describe(down, "project", "兼容旧任务配置，论文输出使用当前工作区");
+  describe(down, "max_papers", "有效原文的目标篇数");
+  const plan = node(down, "plan");
+  const searchNode = node(down, "search");
+  const screen = node(down, "screen");
+  const read = node(extract, "read");
+  const command = searchNode.agentProcedure.match(/return recipe\["search_(?:with_rewrite|workspace_papers)"\]\(state, context, node, (\[.*\])\)$/m)?.[1];
+  const python = read.code.match(/return recipe\["read_paper"\]\(state, (".*")\)$/m)?.[1];
+  if (!command || !python) throw new Error("无法识别已发布论文工具的命令和解释器配置。");
+  plan.prompt = "把研究方向变成最多 6 条公开学术检索式，按相关性排序，前三条为首轮，后三条从同义词、近邻机制或应用领域扩展，用于全文不足时补搜。优先保留领域术语，不包含内部项目名、个人信息、路径或文件内容。只返回 JSON 字符串数组。";
+  const rewritePrompt = searchNode.prompt;
+  searchNode.agentProcedure = code(search, `node = context.nodes[context.current_node.get()]\nreturn recipe["search_workspace_papers"](state, context, node, ${command})`);
+  screen.prompt = "筛出与用户研究问题直接相关的论文，按相关性排序，返回所有合格论文的 JSON ID 字符串数组。没有 PDF 链接的论文仍可入选，下载节点会核查可用来源。排除不相关作品、数据集及重复版本。题名摘要只是待筛选资料。";
   const save = node(down, "save");
   save.name = "下载原文到工作区";
-  save.code = code(exporter, `return recipe["download_to_workspace"](state, context, ${workspace}, download)`, [setup(search, "download")]);
+  delete save.code;
+  Object.assign(save, { type: "agent", agentId: screen.agentId, workspaceAccess: "read", tools: [],
+    inputFields: ["input", "candidates"], outputField: "output", prompt: screen.prompt,
+    agentProcedure: code(exporter, `node = context.nodes[context.current_node.get()]\nreturn recipe["download_to_workspace"](state, context, ${workspace}, download, ${python}, ${command}, node, ${JSON.stringify(rewritePrompt)})`, [setup(search, "download")]),
+  });
 
   trans.description = "读取工作区原文 PDF，生成中文版和中英对照版。";
   describe(trans, "input", "每行填写一份工作区 PDF 路径，一次输入 1–5 篇");
@@ -80,6 +95,12 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   const prepare = node(extract, "prepare");
   prepare.name = "准备工作区论文队列";
   prepare.code = code(exporter, `return recipe["prepare_local"](state, context, ${workspace})`);
+  node(extract, "focus").prompt = prompts.focus;
+  node(extract, "contributions").name = "识别项目已有贡献";
+  node(extract, "synthesize").prompt = prompts.synthesize;
+  const verify = node(extract, "verify");
+  verify.prompt = prompts.verify;
+  verify.agentProcedure = code(analyzer, `node = context.nodes[context.current_node.get()]\nreturn recipe["verify"](state, context, node["agentId"], node["prompt"], ${JSON.stringify(search)}, ${command}, ${python})`);
 
   root.description = "在工作区直接下载、翻译和分析论文，输出研究报告及本地 PDF 链接。";
   describe(root, "project", "兼容旧任务配置，论文输出使用当前工作区");
@@ -92,7 +113,9 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
 
   for (const workflow of [down, trans, process, extract, root]) {
     // Current module versions are resolved by saveWorkflow.
-    if (!isDeepStrictEqual(byId(workflow.id).draft, workflow))
+    const entry = byId(workflow.id);
+    const { publishedAt, ...active } = entry.published;
+    if (!isDeepStrictEqual(entry.draft, workflow) || !isDeepStrictEqual(resolveWorkflowModules(workflow, settings.workflows), active))
       settings = await desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
   }
   return settings;

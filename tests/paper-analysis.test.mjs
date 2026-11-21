@@ -122,8 +122,10 @@ class Zotero:
         return {}, (self.folder / f"{index}.pdf").as_uri().encode()
 def search(state, command):
     assert "PRIVATE" not in state["queries"]
-    assert "Public Benchmark Paper" in state["queries"]
-    return {"candidates": [{"id": "W456", "title": "Closest existing method", "doi": "10.1234/near", "abstract": "We stress test outside the training collection."}]}
+    assert "independent benchmark" in state["queries"]
+    return {"candidates": [{"id": f"W{index}", "title": f"Closest existing method {index}", "doi": f"10.1234/near{index}"} for index in (456, 457)]}
+def download_open_pdf(paper, deadline, inspect):
+    inspect((Path(__file__).parent / ("1.pdf" if paper["id"] == "W456" else "5.pdf")).read_bytes())
 `);
   await exec(pdfPython, ["-B", "-c", `from pathlib import Path
 from pypdf import PdfWriter
@@ -135,6 +137,7 @@ for index in range(1, 6):
         (folder / "2.pdf").write_bytes(b"broken PDF")
         continue
     writer = PdfWriter()
+    writer.add_metadata({"/Title": str(index)})
     page = writer.add_blank_page(300, 300)
     font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"), NameObject("/BaseFont"): NameObject("/Helvetica")})
     page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
@@ -182,12 +185,19 @@ class Fixture(WorkflowContext):
         if step == "synthesize":
             assert len(state["paper_analysis"]) == 5
             assert len(state["existing_contributions"]["items"]) == 2
-            valid = dict(title="跨测试集对照", project_problem="外部泛化", gap="仅有留出测试集", proposal="新增独立测试集", experiment="与原基线比较精度")
+            valid = dict(title="跨测试集对照", project_problem="外部泛化", gap="仅有留出测试集", proposal="新增独立测试集",
+                         experiment="与原基线比较精度", project_status="unimplemented", project_difference="当前项目只包含重连，没有跨集对照",
+                         project_source={"path":"device.py","line":2,"quote":"def retry_device(): return reconnect()"},
+                         search_terms=["independent benchmark generalization", "cross collection performance evaluation"])
             return {output: json.dumps({"ideas": [
                 {**valid, "evidence_ids": ["P3.solved.1"]},
+                {**valid, "project_status": "implemented", "evidence_ids": ["P1.solved.1"]},
                 {**valid, "evidence_ids": ["P1.solved.1", "P5.experimental_method.1"]}
             ]})}
-        return {output: json.dumps({"checks": [{"idea_id": "I1", "closest_id": "W456", "difference": "目标基线有所不同", "covered": False}]})}
+        return {output: json.dumps({"checks": [
+            {"work_id": key, "comparison": "different", "difference": "目标基线有所不同", "page": 1, "quote": "${verifyText}"}
+            for key in ("W456", "W457")] + [
+            {"work_id": "W456", "comparison": "equivalent", "difference": "伪造", "page": 1, "quote": "unsupported quote"}]})}
 
 scope = {}
 exec(request["source"], scope)
@@ -212,13 +222,15 @@ print(json.dumps(final, ensure_ascii=False))
   assert.match(result.paper_analysis[3].error, /Agent 调用失败/);
   assert.equal(result.paper_analysis[4].solved[0].id, "P5.solved.1");
   assert.equal(result.innovations.length, 1);
-  assert.equal(result.innovations[0].closest_work.id, "W456");
+  assert.deepEqual(result.innovations[0].prior_art.map(work => work.id), ["W456", "W457"]);
+  assert.equal(result.innovations[0].status, "在本次检索范围内未发现等价方案");
   const [measured, implemented] = result.existing_contributions.items;
   assert.equal(measured.closest.page, 1);
   assert.equal(measured.experiment.result, "93%");
   assert.equal(implemented.experiment, null);
   assert.equal(implemented.closest, null);
-  assert.match(result.output, /本项目研究问题摘要[\s\S]*逐篇论文分析表[\s\S]*本项目已有创新点[\s\S]*device\.py 第 2 行[\s\S]*bench\.csv 第 2 行[\s\S]*本项目候选创新点/);
+  assert.match(result.output, /本项目研究问题摘要[\s\S]*逐篇论文分析表[\s\S]*本项目已有贡献[\s\S]*device\.py 第 2 行[\s\S]*bench\.csv 第 2 行[\s\S]*待验证的新机制与新颖性核查/);
+  assert.doesNotMatch(result.output, /伪造/);
   assert.doesNotMatch(result.output, /P3\.solved\.1/);
 });
 
@@ -307,8 +319,13 @@ def recipes(file):
         tool["Zotero"] = denied
         papers = [{"id":"W1234", "title":"Open embedded lab", "doi":"10.1234/example", "pdf_url":"https://example.org/paper.pdf"},
                   {"id":"W5678", "title":"Unavailable paper", "doi":"10.1234/missing", "pdf_url":""}]
-        tool["search_with_rewrite"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False,"search_note":""}
-        tool["download_pdf"] = lambda url: raw
+        tool["search_workspace_papers"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False,"search_note":""}
+        def open_pdf(paper, deadline, inspect):
+            if not paper["pdf_url"]:
+                raise ValueError("缺少开放 PDF")
+            inspect(raw)
+            return raw, paper["pdf_url"]
+        tool["download_open_pdf"] = open_pdf
     if name.startswith("paper_translate_"):
         def fragment(source, scratch, *args):
             assert source.read_bytes() == raw
@@ -357,6 +374,7 @@ print(json.dumps(final,ensure_ascii=False))
   for (const label of ["原文", "中文版", "中英对照版"])
     assert.deepEqual(await readFile(path.join(folder, "论文", "W1234", label + ".pdf")), content);
   assert.match(state.output, /缺少开放 PDF/);
+  assert.match(state.output, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
   assert.match(state.output, /\[原文\]\(/);
   assert.doesNotMatch(state.output, /zotero:\/\//i);
 });

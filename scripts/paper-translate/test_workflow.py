@@ -65,6 +65,19 @@ class PaperWorkflowTest(unittest.TestCase):
         state = {"candidates": papers, "selected_papers": json.dumps(selected)}
         self.assertEqual(common["selected_papers"](state), papers[:30])
         self.assertEqual(common["selected_papers"]({**state, "max_papers": 12}), papers[:12])
+        self.assertEqual(common["selected_papers"](state, limit=len(papers)), papers)
+
+    def test_public_pdf_fallback_skips_blocked_and_unparseable_copies(self):
+        urls = ["https://publisher.example/primary.pdf", "https://repo.example/corrupt.pdf", "https://repo.example/working.pdf"]
+        download = Mock(side_effect=[ValueError("HTTP 403"), b"bad", b"readable"])
+        inspect = Mock(side_effect=[ValueError("invalid PDF"), None])
+        with patch.dict(common["download_open_pdf"].__globals__, {
+            "public_pdf_locations": lambda *_: urls,
+            "download_pdf": download,
+        }):
+            result = common["download_open_pdf"]({"id": "W123", "pdf_url": urls[0]}, float("inf"), inspect)
+        self.assertEqual(result, (b"readable", urls[-1]))
+        self.assertEqual([call.args[0] for call in download.call_args_list], urls)
 
     def test_long_search_is_sent_first_and_rewritten_once_after_rejection(self):
         original = " AND ".join(["remote embedded hardware laboratories"] * 5)

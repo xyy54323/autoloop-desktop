@@ -2,6 +2,8 @@
 
 import re
 import json
+import subprocess
+import time
 from hashlib import sha256
 from pathlib import Path
 from runpy import run_path
@@ -70,44 +72,115 @@ def paper_metadata(source, folder):
     return {"title": source.stem, "doi": ""}
 
 
-def download_to_workspace(state, context, default_workspace, tool):
-    papers = tool["selected_papers"](state)
-    if not papers:
-        note = state.get("search_note") or "没有找到符合研究方向的论文。"
-        if state.get("search_timed_out") or state["failed_queries"]:
-            note = "部分检索未完成。\n" + note
-        return {"downloaded_refs": [], "output": note}
+def inspect_pdf(content, python, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("达到全文下载时限")
+    try:
+        subprocess.run([python, "-B", "-c",
+                        "from pypdf import PdfReader; import io, sys; "
+                        "PdfReader(io.BytesIO(sys.stdin.buffer.read())).pages[0]"],
+                       input=content, capture_output=True, check=True, timeout=min(12, remaining),
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("PDF 无法解析、缺页或已加密") from error
+
+
+def reserve_papers(state, context, tool, command, node, rewrite_prompt, known_ids):
+    try:
+        queries = tool["query_strings"](state["queries"], 6)[3:]
+        if not queries:
+            return [], ""
+        extra = tool["search_workspace_papers"](
+            {**state, "queries": json.dumps(queries), "search_timeout_minutes": 1},
+            context, {**node, "prompt": rewrite_prompt}, command)
+        candidates = [paper for paper in extra["candidates"] if paper["id"] not in known_ids]
+        if not candidates:
+            return [], extra.get("search_note") or "补搜没有返回新的候选。"
+        update = context.agent(node["agentId"], node["prompt"], "selected_papers",
+                               {"input": state["input"], "candidates": candidates}, ["input", "candidates"],
+                               cwd=context.request["runDirectory"], timeout=1)
+        return tool["selected_papers"]({"candidates": candidates, **update}, limit=len(candidates)), (
+            "部分补搜未完成。" if extra.get("failed_queries") else "")
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        return [], "补搜或相关性筛选未完成。"
+
+
+def download_to_workspace(state, context, default_workspace, tool, python, command, node, rewrite_prompt=""):
+    papers = tool["selected_papers"](state, limit=len(state["candidates"]))
+    goal = tool["download_setting"](state, "max_papers", 30, "原文目标篇数")
+    note = "" if papers else (state.get("search_note") or "首轮没有筛选出符合研究方向的论文。")
     folder = output_folder(context, default_workspace)
     refs, lines = [], []
-    for paper in papers:
+    seen_ids, seen_dois, seen_titles, seen_files = set(), set(), set(), set()
+    deadline = time.monotonic() + 8 * 60
+
+    def save(paper):
         key = paper["id"]
-        if not re.fullmatch(r"W[0-9]+", key):
-            continue
+        doi = tool["normalized_doi"](paper.get("doi") or "")
+        title = (tool["paper_identity"](paper["title"]), tool["paper_identity"]((paper.get("authors") or [""])[0]))
+        if key in seen_ids or doi and doi in seen_dois or title in seen_titles or not re.fullmatch(r"W[0-9]+", key):
+            return
+        seen_ids.add(key)
         directory = folder / "论文" / key
         target = directory / "原文.pdf"
         try:
             directory.resolve().relative_to(folder.resolve())
-            if not target.is_file():
-                if not paper["pdf_url"]:
-                    raise ValueError("缺少开放 PDF")
-                content = tool["download_pdf"](paper["pdf_url"])
+            if target.resolve().parent != directory.resolve() or target.is_symlink():
+                raise ValueError("原文文件路径异常")
+            def inspect(content):
+                if sha256(content).digest() in seen_files:
+                    raise ValueError("与已取得原文重复")
+                inspect_pdf(content, python, deadline)
+
+            content, url = None, ""
+            if target.is_file():
+                content = target.read_bytes()
+                try:
+                    inspect(content)
+                except ValueError:
+                    content = None
+            if content is None:
+                content, url = tool["download_open_pdf"](paper, deadline, inspect)
                 directory.mkdir(parents=True, exist_ok=True)
                 write_atomic(target, lambda dest: dest.write(content))
-            if target.resolve().parent != directory.resolve():
-                raise ValueError("原文文件路径异常")
             meta = {k: paper[k] for k in ("title", "doi")}
-            write_atomic(directory / "文献信息.json", lambda dest: dest.write(json.dumps(meta, ensure_ascii=False).encode("utf-8")))
+            if url:
+                meta["source"] = url
+            metadata = directory / "文献信息.json"
+            if url or not metadata.is_file():
+                write_atomic(metadata, lambda dest: dest.write(json.dumps(meta, ensure_ascii=False).encode("utf-8")))
             refs.append(str(target))
+            seen_files.add(sha256(content).digest())
+            seen_titles.add(title)
+            if doi:
+                seen_dois.add(doi)
             outcome = "已保存原文"
         except ValueError as error:
             outcome = str(error)
         except (OSError, RuntimeError):
             outcome = "无法写入工作区"
         lines.append(f"- {outcome} · {markdown_text(paper['title'])}")
-    title = f"已保存 {len(refs)} 篇原文，{len(papers)-len(refs)} 篇未取得 PDF。"
+
+    def collect(queue):
+        for paper in queue:
+            if len(refs) >= goal or time.monotonic() >= deadline:
+                break
+            save(paper)
+
+    collect(papers)
+    if len(refs) < goal and time.monotonic() < deadline:
+        extra, issue = reserve_papers(state, context, tool, command, node, rewrite_prompt, set(p["id"] for p in state["candidates"]))
+        collect(extra)
+        if issue:
+            lines.append(issue)
+    if time.monotonic() >= deadline:
+        lines.append("达到全文下载时限，未继续尝试余下候选。")
     if state["failed_queries"] or state.get("search_timed_out"):
-        title += " 部分检索未完成。"
-    return {"downloaded_refs": refs, "output": "\n".join([title, *lines])}
+        lines.append("部分检索未完成。")
+    shortfall = goal - len(refs)
+    title = f"目标 {goal} 篇，已保存 {len(refs)} 篇有效原文。" + (f"未达标，缺 {shortfall} 篇。" if shortfall else "已达标。")
+    return {"downloaded_refs": refs, "output": "\n".join([title, *([note] if note else []), *lines])}
 
 
 def resolve_local(state, context, default_workspace):
