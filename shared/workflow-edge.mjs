@@ -1,8 +1,34 @@
 import { OPERATORS } from "./workflows.mjs";
 import { restoreWorkflowLine, straightSegment } from "./workflow-edge-edit.mjs";
+import { workflowRouter, roundWorkflowCorners } from "./workflow-x6-routing.mjs";
 
 const clearance = 12;
 const elbow = 24;
+export const workflowPortSides = { top: "上", right: "右", bottom: "下", left: "左" };
+const normals = { top: [0, -1], right: [1, 0], bottom: [0, 1], left: [-1, 0] };
+const opposite = { top: "bottom", right: "left", bottom: "top", left: "right" };
+
+export function workflowPort(node, side, offset = 0) {
+  const [dx, dy] = normals[side];
+  return {
+    x: node.x + node.width / 2 + dx * (node.width / 2 + offset),
+    y: node.y + node.height / 2 + dy * (node.height / 2 + offset),
+  };
+}
+
+function portsFor({ source, target, sourceSide, targetSide, feedback, manualCurve, bendOffset }) {
+  const dx = target.x + target.width / 2 - source.x - source.width / 2;
+  const dy = target.y + target.height / 2 - source.y - source.height / 2;
+  const xGap = Math.abs(dx) - (source.width + target.width) / 2;
+  const yGap = Math.abs(dy) - (source.height + target.height) / 2;
+  const vertical = xGap < 0 && yGap >= 0 || (xGap >= 0) === (yGap >= 0) && Math.abs(dy) > Math.abs(dx);
+  const preferred = feedback || manualCurve || validOffset(bendOffset) ? "right" :
+    vertical ? (dy > 0 ? "bottom" : "top") : (dx >= 0 ? "right" : "left");
+  return {
+    sourceSide: Object.hasOwn(normals, sourceSide) ? sourceSide : preferred,
+    targetSide: Object.hasOwn(normals, targetSide) ? targetSide : opposite[preferred],
+  };
+}
 
 export function workflowEdgeLabel(edge, conditional) {
   const { condition } = edge;
@@ -11,10 +37,10 @@ export function workflowEdgeLabel(edge, conditional) {
     : conditional ? "否则" : "");
 }
 
-function rectangle(node) {
+function rectangle(node, padding = clearance) {
   return {
-    left: node.x - clearance, right: node.x + node.width + clearance,
-    top: node.y - clearance, bottom: node.y + node.height + clearance,
+    left: node.x - padding, right: node.x + node.width + padding,
+    top: node.y - padding, bottom: node.y + node.height + padding,
   };
 }
 
@@ -41,6 +67,10 @@ function polyline(points, bend, center) {
 function bezier(from, segments, bend, center, labelGap = 10) {
   const coordinates = point => `${point.x},${point.y}`;
   const d = `M${coordinates(from)} ${segments.map(segment => `C${segment.map(coordinates).join(" ")}`).join(" ")}`;
+  return { ...geometry(d, sampledLine(from, segments), bend, center, labelGap), segments };
+}
+
+function sampledLine(from, segments) {
   const points = [from];
   let start = from;
   for (const [first, second, end] of segments) {
@@ -53,7 +83,47 @@ function bezier(from, segments, bend, center, labelGap = 10) {
     points.push(end);
     start = end;
   }
-  return { ...geometry(d, points, bend, center, labelGap), segments };
+  return points;
+}
+
+function roundedRoute(points, bend, center) {
+  const from = points[0], pieces = roundWorkflowCorners(points);
+  let previous = from;
+  const segments = pieces.map(piece => {
+    const segment = piece.length === 1 ? straightSegment(previous, piece[0]) : piece;
+    previous = segment[2];
+    return segment;
+  });
+  const coordinates = ({ x, y }) => `${x},${y}`;
+  const d = `M${coordinates(from)} ${pieces.map(piece => (piece.length === 1 ? "L" : "C") +
+    piece.map(coordinates).join(" ")).join(" ")}`;
+  return { ...geometry(d, sampledLine(from, segments), bend, center), segments };
+}
+
+// A segment touches a rectangle only when it enters its interior.
+function crosses(box, from, to) {
+  let first = 0, last = 1;
+  for (const [axis, min, max] of [["x", box.left, box.right], ["y", box.top, box.bottom]]) {
+    const delta = to[axis] - from[axis];
+    if (Math.abs(delta) < 1e-7) {
+      if (from[axis] <= min || from[axis] >= max) return false;
+      continue;
+    }
+    const before = (min - from[axis]) / delta, after = (max - from[axis]) / delta;
+    first = Math.max(first, Math.min(before, after));
+    last = Math.min(last, Math.max(before, after));
+    if (first >= last) return false;
+  }
+  return last - first > 1e-6;
+}
+
+function clears(points, boxes) {
+  return points.every((point, index) => !index || !boxes.some(box => crosses(box, points[index - 1], point)));
+}
+
+export function workflowLineCanBePlaced(nodes, from, to, curve) {
+  const segments = restoreWorkflowLine(from, to, curve);
+  return Boolean(segments && clears(sampledLine(from, segments), nodes.map(node => rectangle(node, -0.01))));
 }
 
 function horizontalCurve(from, to, direction = 1) {
@@ -124,56 +194,79 @@ export function routeWorkflowEdges(nodes, edges) {
   const boxes = nodes.map(rectangle);
   const top = Math.min(...boxes.map(box => box.top)) - 16;
   const bottom = Math.max(...boxes.map(box => box.bottom)) + 16;
-  const lanes = [...new Set(boxes.flatMap(box => [box.top - 2, box.bottom + 2]))];
+  const left = Math.min(...boxes.map(box => box.left)) - elbow;
+  const right = Math.max(...boxes.map(box => box.right)) + elbow;
+  const routeX6 = workflowRouter(nodes);
   let above = 0, below = 0;
 
-  const routes = edges.map(({ source, target, feedback, bendOffset }) => {
-    const from = { x: source.x + source.width, y: source.y + source.height / 2 };
-    const to = { x: target.x, y: target.y + target.height / 2 };
+  function route(edge, sourceSide, targetSide) {
+    const { source, target, feedback, bendOffset } = edge;
+    const from = workflowPort(source, sourceSide), to = workflowPort(target, targetSide);
     const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
-    const dx = to.x - from.x;
     const obstacles = boxes.filter((_, index) => nodes[index] !== source && nodes[index] !== target);
-    const clear = points => points.every((point, index) =>
-      index === 0 || !obstacles.some(box => intersects(box, points[index - 1], point)));
-    const outward = lane => [from, { x: from.x + elbow, y: from.y }, { x: from.x + elbow, y: lane },
-      { x: to.x - elbow, y: lane }, { x: to.x - elbow, y: to.y }, to];
+    const horizontal = normals[sourceSide][0] !== 0;
+    const direction = horizontal ? normals[sourceSide][0] : normals[sourceSide][1];
+    const facing = opposite[sourceSide] === targetSide &&
+      direction * (horizontal ? to.x - from.x : to.y - from.y) > 0;
+    const legacyPorts = sourceSide === "right" && targetSide === "left";
+    const sourceLead = workflowPort(source, sourceSide, elbow), targetLead = workflowPort(target, targetSide, elbow);
 
-    if (validOffset(bendOffset)) {
+    if (validOffset(bendOffset) && legacyPorts) {
       const bend = { x: mid.x + bendOffset.x, y: mid.y + bendOffset.y };
-      if (feedback || dx < 0) return returnCurve(from, to, bend, mid, source, target);
+      if (feedback || !facing) return returnCurve(from, to, bend, mid, source, target);
       return bezier(from, [horizontalCurve(from, bend), horizontalCurve(bend, to)], bend, mid);
     }
-    if (!feedback && dx >= 0) {
-      if (!obstacles.some(box => intersects(box, from, to))) {
-        return bezier(from, [[{ x: mid.x, y: from.y }, { x: mid.x, y: to.y }, to]], mid, mid, 13);
-      }
-      if (dx > elbow * 2) {
-        for (const x of [mid.x, from.x + elbow, to.x - elbow]) {
-          const points = [from, { x, y: from.y }, { x, y: to.y }, to];
-          if (clear(points)) {
-            const label = Math.abs(to.y - from.y) >= 44 ? { x, y: mid.y }
-              : x >= mid.x ? { x: (from.x + x) / 2, y: from.y } : { x: (x + to.x) / 2, y: to.y };
-            return polyline(points, label, mid);
-          }
-        }
-        const nearest = lanes.toSorted((a, b) =>
-          Math.abs(a - from.y) + Math.abs(a - to.y) - Math.abs(b - from.y) - Math.abs(b - to.y));
-        for (const lane of nearest) {
-          const points = outward(lane);
-          if (clear(points)) return polyline(points, { x: mid.x, y: lane }, mid);
-        }
+    if (!feedback && facing) {
+      const curve = horizontal
+        ? [{ x: mid.x, y: from.y }, { x: mid.x, y: to.y }, to]
+        : [{ x: from.x, y: mid.y }, { x: to.x, y: mid.y }, to];
+      const direct = bezier(from, [curve], mid, mid, 13);
+      if (clears(direct.points, obstacles)) return direct;
+    }
+
+    let waypoints = [];
+    if (feedback) {
+      const lane = from.y < to.y ? top - above++ * 26 : bottom + below++ * 26;
+      waypoints = [{ x: sourceLead.x, y: lane }, { x: targetLead.x, y: lane }];
+      const outside = [from, sourceLead, ...waypoints, targetLead, to];
+      if (clears(outside, nodes.map(node => rectangle(node, -0.01)))) {
+        return polyline(outside, { x: mid.x, y: lane }, mid);
       }
     }
 
-    const goesAbove = from.y < to.y;
-    const lane = goesAbove ? top - above++ * 26 : bottom + below++ * 26;
-    return polyline(outward(lane), { x: mid.x, y: lane }, mid);
+    const routed = routeX6(source, target, from, to, sourceSide, targetSide, waypoints);
+    if (routed) {
+      const points = routed.filter((point, index) => !index || Math.hypot(point.x - routed[index - 1].x, point.y - routed[index - 1].y) > 0.001);
+      if (points.length > 2) {
+        const index = points.slice(1).reduce((longest, point, i) =>
+          Math.hypot(point.x - points[i].x, point.y - points[i].y) > Math.hypot(
+            points[longest + 1].x - points[longest].x, points[longest + 1].y - points[longest].y) ? i : longest, 0);
+        const a = points[index], b = points[index + 1];
+        return roundedRoute(points, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, mid);
+      }
+      if (points.length === 2) return polyline(points, mid, mid);
+    }
+
+    const sideLanes = [top, bottom].map(y => [{ x: sourceLead.x, y }, { x: targetLead.x, y }]);
+    const verticalLanes = [left, right].map(x => [{ x, y: sourceLead.y }, { x, y: targetLead.y }]);
+    const backups = [...sideLanes, ...verticalLanes].map(lane => [from, sourceLead, ...lane, targetLead, to]);
+    const innerBoxes = nodes.map(node => rectangle(node, -0.01));
+    const backup = backups.find(points => clears(points, innerBoxes)) ?? [from, sourceLead, targetLead, to];
+    return polyline(backup, mid, mid);
+  }
+
+  const routes = edges.map(edge => {
+    const sides = portsFor(edge);
+    return { ...route(edge, sides.sourceSide, sides.targetSide), ...sides };
   });
   edges.forEach(({ manualCurve }, index) => {
     if (!manualCurve) return;
     const route = routes[index], from = route.points[0], to = route.points.at(-1);
     const segments = restoreWorkflowLine(from, to, manualCurve);
-    if (segments) routes[index] = bezier(from, segments, route.bend, route.center, route.bend.y - route.labelAnchor.y);
+    if (segments) {
+      routes[index] = { ...bezier(from, segments, route.bend, route.center, route.bend.y - route.labelAnchor.y),
+        sourceSide: route.sourceSide, targetSide: route.targetSide };
+    }
   });
   placeLabels(routes, edges, boxes);
   return routes;

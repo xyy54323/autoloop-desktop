@@ -795,6 +795,10 @@ try {
   console.log("PASS Ctrl+wheel in overview and workflow, rectangle selection, group drag at zoom and cancelled drag");
   const beforeAutoLayout = await nodePositions();
   await page.locator("#auto-layout").click();
+  await page.waitForFunction(expected => [...document.querySelectorAll(".graph-node")].some(node => {
+    const { e, f } = node.transform.baseVal.getItem(0).matrix;
+    return e !== expected[node.dataset.node].x || f !== expected[node.dataset.node].y;
+  }), beforeAutoLayout);
   await page.keyboard.press("Control+z");
   await page.waitForFunction(expected => [...document.querySelectorAll(".graph-node")].every(node => { const m = node.transform.baseVal.getItem(0).matrix; return m.e === expected[node.dataset.node].x && m.f === expected[node.dataset.node].y; }), beforeAutoLayout);
   await page.locator("#add-node").click();
@@ -2056,14 +2060,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     const [from, to] = route.points.slice(2, 4);
     const x = from.x + (to.x - from.x) * .24;
     const cursor = new DOMPoint(x, from.y).matrixTransform(line.getScreenCTM()).toJSON();
-    return { from, to, cursor };
+    return { from, to, cursor, direction: from.y < route.center.y ? -1 : 1 };
   });
   await page.mouse.move(lane.cursor.x, lane.cursor.y);
   await page.mouse.down();
-  await page.mouse.move(lane.cursor.x, lane.cursor.y + 45, { steps: 9 });
+  await page.mouse.move(lane.cursor.x, lane.cursor.y + lane.direction * 40, { steps: 9 });
   await page.waitForFunction(() => {
     const { segments } = document.querySelector("#workflow-graph")._edgeRoutes.get("repeat");
-    return segments.slice(0, -1).every(([, approach, corner], index) => {
+    return segments.every(segment => segment.length === 3) && segments.slice(0, -1).every(([, approach, corner], index) => {
       const [departure] = segments[index + 1];
       const ax = corner.x - approach.x, ay = corner.y - approach.y;
       const bx = departure.x - corner.x, by = departure.y - corner.y;
@@ -2071,10 +2075,10 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     });
   }, null, { timeout: 4000 });
   await page.mouse.up();
-  const distantPointMoved = await returnLine.evaluate((_, { from, to }) => {
+  const distantPointMoved = await returnLine.evaluate((_, { from, to, direction }) => {
     const { points } = document.querySelector("#workflow-graph")._edgeRoutes.get("repeat");
     return points.some(point => point.x > to.x + (from.x - to.x) * .22 &&
-      point.x < to.x + (from.x - to.x) * .32 && point.y > from.y + 4);
+      point.x < to.x + (from.x - to.x) * .32 && (point.y - from.y) * direction > 4);
   }, lane);
   assert(distantPointMoved);
 
@@ -2098,6 +2102,77 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.notEqual(await summaryLine.getAttribute("d"), repositioned);
   assert.equal(await translationLine.getAttribute("d"), sibling);
   console.log("PASS whole dragged arrow stays smooth at every corner, overlap, undo and reload");
+
+  const stacked = createWorkflow("", "code");
+  stacked.name = "上下连线验收";
+  stacked.positions = { start: { x: 40, y: 114 }, end: { x: 510, y: 277 } };
+  stacked.nodes = [
+    { ...step, id: "verify", name: "补搜并核查创新点", x: 251, y: 98.4 },
+    { ...step, id: "report", name: "组装最终报告", x: 250.2, y: 261.6 },
+  ];
+  stacked.edges = [
+    { id: "enter", source: "__start__", target: "verify" },
+    { id: "leave", source: "report", target: "__end__" },
+  ];
+  await page.evaluate(workflow => window.desk.call("saveWorkflow", { workflow }), stacked);
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${stacked.id}"]`).click();
+  const verify = page.locator('[data-port-node="verify"]');
+  assert.equal(await verify.count(), 4);
+  for (let i = 0; i < 4; i++) await page.locator("#zoom-out").click();
+  assert.equal(await page.locator("#zoom-label").textContent(), "60%");
+  const verifyBottom = verify.and(page.locator('[data-port="bottom"]'));
+  const reportTop = page.locator('[data-port-node="report"][data-port="top"]');
+  const reportRight = page.locator('[data-port-node="report"][data-port="right"]');
+  const mousePoint = async element => {
+    const box = await element.boundingBox();
+    assert(box);
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  };
+  const dragBetween = async (from, to) => {
+    const a = await mousePoint(from), b = await mousePoint(to);
+    await dragEdge(a.x, a.y, b.x - a.x, b.y - a.y);
+  };
+  await dragBetween(verifyBottom, reportTop);
+  assert.equal(await page.locator(".graph-edge").count(), 3);
+  const stackedEdge = page.locator('.graph-edge:not([data-edge="enter"]):not([data-edge="leave"])');
+  const stackedId = await stackedEdge.getAttribute("data-edge");
+  const stackedLine = stackedEdge.locator(".edge-hit");
+  const stackedPath = await stackedLine.getAttribute("d");
+  const stackedSides = () => stackedEdge.evaluate(edge => {
+    const { sourceSide, targetSide } = edge.ownerSVGElement._edgeRoutes.get(edge.dataset.edge);
+    return [sourceSide, targetSide];
+  });
+  assert.deepEqual(await stackedSides(), ["bottom", "top"]);
+  await page.screenshot({ path: "artifacts/workflow-stacked-60.png" });
+  for (let i = 0; i < 4; i++) await page.locator("#zoom-in").click();
+  await page.screenshot({ path: "artifacts/workflow-stacked-100.png" });
+  const selectStackedLine = async () => {
+    const mid = await stackedLine.evaluate(line => {
+      const point = line.getPointAtLength(line.getTotalLength() / 2);
+      return new DOMPoint(point.x, point.y).matrixTransform(line.getScreenCTM()).toJSON();
+    });
+    await page.mouse.click(mid.x, mid.y);
+  };
+  await selectStackedLine();
+  await dragBetween(page.locator('[data-edge-end="target"]'), reportRight);
+  assert.deepEqual(await stackedSides(), ["bottom", "right"]);
+  await waitForAsync(async ({ id, edgeId }) => {
+    const { workflows } = await window.desk.call("getPlatform");
+    return workflows.find(item => item.id === id).draft.edges.find(item => item.id === edgeId)?.targetSide === "right";
+  }, { id: stacked.id, edgeId: stackedId });
+  await page.reload();
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${stacked.id}"]`).click();
+  assert.deepEqual(await stackedSides(), ["bottom", "right"]);
+  await selectStackedLine();
+  await page.locator("#edge-reset-route").click();
+  assert.equal(await stackedLine.getAttribute("d"), stackedPath);
+  await page.locator("#graph-canvas").focus();
+  await page.keyboard.press("Control+z");
+  assert.deepEqual(await stackedSides(), ["bottom", "right"]);
+  console.log("PASS four ports, vertical connection at 60%, endpoint reconnection, reload, single-edge reset and undo");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

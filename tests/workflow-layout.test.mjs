@@ -1,33 +1,36 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { layoutWorkflow } from "../shared/workflow-layout.mjs";
-import { routeWorkflowEdges } from "../shared/workflow-edge.mjs";
+import { routeWorkflowEdges, workflowLineCanBePlaced } from "../shared/workflow-edge.mjs";
 import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
 
 const start = "__start__", end = "__end__";
 const edge = (source, target, options) => ({ source, target, ...options });
 const graph = (ids, edges) => ({ nodes: ids.map(id => ({ id })), edges });
 const size = id => id === start || id === end ? { width: 90, height: 54 } : { width: 190, height: 86 };
-function route(workflow) {
-  const nodes = [...layoutWorkflow(workflow)].map(([id, point]) => ({ id, ...point, ...size(id) }));
+async function route(workflow) {
+  const positions = await layoutWorkflow(workflow);
+  const nodes = [...positions].map(([id, point]) => ({ id, ...point, ...size(id) }));
   const byId = new Map(nodes.map(node => [node.id, node]));
   const edges = workflow.edges.map(({ source, target, feedback }) => ({ source: byId.get(source), target: byId.get(target), feedback }));
   return { nodes, byId, edges, routes: routeWorkflowEdges(nodes, edges) };
 }
 
 function assertClear(route, nodes, { source, target }) {
-  const pairs = [...route.d.matchAll(/(-?[\d.]+),(-?[\d.]+)/g)].map(([, x, y]) => [Number(x), Number(y)]);
-  const segments = route.d.includes(" C") ? [[pairs[0], pairs.at(-1)]] : pairs.slice(1).map((point, index) => [pairs[index], point]);
+  const segments = route.points.slice(1).map((point, index) => [route.points[index], point]);
   for (const node of nodes.filter(item => item !== source && item !== target)) {
-    for (const [[x1, y1], [x2, y2]] of segments) {
-      assert(!(Math.max(x1, x2) > node.x && Math.min(x1, x2) < node.x + node.width &&
-        Math.max(y1, y2) > node.y && Math.min(y1, y2) < node.y + node.height),
-      `${source.id} → ${target.id} must clear ${node.id}`);
+    for (const [from, to] of segments) {
+      for (const t of [0, .25, .5, .75, 1]) {
+        const x = from.x + (to.x - from.x) * t;
+        const y = from.y + (to.y - from.y) * t;
+        assert(!(x > node.x && x < node.x + node.width && y > node.y && y < node.y + node.height),
+          `${source.id} → ${target.id} must clear ${node.id}`);
+      }
     }
   }
 }
 
-test("development workflow centers the default path, separates both approvals and routes feedback outside", () => {
+test("development workflow orders the main chain, separates both approvals and routes feedback outside", async () => {
   const workflow = graph(["process", "review_check", "review", "finish", "approve_plan"], [
     edge(start, "process"), edge("process", "review_check"), edge("finish", end),
     edge("review_check", "approve_plan", { condition: {} }),
@@ -35,38 +38,37 @@ test("development workflow centers the default path, separates both approvals an
     edge("review_check", "finish"), edge("review", "process", { feedback: true }),
     edge("review", "finish"), edge("approve_plan", "process", { feedback: true }),
   ]);
-  const { byId, nodes, edges, routes } = route(workflow);
-  const main = [start, "process", "review_check", "finish", end].map(id => byId.get(id));
-  assert.equal(new Set(main.map(node => node.y + node.height / 2)).size, 1);
-  assert(byId.get("approve_plan").y < byId.get("review_check").y);
-  assert(byId.get("review").y > byId.get("review_check").y);
-  assert(byId.get("finish").x > byId.get("review").x);
-  assert(routes[6].labelY > byId.get("review").y + byId.get("review").height);
-  assert(routes[8].labelY < byId.get("approve_plan").y);
+  const { byId, nodes, edges, routes } = await route(workflow);
+  const main = [start, "process", "review_check", "review", "finish", end].map(id => byId.get(id));
+  assert(main.every((node, index) => !index || node.x > main[index - 1].x));
+  assert.notEqual(byId.get("approve_plan").y, byId.get("review").y);
+  const top = Math.min(...nodes.map(node => node.y));
+  const bottom = Math.max(...nodes.map(node => node.y + node.height));
+  for (const index of [6, 8]) assert(routes[index].top < top || routes[index].bottom > bottom);
   routes.forEach((value, index) => assertClear(value, nodes, edges[index]));
-  assert.deepEqual(layoutWorkflow(workflow), layoutWorkflow(structuredClone(workflow)));
+  assert.deepEqual(await layoutWorkflow(workflow), await layoutWorkflow(structuredClone(workflow)));
 });
 
-test("a forward edge that skips over a node on the main line detours around its rectangle", () => {
+test("a forward edge that skips over a node on the main line detours around its rectangle", async () => {
   const workflow = graph(["split", "step", "merge"], [
     edge(start, "split"), edge("split", "step"), edge("step", "merge"), edge("merge", end),
     edge("split", "merge", { condition: {} }),
   ]);
-  const { nodes, routes, edges } = route(workflow);
+  const { nodes, routes, edges } = await route(workflow);
   assert.match(routes[4].d, / L/);
   routes.forEach((value, index) => assertClear(value, nodes, edges[index]));
 });
 
-test("drafts with unmarked cycles and disconnected nodes still produce finite distinct positions", () => {
+test("drafts with unmarked cycles and disconnected nodes still produce finite distinct positions", async () => {
   const workflow = graph(["first", "second", "draft"], [
     edge(start, "first"), edge("first", "second"), edge("second", "first"),
     edge("second", "second"), edge("second", end), edge("missing", "draft"),
   ]);
-  const positions = layoutWorkflow(workflow);
+  const positions = await layoutWorkflow(workflow);
   assert.equal(new Set([...positions.values()].map(({ x, y }) => `${x},${y}`)).size, 5);
   assert([...positions.values()].every(({ x, y }) => Number.isFinite(x) && Number.isFinite(y)));
   assert(positions.get("second").x > positions.get("first").x);
-  const { nodes, routes, edges } = route({ ...workflow, edges: workflow.edges.slice(0, -1) });
+  const { nodes, routes, edges } = await route({ ...workflow, edges: workflow.edges.slice(0, -1) });
   assert.notEqual(routes[2].bottom, routes[3].bottom);
   routes.forEach((value, index) => assertClear(value, nodes, edges[index]));
 });
@@ -156,11 +158,10 @@ test("dragging the selected arrow smooths every turn and holds its two ports", (
   assert.equal(edited.segments.at(-1)[1].y, edited.points.at(-1).y);
 });
 
-test("two arrows can overlap while the selected arrow moves beyond that shared stretch", () => {
+test("two arrows can overlap while dragging only the selected arrow", () => {
   const split = { id: "batch", x: 320, y: 230, ...size("batch") };
-  const translate = { id: "translate", x: 625, y: 70, ...size("translate") };
   const finish = { id: "summarize", x: 625, y: 230, ...size("summarize") };
-  const nodes = [split, translate, finish], links = [edge(split, translate), edge(split, finish)];
+  const nodes = [split, finish], links = [edge(split, finish, { id: "one" }), edge(split, finish, { id: "two" })];
   const [branch, main] = routeWorkflowEdges(nodes, links);
   const grab = { x: 530, y: 273 };
   assert(lineHit(branch, grab).distance < 1e-5 && lineHit(main, grab).distance < 1e-5);
@@ -178,4 +179,39 @@ test("two arrows can overlap while the selected arrow moves beyond that shared s
   const adjustment = beginLineAdjustment(reopened, lineHit(reopened, secondGrab));
   assert.deepEqual(adjustment.from, main.points[0]);
   assert.deepEqual(adjustment.to, main.points.at(-1));
+});
+
+test("stacked paper-analysis steps use bottom to top without making a feedback detour", () => {
+  const source = { id: "verify", x: 1915.8, y: 98.4, ...size("verify") };
+  const target = { id: "report", x: 1915, y: 261.6, ...size("report") };
+  const nodes = [source, target], link = edge(source, target);
+  const [automatic] = routeWorkflowEdges(nodes, [link]);
+  assert.equal(automatic.sourceSide, "bottom");
+  assert.equal(automatic.targetSide, "top");
+  assert(automatic.points.every(point => point.y >= source.y + source.height - 1e-6 && point.y <= target.y + 1e-6));
+  const grab = { x: automatic.center.x, y: automatic.center.y };
+  const adjustment = beginLineAdjustment(automatic, lineHit(automatic, grab));
+  const curve = moveWorkflowLine(adjustment, { x: grab.x + 25, y: grab.y });
+  assert(workflowLineCanBePlaced(nodes, adjustment.from, adjustment.to, curve));
+  assert(!workflowLineCanBePlaced(nodes, adjustment.from, adjustment.to,
+    moveWorkflowLine(adjustment, { x: source.x + 20, y: source.y + 20 })));
+  const [pinned] = routeWorkflowEdges(nodes, [{ ...link, sourceSide: "right", targetSide: "right" }]);
+  assert.equal(pinned.points[0].x, source.x + source.width);
+  assert.equal(pinned.points.at(-1).x, target.x + target.width);
+});
+
+test("ELK keeps the paper analysis chain ordered while placing a shortcut outside its lane", async () => {
+  const workflow = graph(["prepare", "read", "analyze", "save", "verify", "report"], [
+    edge(start, "prepare"), edge("prepare", "read", { condition: {} }), edge("prepare", "report"),
+    edge("read", "analyze"), edge("analyze", "save"),
+    edge("save", "read", { feedback: true }), edge("save", "verify"),
+    edge("verify", "report"), edge("report", end),
+  ]);
+  const positions = await layoutWorkflow(workflow);
+  const main = [start, "prepare", "read", "analyze", "save", "verify", "report", end].map(id => ({ id, ...positions.get(id), ...size(id) }));
+  assert(main.every((node, index) => !index || node.x > main[index - 1].x));
+  const centers = main.map(node => node.y + node.height / 2);
+  assert(Math.max(...centers) - Math.min(...centers) < 40);
+  const shortcut = { source: main[1], target: main.at(-2) };
+  assertClear(routeWorkflowEdges(main, [shortcut])[0], main, shortcut);
 });

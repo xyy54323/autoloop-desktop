@@ -88,6 +88,8 @@
 .graph-node .node-type { fill: #5b6e7e; stroke: none; font: 12px var(--ui); user-select: none; }
 .node-handle { fill: #fff; stroke: #849ba9; cursor: crosshair; }
 .node-handle:hover { fill: #4e765c; stroke: #4e765c; r: 8; }
+.node-handle.connecting-port { fill: #4e765c; stroke: #4e765c; }
+.edge-end-handle { fill: #4e765c; stroke: #fff; stroke-width: 1.5; cursor: crosshair; }
 .edge-line { stroke: #90a0ad; fill: none; pointer-events: none; }
 .edge-hit { stroke: transparent; fill: none; stroke-width: 18; cursor: pointer; }
 .graph-edge:hover .edge-line,.graph-edge.selected .edge-line { stroke: #4e765c; stroke-width: 2.5; }
