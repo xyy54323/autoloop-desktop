@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { layoutWorkflow } from "../shared/workflow-layout.mjs";
+import { layoutWorkflow, planWorkflowLayout } from "../shared/workflow-layout.mjs";
 import { routeOrthogonalWorkflow } from "../shared/workflow-orthogonal.mjs";
 import { routeWorkflowEdges, workflowLineCanBePlaced } from "../shared/workflow-edge.mjs";
 import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
@@ -48,6 +48,57 @@ test("development workflow orders the main chain, separates both approvals and r
   for (const index of [6, 8]) assert(routes[index].top < top || routes[index].bottom > bottom);
   routes.forEach((value, index) => assertClear(value, nodes, edges[index]));
   assert.deepEqual(await layoutWorkflow(workflow), await layoutWorkflow(structuredClone(workflow)));
+});
+
+test("approval and review sit on opposite sides of the straight default path, including at 50%", async () => {
+  const workflow = graph(["work", "decide", "review", "finish", "approve", "dispatch"], [
+    edge(start, "work"), edge("work", "decide"), edge("finish", end),
+    edge("decide", "approve", { condition: {}, label: "需要批准方案" }),
+    edge("decide", "review", { condition: {}, label: "需要人工审核" }),
+    edge("decide", "finish", { label: "无需审核" }),
+    edge("approve", "work", { feedback: true, label: "交回 Codex" }), edge("review", "dispatch"),
+    edge("dispatch", "work", { condition: {}, feedback: true, label: "交回 Codex" }),
+    edge("dispatch", "finish", { label: "完成审核" }),
+  ]);
+  for (const [width, height, expectedZoom] of [[1014, 549, 1], [600, 350, .5]]) {
+    const { positions, zoom } = await planWorkflowLayout(workflow, { width, height });
+    assert.equal(zoom, expectedZoom);
+    const nodes = [...positions].map(([id, point]) => ({ id, ...point, ...size(id) }));
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const edges = workflow.edges.map(e => ({ ...e, source: byId.get(e.source), target: byId.get(e.target), autoRoute: true }));
+    const routing = routeOrthogonalWorkflow(nodes, edges);
+    assert.equal(routing.routes.size, edges.length);
+    assert.equal(routing.crossings, 0);
+    assert.equal(routing.shared, 0);
+    for (const i of [0, 1, 5, 2]) {
+      const route = routing.routes.get(edges[i]);
+      assert.equal(route.sourceSide, "right");
+      assert.equal(route.segments.length, 1);
+    }
+    assert(positions.get("approve").y < positions.get("decide").y);
+    assert(positions.get("decide").y < positions.get("review").y);
+    assert.equal(positions.get("review").y, positions.get("dispatch").y);
+    for (const n of nodes)
+      assert(n.x >= 0 && n.y >= 0 && (n.x + n.width) * zoom <= width && (n.y + n.height) * zoom <= height);
+    routeWorkflowEdges(nodes, edges, routing).forEach((r, i) => {
+      assert(r.left >= 0 && r.top >= 0 && r.right * zoom <= width && r.bottom * zoom <= height);
+      assertClear(r, nodes, edges[i]);
+    });
+  }
+});
+
+test("a linear workflow stays in a single row when zooming out makes the row fit", async () => {
+  const ids = ["a", "b", "c", "d", "e"];
+  const chain = [start, ...ids, end];
+  const workflow = graph(ids, chain.slice(1).map((id, i) => edge(chain[i], id)));
+  const { positions, zoom } = await planWorkflowLayout(workflow, { width: 810, height: 450 });
+  assert(zoom >= .5 && zoom < 1);
+  const middle = positions.get(start).y + size(start).height / 2;
+  chain.forEach((id, i) => {
+    assert.equal(positions.get(id).y + size(id).height / 2, middle);
+    if (i) assert(positions.get(id).x > positions.get(chain[i - 1]).x);
+    assert((positions.get(id).x + size(id).width) * zoom <= 810);
+  });
 });
 
 test("a forward edge that skips over a node on the main line detours around its rectangle", async () => {

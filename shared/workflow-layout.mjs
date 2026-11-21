@@ -33,7 +33,16 @@ function orderWorkflow({ nodes, edges }) {
 
 let engine;
 
+export function workflowFitZoom(graphWidth, graphHeight, width, height) {
+  const ratio = Math.min(width / graphWidth, height / graphHeight);
+  return Math.max(.5, Math.min(1, Math.floor(ratio * 10) / 10));
+}
+
 export async function layoutWorkflow(workflow, viewport) {
+  return (await planWorkflowLayout(workflow, viewport)).positions;
+}
+
+export async function planWorkflowLayout(workflow, viewport) {
   const { ids, outgoing, sorted } = orderWorkflow(workflow);
   const length = new Map([[end, 0]]);
   const primaryNext = new Map();
@@ -73,8 +82,67 @@ export async function layoutWorkflow(workflow, viewport) {
     })),
   });
   const layered = new Map(result.children.map(({ id, x, y }) => [id, { x: x + 28, y: y + 35 }]));
-  if (!viewport) return layered;
-  return fitWorkflow(workflow, result.children, sorted.reverse(), viewport);
+  if (!viewport) return { positions: layered, zoom: 1 };
+  const spine = defaultPath(workflow, outgoing, sorted, primaryNext);
+  return fitWorkflow(workflow, result.children, sorted.reverse(), viewport, spine, outgoing);
+}
+
+// An unconditional exit normally continues the main line. A bypass around an
+// entire processing loop is different: keep that loop's work on the main path.
+function defaultPath(workflow, outgoing, sorted, longest) {
+  const forward = new Set([...outgoing.values()].flat());
+  const heads = new Set(workflow.edges.filter(e => !forward.has(e) && outgoing.has(e.source) && outgoing.has(e.target)).map(e => e.target));
+  const reachableHeads = new Map();
+  for (const id of sorted) {
+    const reachable = new Set(heads.has(id) ? [id] : []);
+    for (const edge of outgoing.get(id))
+      for (const head of reachableHeads.get(edge.target)) reachable.add(head);
+    reachableHeads.set(id, reachable);
+  }
+  const path = [start];
+  for (let id = start; longest.has(id);) {
+    const next = longest.get(id);
+    const defaults = outgoing.get(id).filter(e => !e.condition && (e.target === end || longest.has(e.target)));
+    const bypass = defaults.length === 1 && [...reachableHeads.get(next.target)].some(head => !reachableHeads.get(defaults[0].target).has(head));
+    id = defaults.length === 1 && !bypass ? defaults[0].target : next.target;
+    path.push(id);
+  }
+  return path.at(-1) === end ? path : [];
+}
+
+// Attach each off-path component at its upstream decision. Parallel excursions
+// get separate lanes while consecutive steps in the same excursion stay together.
+function branchGrid(spine, order, outgoing) {
+  const columns = new Map(spine.map((id, i) => [id, i]));
+  const rows = new Map(spine.map(id => [id, 0]));
+  const index = new Map(order.map((id, i) => [id, i]));
+  const neighbors = new Map(order.map(id => [id, []]));
+  for (const [id, links] of outgoing) for (const { target } of links) {
+    if (rows.has(id) || rows.has(target)) continue;
+    neighbors.get(id).push(target);
+    neighbors.get(target).push(id);
+  }
+  let lanes = 0;
+  function place(first, column) {
+    if (rows.has(first)) return;
+    lanes++;
+    const lane = (lanes % 2 ? -1 : 1) * Math.ceil(lanes / 2);
+    const pending = [first], group = [];
+    rows.set(first, lane);
+    while (pending.length) {
+      const id = pending.pop();
+      group.push(id);
+      for (const next of neighbors.get(id)) {
+        if (!rows.has(next)) { rows.set(next, lane); pending.push(next); }
+      }
+    }
+    group.sort((a, b) => index.get(a) - index.get(b));
+    for (const id of group) columns.set(id, column++);
+  }
+  for (const id of spine)
+    for (const edge of outgoing.get(id)) place(edge.target, columns.get(id));
+  for (const id of order) place(id, 0);
+  return { columns, rows };
 }
 
 function ranks(values, tolerance) {
@@ -84,7 +152,7 @@ function ranks(values, tolerance) {
   return values.map(value => levels.findLastIndex(level => level <= value));
 }
 
-function fitWorkflow(workflow, children, order, { width, height }) {
+function fitWorkflow(workflow, children, order, { width, height }, spine, outgoing) {
   const byId = new Map(children.map(node => [node.id, node]));
   const indices = new Map(children.map((node, i) => [node.id, i]));
   const conditional = new Set(workflow.edges.filter(e => e.condition).map(e => e.source));
@@ -92,8 +160,8 @@ function fitWorkflow(workflow, children, order, { width, height }) {
     from: indices.get(e.source), to: indices.get(e.target), label: workflowEdgeLabel(e, conditional.has(e.source)),
   }));
   const shapes = [], seen = new Set();
-  function grid(cols, rows, preference) {
-    const key = cols.join(",") + "/" + rows.join(",");
+  function grid(cols, rows, preference, spaceFactor = 1) {
+    const key = spaceFactor + "/" + cols.join(",") + "/" + rows.join(",");
     if (seen.has(key)) return;
     seen.add(key);
     const widths = [], heights = [];
@@ -119,12 +187,13 @@ function fitWorkflow(workflow, children, order, { width, height }) {
       const textWidth = [...label].reduce((sum, char) => sum + (char.codePointAt(0) > 127 ? 14 : 9), 20);
       colGaps[gap] = Math.max(colGaps[gap], textWidth);
     }
-    const xs = tracks(widths, width, colGaps), ys = tracks(heights, height, rowGaps);
+    const xs = tracks(widths, width * spaceFactor, colGaps), ys = tracks(heights, height * spaceFactor, rowGaps);
     const nodes = children.map((node, i) => ({ id: node.id, width: node.width, height: node.height,
       x: xs[cols[i]] - node.width / 2, y: ys[rows[i]] - node.height / 2 }));
-    const overflow = Math.max(0, ...nodes.map(n => n.x + n.width + 18 - width)) +
-      Math.max(0, ...nodes.map(n => n.y + n.height + 18 - height));
-    shapes.push({ nodes, overflow, preference });
+    const minWidth = Math.max(...nodes.map(n => n.x + n.width)) + 8;
+    const minHeight = Math.max(...nodes.map(n => n.y + n.height)) + 8;
+    const minOverflow = Math.max(0, minWidth * .5 - width) + Math.max(0, minHeight * .5 - height);
+    shapes.push({ nodes, minOverflow, preference });
   }
   function fromCoordinates(points, preference) {
     if (points.some(p => !Number.isFinite(p?.x) || !Number.isFinite(p?.y))) return;
@@ -138,6 +207,16 @@ function fitWorkflow(workflow, children, order, { width, height }) {
   existing.set(end, workflow.positions?.end);
   fromCoordinates(children.map(n => existing.get(n.id)), 0);
   fromCoordinates(children, 2);
+  if (spine.length) {
+    const { columns, rows } = branchGrid(spine, order, outgoing);
+    const top = Math.min(...rows.values());
+    const cols = children.map(n => columns.get(n.id));
+    const lanes = children.map(n => rows.get(n.id) - top);
+    for (const spaceFactor of [1, 2]) {
+      grid(cols, lanes, 2, spaceFactor);
+      grid(lanes, cols, 2, spaceFactor);
+    }
+  }
   // Fold the topological order back at each row end, retaining short links between rows.
   const index = new Map(order.map((id, i) => [id, i]));
   const steps = children.map(node => index.get(node.id));
@@ -149,21 +228,34 @@ function fitWorkflow(workflow, children, order, { width, height }) {
       if (vertical) grid(rows, cols, 3); else grid(cols, rows, 3);
     }
   }
-  shapes.sort((a, b) => a.overflow - b.overflow || a.preference - b.preference);
+  const spineIndices = spine.map(id => indices.get(id));
+  const spineLinks = spineIndices.slice(1).map((to, i) => links.findIndex(l => l.from === spineIndices[i] && l.to === to));
+  const processingLoop = spine.length === children.length && workflow.edges.some(edge =>
+    byId.has(edge.source) && byId.has(edge.target) && !outgoing.get(edge.source).includes(edge));
+  shapes.sort((a, b) => a.minOverflow - b.minOverflow || a.preference - b.preference);
   let best, score;
-  for (const shape of shapes.filter(s => s.overflow === shapes[0].overflow)) {
+  for (const shape of shapes) {
+    if (score && shape.minOverflow > score[0]) break;
     const edges = links.map(e => ({ source: shape.nodes[e.from], target: shape.nodes[e.to], autoRoute: true, label: e.label }));
     const routing = routeOrthogonalWorkflow(shape.nodes, edges);
     const rendered = routeWorkflowEdges(shape.nodes, edges, routing);
     const left = Math.min(0, ...rendered.map(r => r.left - 12)), top = Math.min(0, ...rendered.map(r => r.top - 12));
     const right = Math.max(...rendered.map(r => r.right), ...shape.nodes.map(n => n.x + n.width));
     const bottom = Math.max(...rendered.map(r => r.bottom), ...shape.nodes.map(n => n.y + n.height));
-    const overflow = Math.max(0, right + 8 - left - width) + Math.max(0, bottom + 8 - top - height);
+    const graphWidth = right + 8 - left, graphHeight = bottom + 8 - top;
+    const zoom = workflowFitZoom(graphWidth, graphHeight, width, height);
+    const overflow = Math.max(0, graphWidth * zoom - width) + Math.max(0, graphHeight * zoom - height);
+    const direct = side => spineLinks.length && spineLinks.every(i => {
+      const r = routing.routes.get(edges[i]);
+      return r?.sourceSide === side && r.segments.length === 1;
+    });
+    const axis = width >= height ? ["right", "bottom"] : ["bottom", "right"];
+    const straight = direct(axis[0]) ? 0 : direct(axis[1]) ? 1 : 2;
     const costs = [overflow, edges.length - routing.routes.size, routing.crossings, routing.shared,
-      shape.preference === 0 ? 0 : 1, routing.cost, shape.preference];
+      processingLoop ? 0 : straight, -zoom, shape.preference === 0 ? 0 : 1, straight, routing.cost, shape.preference];
     const diff = score && costs.findIndex((n, i) => n !== score[i]);
     if (!score || diff >= 0 && costs[diff] < score[diff]) {
-      best = new Map(shape.nodes.map(({ id, x, y }) => [id, { x: x - left, y: y - top }]));
+      best = { zoom, positions: new Map(shape.nodes.map(({ id, x, y }) => [id, { x: x - left, y: y - top }])) };
       score = costs;
     }
   }

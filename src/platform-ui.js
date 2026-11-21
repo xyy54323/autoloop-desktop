@@ -9,7 +9,7 @@ import { bindWheelZoom } from "./canvas-zoom.js";
 import { bindWorkflowSidebarDrag } from "./workflow-sidebar-drag.js";
 import { routeWorkflowEdges, workflowEdgeLabel, workflowLineCanBePlaced, workflowPort, workflowPortSides } from "../shared/workflow-edge.mjs";
 import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
-import { layoutWorkflow } from "../shared/workflow-layout.mjs";
+import { planWorkflowLayout, workflowFitZoom } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { workflowFolderMoveError, workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
 import { moduleFields, resolveWorkflowModules } from "../shared/workflow-modules.mjs";
@@ -30,6 +30,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let data = null, runtime = null, workflow = null, base = null, selectedId = null;
   let tab = "graph", selected = null, drawer = null, codeEditor = null, expandedAgent = null;
   let zoom = 1, drag = null, linking = null, connecting = null, dirty = false, saveTimer, saving = Promise.resolve();
+  let fitOnOpen = false;
   let selectedNodes = new Set(), marquee = null;
   const editUndo = new WorkflowUndo();
   const modelLists = new Map();
@@ -209,6 +210,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const local = workflowDrafts[id]; if (local?.workflow) { workflow = structuredClone(local.workflow); base = structuredClone(local.base); dirty = true; }
     workflow = withApprovalComments(workflow);
     base = withApprovalComments(base);
+    fitOnOpen = !!workflow?.edges.some(edge => edge.autoRoute);
     if (dirty) { remember(); if (autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650); }
     editUndo.bind(workflow);
     monitorEpoch++;
@@ -827,9 +829,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       try {
         if (drawer) { drawer = null; renderDrawer(); }
         const canvas = $("#graph-canvas");
-        const positions = await layoutWorkflow(workflow, { width: canvas.clientWidth, height: canvas.clientHeight });
+        const plan = await planWorkflowLayout(workflow, { width: canvas.clientWidth, height: canvas.clientHeight });
         if (!autoLayout.isConnected || initial !== JSON.stringify(workflow) || drag || linking || marquee) return;
-        for (const [id, { x, y }] of positions) setPosition(id, x, y);
+        for (const [id, { x, y }] of plan.positions) setPosition(id, x, y);
         for (const edge of workflow.edges) {
           clearEdgeBend(edge);
           delete edge.labelOffset;
@@ -837,7 +839,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
           delete edge.targetSide;
           edge.autoRoute = true;
         }
-        zoom = 1;
+        zoom = plan.zoom;
         change();
         canvas.scrollTo(0, 0);
       } finally { autoLayout.disabled = false; }
@@ -1048,6 +1050,13 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const compact = edges.some(edge => edge.autoRoute);
     const width = Math.max(compact ? 1 : 900, ...nodes.map(node => node.x + node.width + (compact ? 8 : 60)), ...routes.map(route => route.right + (compact ? 8 : 40))) - left;
     const height = Math.max(compact ? 1 : 500, ...nodes.map(node => node.y + node.height + (compact ? 8 : 80)), ...routes.map(route => route.bottom + (compact ? 8 : 50))) - top;
+    if (fitOnOpen) {
+      const canvas = $("#graph-canvas");
+      if (canvas.clientWidth && canvas.clientHeight) {
+        zoom = workflowFitZoom(width, height, canvas.clientWidth, canvas.clientHeight);
+        fitOnOpen = false;
+      }
+    }
     svg.setAttribute("viewBox", `${left} ${top} ${width} ${height}`); svg.style.width = `${width * zoom}px`; svg.style.height = `${height * zoom}px`; svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
     const visual = monitoring ? runVisuals(runDetail) : { nodes: new Map(), edges: new Set() };
     const states = new Map(nodes.map(node => [node.id, visual.nodes.get(tracePath(node.id))?.status]));
