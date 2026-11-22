@@ -2224,13 +2224,51 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     });
     await page.mouse.click(mid.x, mid.y);
   };
-  await selectStackedLine();
-  await dragBetween(page.locator('[data-edge-end="target"]'), reportRight);
+  const startEndpointDrag = async end => {
+    const at = await stackedLine.evaluate((line, end) => {
+      const matrix = line.getScreenCTM();
+      const length = line.getTotalLength();
+      const inset = Math.min(9 / matrix.a, length * .2);
+      const point = line.getPointAtLength(end === "source" ? inset : length - inset);
+      return new DOMPoint(point.x, point.y).matrixTransform(matrix).toJSON();
+    }, end);
+    await page.mouse.move(at.x, at.y);
+    await page.mouse.down();
+  };
+  const moveToPort = async port => {
+    const at = await mousePoint(port);
+    await page.mouse.move(at.x, at.y, { steps: 8 });
+    assert.equal(await stackedEdge.count(), 0);
+    assert.equal(await page.locator(".edge-draft").getAttribute("marker-end"), "url(#flow-arrow)");
+    assert.equal(await port.and(page.locator(".connecting-port")).count(), 1);
+  };
+  assert.equal(await page.locator(".graph-edge.selected, [data-edge-end]").count(), 0);
+  await startEndpointDrag("target");
+  await moveToPort(reportRight);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  assert.equal(await stackedLine.getAttribute("d"), stackedPath);
+  assert.equal(await page.locator(".edge-draft").count(), 0);
+  const blank = await page.locator("#graph-canvas").boundingBox();
+  await startEndpointDrag("target");
+  await page.mouse.move(blank.x + 15, blank.y + 20, { steps: 6 });
+  assert.equal(await stackedEdge.count(), 0);
+  await page.mouse.up();
+  assert.equal(await stackedLine.getAttribute("d"), stackedPath);
+  await startEndpointDrag("target");
+  await moveToPort(reportRight);
+  await page.mouse.up();
   assert.deepEqual(await stackedSides(), ["bottom", "right"]);
   await waitForAsync(async ({ id, edgeId }) => {
     const { workflows } = await window.desk.call("getPlatform");
     return workflows.find(item => item.id === id).draft.edges.find(item => item.id === edgeId)?.targetSide === "right";
   }, { id: stacked.id, edgeId: stackedId });
+  await startEndpointDrag("source");
+  await moveToPort(verify.and(page.locator('[data-port="left"]')));
+  await page.mouse.up();
+  assert.deepEqual(await stackedSides(), ["left", "right"]);
+  await page.keyboard.press("Control+z");
+  assert.deepEqual(await stackedSides(), ["bottom", "right"]);
   await page.reload();
   await page.locator('[data-view="workflows"]').click();
   await page.locator(`[data-flow="${stacked.id}"]`).click();
@@ -2241,7 +2279,8 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator("#graph-canvas").focus();
   await page.keyboard.press("Control+z");
   assert.deepEqual(await stackedSides(), ["bottom", "right"]);
-  console.log("PASS four ports, vertical connection at 60%, endpoint reconnection, reload, single-edge reset and undo");
+  assert.equal(await page.locator("[data-edge-end]").count(), 0);
+  console.log("PASS four ports, vertical connection at 60%, direct endpoint drag and cancel, reconnection of both ends, reload, reset and undo");
 
   const styleFlow = createWorkflow("", "code");
   styleFlow.name = "连线风格验收";

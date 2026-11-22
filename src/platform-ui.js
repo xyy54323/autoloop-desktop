@@ -10,7 +10,7 @@ import { positionViewport, viewportCenter } from "./workflow-viewport.js";
 import { bindWorkflowSidebarDrag } from "./workflow-sidebar-drag.js";
 import { resetWorkflowLineShape, routeWorkflowEdges, workflowEdgeLabel, workflowLineCanBePlaced, workflowLineStyles,
   workflowPolylineCanBePlaced, workflowPort, workflowPortLocks, workflowPortSides } from "../shared/workflow-edge.mjs";
-import { beginLineAdjustment, lineHit, moveWorkflowLine, moveWorkflowSegment, restoreWorkflowPolyline } from "../shared/workflow-edge-edit.mjs";
+import { beginLineAdjustment, lineHit, moveWorkflowLine, moveWorkflowSegment, restoreWorkflowPolyline, workflowEndpointHit } from "../shared/workflow-edge-edit.mjs";
 import { planWorkflowLayout, workflowBounds, workflowFitZoom } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { workflowFolderMoveError, workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
@@ -894,22 +894,20 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     canvas.onpointerdown = event => {
       if (monitoring || event.button !== 0) return;
       canvas.focus({ preventScroll: true });
-      const end = event.target.closest("[data-edge-end]")?.dataset.edgeEnd;
       const port = graphPort(event.target);
-      if (end || port) {
-        const edge = end && drawer?.edge;
-        const route = edge && $("#workflow-graph")._edgeRoutes.get(edge.id);
-        const fixed = edge && (end === "target" ? route.points[0] : route.points.at(-1));
-        linking = { end, edge, port, fixed, point: point(event), clientX: event.clientX, clientY: event.clientY };
-        canvas.setPointerCapture(event.pointerId);
-        event.preventDefault();
-        return;
-      }
       const at = point(event);
       const svg = $("#workflow-graph");
       const label = event.target.closest("[data-edge-label]");
       const stroke = event.target.closest(".edge-hit");
-      const wire = (label || stroke) && hitGraphLine(svg, event, at, Boolean(label));
+      const wire = (label || stroke || port) && hitGraphLine(svg, event, at, Boolean(label));
+      const endpoint = wire && !label && !event.ctrlKey && !event.metaKey && reconnectFrom(svg, wire, port, at);
+      if (endpoint || port) {
+        if (endpoint) connecting = null;
+        linking = { ...endpoint, port, point: at, clientX: event.clientX, clientY: event.clientY };
+        canvas.setPointerCapture(event.pointerId);
+        event.preventDefault();
+        return;
+      }
       const edgeId = wire?.id || label?.dataset.edgeLabel;
       if (edgeId) {
         const route = svg._edgeRoutes.get(edgeId);
@@ -978,35 +976,33 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         selectedNodes = new Set([...marquee.base, ...positions().filter(node => node.x < box.x + box.width && node.x + node.width > box.x && node.y < box.y + box.height && node.y + node.height > box.y).map(node => node.id)]);
         drawGraph();
       }
-      if (linking) { linking.point = point(event); drawGraph(); }
+      if (linking) {
+        linking.point = point(event);
+        linking.moved ||= movedLink(linking, event);
+        if (linking.end && linking.moved) linking.destination = reconnectPort(canvas, linking, event, linking.point);
+        drawGraph();
+      }
     };
     canvas.onpointerup = event => {
       if (linking) {
         const gesture = linking;
         linking = null;
-        const destination = graphPort(document.elementFromPoint(event.clientX, event.clientY));
-        const moved = Math.hypot(event.clientX - gesture.clientX, event.clientY - gesture.clientY) > 4;
+        const moved = gesture.moved || movedLink(gesture, event);
         if (gesture.end) {
-          if (moved && validLinkPort(destination, gesture.end)) {
-            const { edge, end } = gesture;
-            if (edge[end] !== destination.node) {
-              delete edge.label;
-              delete edge.feedback;
-            }
-            edge[end] = destination.node;
-            edge[end + "Side"] = destination.side;
-            clearEdgeBend(edge);
-            change();
-            renderDrawer();
-          }
-        } else if (moved) {
-          connecting = null;
-          connectGraphPorts(gesture.port, destination);
-        } else if (connecting) {
-          const from = connecting;
-          connecting = null;
-          if (destination && (destination.node !== from.node || destination.side !== from.side)) connectGraphPorts(from, destination);
-        } else if (validLinkPort(destination, "source")) connecting = destination;
+          const edge = workflow.edges.find(item => item.id === gesture.edgeId);
+          if (edge && !moved) selectEdge(edge);
+          if (edge && moved) reconnectEdge(edge, gesture, reconnectPort(canvas, gesture, event, point(event)));
+        } else {
+          const destination = graphPort(document.elementFromPoint(event.clientX, event.clientY));
+          if (moved) {
+            connecting = null;
+            connectGraphPorts(gesture.port, destination);
+          } else if (connecting) {
+            const from = connecting;
+            connecting = null;
+            connectGraphPorts(from, destination);
+          } else if (validLinkPort(destination, "source")) connecting = destination;
+        }
         drawGraph();
       }
       if (drag) {
@@ -1058,9 +1054,63 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function validLinkPort(port, end) {
     return port && port.node !== (end === "source" ? "__end__" : "__start__");
   }
+  function samePort(first, second) {
+    return first.node === second.node && first.side === second.side;
+  }
+  function movedLink(gesture, event) {
+    return Math.hypot(event.clientX - gesture.clientX, event.clientY - gesture.clientY) > 4;
+  }
+  function reconnectFrom(svg, wire, port, at) {
+    const route = svg._edgeRoutes.get(wire.id);
+    const end = workflowEndpointHit(route, wire.hit, zoom);
+    if (!end) return null;
+    const edge = workflow.edges.find(item => item.id === wire.id);
+    const other = end === "source" ? "target" : "source";
+    const original = { node: edge[end], side: route[end + "Side"] };
+    if (port) {
+      const anchor = end === "source" ? route.points[0] : route.points.at(-1);
+      // Leave the center of each node port available for starting a new connection.
+      if (!samePort(port, original) || Math.hypot(at.x - anchor.x, at.y - anchor.y) * zoom <= 3) return null;
+    }
+    return { end, other, edgeId: edge.id, original,
+      opposite: { node: edge[other], side: route[other + "Side"] },
+      fixed: end === "source" ? route.points.at(-1) : route.points[0] };
+  }
+  function reconnectPort(canvas, gesture, event, at) {
+    const hit = document.elementFromPoint(event.clientX, event.clientY);
+    if (!canvas.contains(hit)) return null;
+    const allowed = port => validLinkPort(port, gesture.end) && !samePort(port, gesture.opposite);
+    const direct = graphPort(hit);
+    if (direct) return allowed(direct) ? direct : null;
+    let nearest = null, radius = 10 / zoom;
+    for (const node of positions()) {
+      for (const side of Object.keys(workflowPortSides)) {
+        const anchor = workflowPort(node, side);
+        const distance = Math.hypot(at.x - anchor.x, at.y - anchor.y);
+        const port = { node: node.id, side };
+        if (distance > radius || !allowed(port)) continue;
+        nearest = port;
+        radius = distance;
+      }
+    }
+    return nearest;
+  }
+  function reconnectEdge(edge, { end, other, original, opposite }, destination) {
+    if (!destination || samePort(destination, original)) return;
+    if (edge[end] !== destination.node) {
+      delete edge.label;
+      delete edge.feedback;
+    }
+    edge[end] = destination.node;
+    edge[end + "Side"] = destination.side;
+    edge[other + "Side"] = opposite.side;
+    clearEdgeBend(edge);
+    change();
+    if (drawer?.edge === edge) renderDrawer();
+  }
   function connectGraphPorts(from, to) {
     if (!validLinkPort(from, "source") || !validLinkPort(to, "target")) return;
-    if (from.node === to.node && from.side === to.side) return;
+    if (samePort(from, to)) return;
     workflow.edges.push({ id: crypto.randomUUID(), autoRoute: true, source: from.node, target: to.node,
       sourceSide: from.side, targetSide: to.side });
     change();
@@ -1151,7 +1201,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const states = new Map(nodes.map(node => [node.id, visual.nodes.get(tracePath(node.id))?.status]));
     if (monitoring && edges.some(edge => edge.source.id === "__start__" && visual.edges.has(`${tracePath("__start__")}:${tracePath(edge.target.id)}`))) states.set("__start__", "completed");
     if (monitoring && (runModulePath.length ? visual.nodes.get(runModulePath.join("/"))?.status === "completed" : runDetail?.status === "done")) states.set("__end__", "completed");
+    const detached = linking?.moved ? linking.edgeId : null;
     const edgeMarkup = edges.map((edge, index) => {
+      if (edge.id === detached) return "";
       const { source, target } = edge;
       const { d } = routes[index];
       const selectedClass = selectedEdges.has(edge.id) ? "selected" : "";
@@ -1159,25 +1211,24 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       return `<g class="graph-edge ${selectedClass} ${stateClass}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" stroke-linejoin="round" marker-end="url(#flow-arrow)"/></g>`;
     }).join("");
     const labelMarkup = edges.map(({ id, label }, index) => {
-      if (!label) return "";
+      if (!label || id === detached) return "";
       const { labelX, labelY, labelBounds: box } = routes[index];
       return `<g class="graph-edge-label" data-edge-label="${e(id)}"><rect class="edge-label-hit" x="${box.left}" y="${box.top}" width="${box.right - box.left}" height="${box.bottom - box.top}"/><text x="${labelX}" y="${labelY}" text-anchor="middle">${e(label)}</text></g>`;
     }).join("");
-    const endpointMarkup = !monitoring && drawer?.type === "edge" && !drawer.fresh
-      ? edges.filter(edge => edge.id === drawer.edge.id).map(edge => {
-        const route = svg._edgeRoutes.get(edge.id);
-        return ["source", "target"].map(end => {
-          const anchor = workflowPort(edge[end], route[end + "Side"], 13);
-          return `<circle class="edge-end-handle" data-edge-end="${end}" cx="${anchor.x}" cy="${anchor.y}" r="6"/>`;
-        }).join("");
-      }).join("") : "";
-    const pending = linking?.fixed || (linking?.port && workflowPort(byId.get(linking.port.node), linking.port.side));
-    const preview = pending ? `<path class="edge-draft" d="M${pending.x},${pending.y} L${linking.point.x},${linking.point.y}"/>` : "";
+    const destination = linking?.destination;
+    const markedPort = destination || connecting;
+    let preview = "";
+    if (linking && (!linking.end || detached)) {
+      const fixed = linking.fixed || workflowPort(byId.get(linking.port.node), linking.port.side);
+      const moving = destination ? workflowPort(byId.get(destination.node), destination.side) : linking.point;
+      const [from, to] = linking.end === "source" ? [moving, fixed] : [fixed, moving];
+      preview = `<path class="edge-draft" d="M${from.x},${from.y} L${to.x},${to.y}" marker-end="url(#flow-arrow)"/>`;
+    }
     const nodeMarkup = nodes.map(node => {
       const local = { ...node, x: 0, y: 0 };
       const handles = Object.keys(workflowPortSides).map(side => {
         const anchor = workflowPort(local, side);
-        const marked = connecting?.node === node.id && connecting.side === side;
+        const marked = markedPort?.node === node.id && markedPort.side === side;
         const legacyRole = side === "left" && node.id !== "__start__" ? `data-in="${e(node.id)}"` :
           side === "right" && node.id !== "__end__" ? `data-out="${e(node.id)}"` : "";
         return `<circle class="node-handle ${marked ? "connecting-port" : ""}" data-port="${side}" data-port-node="${e(node.id)}" ${legacyRole} cx="${anchor.x}" cy="${anchor.y}" r="6"/>`;
@@ -1188,7 +1239,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const picked = monitoring ? selected === node.id : selectedNodes.has(node.id);
       return `<g class="graph-node ${node.system ? "system" : ""} ${picked ? "selected" : ""} ${states.get(node.id) || ""}" transform="translate(${node.x},${node.y})" data-node="${e(node.id)}"><rect width="${node.width}" height="${node.height}" rx="${node.system ? 25 : 10}"/><text class="node-title" x="${node.system ? node.width / 2 : 16}" y="${node.system ? 33 : 31}" ${node.system ? 'text-anchor="middle"' : ""}>${e(nodeTitle)}</text>${detail}${handles}</g>`;
     }).join("");
-    const markup = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${edgeMarkup}${labelMarkup}${preview}${nodeMarkup}${endpointMarkup}`;
+    const markup = `<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#8897a5" stroke-width="1.3"/></marker></defs>${edgeMarkup}${labelMarkup}${preview}${nodeMarkup}`;
     const box = marquee && selectionBox();
     const fullMarkup = markup + (box ? `<rect class="graph-selection-box" x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}"/>` : "");
     if (svg._markup !== fullMarkup) { svg.innerHTML = fullMarkup; svg._markup = fullMarkup; }

@@ -50,6 +50,21 @@ function segmentLength(from, segment) {
   return length;
 }
 
+export function workflowEndpointHit(route, hit, zoom) {
+  let start = route.points[0], length = 0, distanceFromSource = 0;
+  for (const [index, segment] of route.segments.entries()) {
+    if (index === hit.index)
+      distanceFromSource = length + segmentLength(start, splitSegment(start, segment, hit.t)[0]);
+    length += segmentLength(start, segment);
+    start = segment[2];
+  }
+  if (!length) return null;
+  const zone = Math.min(18 / zoom, length * .3);
+  if (distanceFromSource <= zone) return "source";
+  if (length - distanceFromSource <= zone) return "target";
+  return null;
+}
+
 export function beginLineAdjustment(route, { index, t }) {
   const from = route.points[0];
   const segments = [...route.segments];
