@@ -366,15 +366,22 @@ class Fixture(runtime.WorkflowContext):
             limits = [{**claim,"claim":"缺少跨测试集验证","kind":"实验未覆盖"}]
             if mode == "inconclusive":
                 limits[0]["quote"] = "Quote absent from the full text"
+            if mode == "supported":
+                limits.append({**claim,"claim":"别的实验的不足","kind":"实验未覆盖"})
             return {output:json.dumps({"research_method":[claim],"unsolved":[*limits,
-                {**claim,"claim":"模型推断的不足","kind":"分析推断"}]})}
+                {**claim,"claim":"模型推断的不足","kind":"分析推断"}],
+                "solved":[{**claim,"claim":"测得当前样本集的精确率"}]})}
         source = {"path":"prototype.txt","line":1,"quote":"Uses isolated device sessions"}
         if step == "contributions":
             assert "禁止评价项目不足" in prompt
             items = [{"title":"会话级隔离","implementation":"按设备会话隔离实验", "source":source,
                       "closest_evidence_id":"P1.unsolved.1" if mode == "supported" else "P9.invented",
                       "comparison":"different","difference":"验证单位落实到独立设备会话","missing":"项目整改建议"}]
-            return {output:json.dumps({"items":items})}
+            matched = {"evidence_id":"P1.unsolved.1","relation":"同样面向独立设备会话","source":source}
+            return {output:json.dumps({"items":items,"project_comparisons":[
+                matched, {**matched,"evidence_id":"P1.unsolved.2","source":{**source,"line":2}},
+                {**matched,"evidence_id":"P999.unsolved.1"},
+            ]})}
         if step == "synthesize":
             assert mode == "supported"
             idea = {"title":"跨环境对照","proposal":"在独立设备会话间对照同一机制的迁移效果。",
@@ -383,6 +390,7 @@ class Fixture(runtime.WorkflowContext):
                     "search_terms":["remote embedded labs", "isolated experiment sessions"]}
             return {output:json.dumps({"ideas":[
                 {**idea,"title":"只援引研究方法","evidence_ids":["P1.research_method.1"]},
+                {**idea,"title":"与项目无关的机制","evidence_ids":["P1.unsolved.2"]},
                 {**idea,"title":"项目依据无效","project_source":{**source,"line":2}},
                 idea, {**idea,"title":"已有同类方案"},
             ]})}
@@ -416,19 +424,56 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.processing_summary, /缺少开放 PDF/);
   assert.match(state.processing_summary, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
   assert.equal(state.innovations.find(idea => idea.title === "已有同类方案").status, "已有等价方案");
-  const expected = ["## 现有研究的不足", "", "- 不足1：缺少跨测试集验证", "", "## 可挖掘的创新点", "",
-    "- 创新点1：会话级隔离（项目已实现）。按设备会话隔离实验，与对照论文的差异是验证单位落实到独立设备会话。",
-    "- 创新点2：跨环境对照。在独立设备会话间对照同一机制的迁移效果。"].join("\n");
-  assert.equal(state.output, expected);
-  assert.equal(await readFile(state.report_path, "utf8"), expected + "\n");
+  assert.match(state.output, /## 逐篇论文分析\n\n本轮共 1 篇/);
+  assert.match(state.output, /\[Open embedded lab\]\(https:\/\/doi\.org\/10\.1234\/example\)/);
+  assert.match(state.output, /解决了什么问题\*\*　测得当前样本集的精确率（PDF 第 1 页）/);
+  assert.match(state.output, /用了什么方法\*\*　使用留出测试集（PDF 第 1 页）/);
+  assert.match(state.output, /未解决的问题\*\*　缺少跨测试集验证（PDF 第 1 页）/);
+  assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*\n.*验证单位落实到独立设备会话/);
+  assert.match(state.output, /## 可挖掘创新点\n\n- \*\*跨环境对照\*\*.*\n.*现有代码按会话隔离/);
+  assert.doesNotMatch(state.output, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查/);
+  assert.equal(await readFile(state.report_path, "utf8"), state.output + "\n");
   const { summary } = taskRunResult({ state: "done", summary: "" }, { state: "done", summary: state.output });
   const [message] = markdownResultPosts(summary, 1);
-  assert.equal(message.post.zh_cn.content[0][0].text, expected);
+  assert.equal(message.post.zh_cn.content[0][0].text, state.output);
 
   for (const mode of ["inconclusive", "empty"]) {
     const result = await run(mode);
-    assert.equal(result.output, "本轮没有足够的论文原文证据确认现有研究的不足或创新点。");
+    assert.match(result.output, new RegExp(`本轮共 ${mode === "empty" ? 0 : 1} 篇`));
+    assert.doesNotMatch(result.output, /缺少跨测试集验证|模型推断的不足|跨环境对照|会话级隔离/);
     assert.equal((await readFile(result.report_path, "utf8")).trim(), result.output);
     assert.equal(result.downloaded_refs.length, mode === "empty" ? 0 : 1);
   }
+});
+
+test("the literature report retains all 30 papers and every field across Feishu replies", { skip: !existsSync(pdfPython) }, async () => {
+  const { stdout } = await exec(pdfPython, ["-B", "-c", `
+import json, runpy, sys
+report = runpy.run_path(sys.argv[1])["literature_report"]
+papers = []
+for n in range(1, 31):
+    key = f"P{n}"
+    claim = {"claim": "证据内容" * 80, "page": 2}
+    papers.append({"id": key, "key": key, "title": f"论文 {n:02d}", "doi": f"10.1234/paper{n}",
+                   "research_method": [claim], "experimental_method": [claim], "solved": [claim],
+                   "unsolved": [{**claim, "id": f"{key}.unsolved.1", "kind": "作者局限"}]})
+papers[4] = {**papers[4], "error": "文件没有文字层", "research_method": [], "experimental_method": [],
+             "solved": [], "unsolved": []}
+state = {"paper_analysis": papers, "existing_contributions": {"project_comparisons": [{
+    "evidence_id": "P30.unsolved.1", "source": {"path": "project.md", "line": 1}, "relation": "对应机制"}]},
+    "innovations": []}
+print(json.dumps(report(state)))
+`, script], { maxBuffer: 1_000_000 });
+  const { output } = JSON.parse(stdout);
+  const replies = markdownResultPosts(output, 112).map(message => message.post.zh_cn.content[0][0].text);
+  assert(replies.length > 1);
+  const delivered = replies.join("\n\n");
+  assert(delivered.indexOf("### P30 ·") < delivered.indexOf("### P1 ·"));
+  assert.equal((delivered.match(/^### P\d+ ·/gm) || []).length, 30);
+  for (const field of ["解决了什么问题", "用了什么方法", "未解决的问题"]) {
+    assert.equal(delivered.split(`**${field}**`).length - 1, 30);
+  }
+  assert.equal(delivered.split("文件没有文字层").length - 1, 1);
+  assert.equal(delivered.split("本轮未取得可核对的原文证据").length - 1, 3);
+  assert.match(delivered, /## 我的创新点[\s\S]*## 可挖掘创新点/);
 });
