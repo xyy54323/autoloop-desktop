@@ -182,6 +182,8 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   node(extract, "synthesize").agentProcedure = code(analyzer,
     `${activeAgent}\nreturn recipe["synthesize"](state, context, node["agentId"], node["prompt"], literature_only=True)`);
   const verify = node(extract, "verify");
+  verify.name = "新颖性检查";
+  verify.inputFields = ["innovations", "paper_analysis", "reviewed_search"];
   verify.prompt = prompts.verify;
   verify.agentProcedure = code(analyzer, `node = context.nodes[context.current_node.get()]\nreturn recipe["verify"](state, context, node["agentId"], node["prompt"], ${JSON.stringify(search)}, ${command}, ${python})`);
   node(extract, "report").code = code(analyzer, 'return recipe["literature_report"](state)');

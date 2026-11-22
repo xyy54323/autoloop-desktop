@@ -388,7 +388,10 @@ def list_local_papers(state, context, default_workspace):
             papers.append({"title": title, "files": files})
         except (OSError, ValueError, RuntimeError):
             issues.append("本轮有一份原文无法读取。")
-    return {"paper_files": papers, "paper_file_issues": issues}
+    result = {"paper_files": papers, "paper_file_issues": issues}
+    if (plan := state.get("proposed_search")) and (window := state.get("publication_range")):
+        result["proposed_search"] = {**plan, "publication_range": window}
+    return result
 
 
 def collect_pdfs(refs, folder, zotero, common, translation):

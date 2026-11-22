@@ -457,38 +457,62 @@ def verified_comparisons(raw, documents):
     return list(checked.values())
 
 
-def verify_idea(idea, context, agent, prompt, common, command, python):
-    terms = idea.get("search_terms", [])
-    if len(terms) < 2:
-        return {**idea, "verification_note": "缺少至少两条按机制和近邻方案设计的检索式。"}
+def approved_novelty_queries(idea, state):
+    cited = {evidence.split(".", 1)[0] for evidence in idea["evidence_ids"]}
+    targets = {target for paper in state["paper_analysis"] if paper["id"] in cited
+               for target in paper.get("research_matches", {})}
+    rows = [row for row in state["reviewed_search"]["queries"] if row["target"] in targets]
+    # Share the approved subset with the downloader so rejected queries are not rewritten.
+    return list({row["query"]: row for row in rows}.values())
+
+
+def verify_idea(idea, state, context, agent, prompt, common, command, python):
+    plan = state.get("reviewed_search")
+    search_state = {"max_papers": 12, "search_timeout_minutes": 1, "interleave_results": True}
+    if plan:
+        queries = approved_novelty_queries(idea, state)
+        if not queries:
+            return {**idea, "verification_note": "已批准的检索式未覆盖候选所引用的论文主题。"}
+        window = plan.get("publication_range") or {}
+        if not window.get("start") or not window.get("end"):
+            return {**idea, "verification_note": "缺少本轮已批准检索的发表日期范围。"}
+        terms = [row["query"] for row in queries]
+        search_state.update(reviewed_search={"queries": queries}, publication_range=window)
+    else:
+        terms = idea.get("search_terms", [])
+        if len(terms) < 2:
+            return {**idea, "verification_note": "缺少至少两条按机制和近邻方案设计的检索式。"}
+        search_state["queries"] = json.dumps(terms)
+    outcome = {**idea, "status": "待核查", "verification_queries": terms,
+               "prior_art": [], "search_hits": 0, "fulltexts_checked": 0}
     try:
-        result = common["search"]({"queries": json.dumps(terms), "max_papers": 12, "search_timeout_minutes": 1,
-                                   "interleave_results": True}, command)
+        result = common["search"](search_state, command)
+        outcome["search_hits"] = len(result["candidates"])
         ranked = [paper for paper in result["candidates"] if re.fullmatch(r"W[0-9]+", paper["id"])][:6]
         documents = prior_art_documents(ranked, common, python, context.request["runDirectory"])
         if not documents:
-            return {**idea, "verification_note": "未取得可引用的相近研究原文。"}
+            return {**outcome, "verification_note": "未取得可引用的相近研究原文。"}
         update = context.agent(agent, prompt, "paper_draft", {"innovation": idea, "public_papers": list(documents.values())},
                                ["innovation", "public_papers"], cwd=context.request["runDirectory"], timeout=2)
         checked = verified_comparisons(decoded_object(update["paper_draft"]).get("checks"), documents)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return {**idea, "verification_note": "补搜或全文比对未完成。"}
+        return {**outcome, "verification_note": "检索或全文比对未完成。"}
     status, note = "待核查", "项目基线、检索覆盖或可核对的全文差异证据不足。"
     if any(row["comparison"] == "equivalent" for row in checked):
         status, note = "已有等价方案", ""
-    elif (idea.get("project_source") and not result.get("failed_queries") and not result.get("search_timed_out")
+    elif ((idea.get("project_source") or (plan or {}).get("mode") == "仅按研究方向")
+          and len(terms) >= 2 and not result.get("failed_queries") and not result.get("search_timed_out")
           and len(checked) >= 2 and len(checked) == len(documents) and ranked[0]["id"] in documents):
         status, note = "在本次检索范围内未发现等价方案", ""
-    return {**idea, "status": status, "verification_note": note, "prior_art": checked,
-            "search_hits": len(result["candidates"]), "fulltexts_checked": len(checked)}
+    return {**outcome, "status": status, "verification_note": note, "prior_art": checked, "fulltexts_checked": len(checked)}
 
 
 def verify(state, context, agent, prompt, zotero_script, command, python=None):
     ideas = state["innovations"]
-    if not ideas or python is None or state.get("reviewed_search"):
+    if not ideas or python is None:
         return {}
     common = run_path(zotero_script)
-    return {"innovations": [verify_idea(idea, context, agent, prompt, common, command, python) for idea in ideas]}
+    return {"innovations": [verify_idea(idea, state, context, agent, prompt, common, command, python) for idea in ideas]}
 
 
 def markdown_cell(value):
@@ -516,6 +540,26 @@ def file_reference(source):
 
 def brief_line(text):
     return literature_text(re.split(r"[。！？]", text, maxsplit=1)[0].strip())
+
+
+def novelty_report(ideas):
+    lines = ["", "## 新颖性检查", ""]
+    if not ideas:
+        return [*lines, "本轮没有需检查的候选。"]
+    for idea in ideas:
+        status = "证据不足" if idea["status"] == "待核查" else idea["status"]
+        lines.append(f"- **{literature_text(idea['title'])}** · {status}")
+        if "search_hits" in idea:
+            lines.append(f"  - 核查范围 · {len(idea['verification_queries'])} 条检索式，"
+                         f"{idea['search_hits']} 篇候选文献，{idea['fulltexts_checked']} 篇有可核对的全文引文。")
+        for work in idea.get("prior_art", []):
+            comparison = "机制等价" if work["comparison"] == "equivalent" else "机制差异"
+            citation = literature_citation({**work, "link": "https://openalex.org/" + work["id"]}, work["page"])
+            lines.append(f"  - {comparison} · {citation} · {literature_text(work['difference'])} "
+                         f"· 原文「{literature_text(work['quote'])}」")
+        if note := idea.get("verification_note"):
+            lines.append(f"  - 依据 · {literature_text(note)}")
+    return lines
 
 
 def literature_report(state):
@@ -601,6 +645,7 @@ def literature_report(state):
         if idea.get("experiment"):
             proposals.append(f"  - 验证实验 · {literature_text(idea['experiment'])}")
     lines.extend(proposals or ["本轮没有证据充分、可与项目或研究方向直接对应的创新点。"])
+    lines.extend(novelty_report(state["innovations"]))
     return {"output": "\n".join(lines)}
 
 

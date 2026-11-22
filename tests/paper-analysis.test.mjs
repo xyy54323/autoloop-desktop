@@ -308,6 +308,7 @@ test("published literature research downloads, translates and analyzes local PDF
   assert(byNode.get("define_direction").y - byNode.get("read_project").y - 86 >= 64);
   const publishedProcessing = workflow.modules.process_papers;
   assert(publishedProcessing.modules.download.nodes.some(n => n.name === "下载原文到工作区"));
+  assert.equal(workflow.modules.extract.nodes.find(n => n.id === "verify").name, "新颖性检查");
   assert.deepEqual(publishedProcessing.modules.translate.nodes.map(n => n.id), ["resolve", "translate_queue"]);
   assert(!publishedProcessing.edges.some(e => e.feedback));
   await upgradeInstalledPaperResearch(desk);
@@ -351,6 +352,7 @@ raw = Path(sys.argv[2]).read_bytes()
 mode = sys.argv[3]
 real = runpy.run_path
 queries_used = []
+novelty_queries = []
 agent_steps = []
 def denied(*args):
     raise AssertionError("Zotero was called")
@@ -365,7 +367,15 @@ def recipes(file):
                   {"id":"W9999", "title":"Older paper", "doi":"10.1234/older", "date":"2020-05-01", "pdf_url":"https://example.org/old.pdf"}]
         if mode == "empty":
             papers = []
-        tool["search"] = denied
+        def novelty_search(state, *args):
+            assert mode == "supported" and queries_used
+            assert state["publication_range"] == {"start":"2023-11-22","end":"2026-11-22"}
+            assert "queries" not in state
+            novelty_queries.extend(row["query"] for row in state["reviewed_search"]["queries"])
+            assert novelty_queries == queries_used[1:]
+            return {"candidates":[{"id":"W4321","title":"Nearest lab work","doi":"10.1234/nearest",
+                "pdf_url":"https://example.org/nearest.pdf"}],"failed_queries":[],"search_timed_out":False}
+        tool["search"] = novelty_search
         def live_search(state, *args):
             assert not queries_used
             queries_used.extend(row["query"] for row in state["reviewed_search"]["queries"])
@@ -480,6 +490,11 @@ class Fixture(runtime.WorkflowContext):
                 {**idea,"title":"换个按钮","method_kind":"feature"},
                 idea,
             ]})}
+        if step == "verify":
+            assert mode == "supported" and novelty_queries
+            assert [paper["id"] for paper in state["public_papers"]] == ["W4321"]
+            return {output:json.dumps({"checks":[{"work_id":"W4321","page":1,"quote":"${quote}",
+                "comparison":"different","difference":"对照文献只评估单一留出集"}]})}
         raise AssertionError(step)
 runtime.WorkflowContext = Fixture
 request = json.loads(Path(sys.argv[1]).read_text(encoding="utf8"))
@@ -530,6 +545,7 @@ if mode == "supported":
 final = graph.invoke(Command(resume={"chosen":"批准检索"}), config)
 assert "__interrupt__" not in final
 assert queries_used == list(dict.fromkeys(row["query"] for row in prepared["proposed_search"]["queries"]))
+assert bool(novelty_queries) == (mode == "supported")
 print(json.dumps(final,ensure_ascii=False))
 `);
   const run = async mode => {
@@ -549,6 +565,8 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.processing_summary, /缺少开放 PDF/);
   assert.match(state.processing_summary, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
   assert.equal(state.innovations[0].status, "待核查");
+  assert.deepEqual(state.innovations[0].prior_art.map(work => [work.id, work.page, work.comparison]), [["W4321", 1, "different"]]);
+  assert.equal(state.innovations[0].verification_queries.length, 1);
   assert.match(state.output, /## 项目技术方法对照[\s\S]*M1 · 会话隔离[\s\S]*执行环境不同/);
   assert.match(state.output, /对比单板会话和跨板会话任务成功率/);
   assert.match(state.output, /## 逐篇论文分析\n\n发表日期范围 .+ 至 .+。\n\n本轮共 1 篇/);
@@ -558,6 +576,7 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.output, /未解决的问题\*\*　缺少跨测试集验证（PDF 第 1 页）/);
   assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
   assert.match(state.output, /## 可挖掘创新点\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
+  assert.match(state.output, /## 新颖性检查[\s\S]*跨环境对照\*\* · 证据不足[\s\S]*Nearest lab work[\s\S]*PDF 第 1 页/);
   assert.doesNotMatch(state.output, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查|第二句|按钮改名|换个按钮/);
   assert.equal(await readFile(state.report_path, "utf8"), state.output + "\n");
   const { summary } = taskRunResult({ state: "done", summary: "" }, { state: "done", summary: state.output });

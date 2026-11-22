@@ -135,7 +135,7 @@ export function paperAnalysisWorkflow({ agentId, script, zotero, translation, pd
     agent("analyze", "分析单篇论文", 1120, ["paper", "research_summary"], "paper_draft"),
     python("save", "校验并保存这篇结果", 1390, "save_paper"),
     agent("synthesize", "提取候选创新点", 1660, ["research_summary", "paper_analysis"], "innovations"),
-    agent("verify", "补搜并核查创新点", 1930, ["innovations"], "innovations",
+    agent("verify", "新颖性检查", 1930, ["innovations"], "innovations",
       [zotero, searchCommand, pdfPython].map(value => JSON.stringify(value)).join(", ")),
     python("report", "组装最终报告", 2200, "report"),
   ];
