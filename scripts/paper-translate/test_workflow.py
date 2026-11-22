@@ -4,11 +4,14 @@ import subprocess
 import unittest
 from contextlib import nullcontext
 from contextvars import ContextVar
+from datetime import date
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 
 ROOT = Path(__file__).resolve().parent
@@ -18,6 +21,25 @@ workspace = runpy.run_path(str(ROOT.parent / "paper-research" / "export.py"))
 
 
 class PaperWorkflowTest(unittest.TestCase):
+    def test_workspace_search_sends_the_same_date_window_and_checks_results(self):
+        window = common["workspace_publication_range"]({}, date(2024, 2, 29))
+        self.assertEqual(window, {"start": "2021-02-28", "end": "2024-02-29"})
+        works = [{"id": f"https://openalex.org/W{index}", "title": f"Paper {index}", "publication_date": published}
+                 for index, published in enumerate(("2021-02-27", "2021-02-28", "2024-02-29", "2024-03-01", None))]
+        node = {"agentId": "codex", "prompt": ""}
+        context = SimpleNamespace(agent=Mock(), request={"runDirectory": "sandbox"})
+        payload = json.dumps({"results": works}).encode()
+        request = Mock(side_effect=lambda *args, **kwargs: BytesIO(payload))
+        with patch.dict(common["dated_openalex_papers"].__globals__, {"urlopen": request}):
+            for term in ("first", "reserve"):
+                state = {"queries": json.dumps([term]), "publication_range": window}
+                found = common["search_workspace_papers"](state, context, node, ["unused"])
+                self.assertEqual([row["id"] for row in found["candidates"]], ["W1", "W2"])
+                self.assertEqual(found["publication_range"], window)
+        for call in request.call_args_list:
+            parameters = parse_qs(urlsplit(call.args[0].full_url).query)
+            self.assertEqual(parameters["filter"], ["from_publication_date:2021-02-28,to_publication_date:2024-02-29"])
+
     def test_local_queue_refills_before_slow_papers_finish_and_skips_archived_versions(self):
         with TemporaryDirectory() as folder:
             directory = Path(folder)

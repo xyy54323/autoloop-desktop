@@ -79,7 +79,7 @@ def paper_metadata(source, folder):
             try:
                 data = json.loads(metadata.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and all(isinstance(data.get(key), str) for key in ("title", "doi")):
-                    return {key: data[key] for key in ("title", "doi")}
+                    return {key: data[key] for key in ("title", "doi", "date", "source") if isinstance(data.get(key), str)}
             except (OSError, ValueError):
                 pass
     return {"title": source.stem, "doi": ""}
@@ -124,15 +124,19 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
     goal = tool["download_setting"](state, "max_papers", 30, "原文目标篇数")
     note = "" if papers else (state.get("search_note") or "首轮没有筛选出符合研究方向的论文。")
     folder = output_folder(context, default_workspace)
+    window = tool["workspace_publication_range"](state)
     refs, lines = [], []
     seen_ids, seen_dois, seen_titles, seen_files = set(), set(), set(), set()
     deadline = time.monotonic() + 8 * 60
 
-    def save(paper):
+    def save(paper, local=None):
         key = paper["id"]
         doi = tool["normalized_doi"](paper.get("doi") or "")
         title = (tool["paper_identity"](paper["title"]), tool["paper_identity"]((paper.get("authors") or [""])[0]))
         if key in seen_ids or doi and doi in seen_dois or title in seen_titles or not re.fullmatch(r"W[0-9]+", key):
+            return
+        if not tool["in_publication_range"](paper.get("date"), window):
+            lines.append(f"- 发表日期不在本轮范围内 · {markdown_text(paper['title'])}")
             return
         seen_ids.add(key)
         directory = folder / "论文" / key
@@ -146,8 +150,17 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                     raise ValueError("与已取得原文重复")
                 inspect_pdf(content, python, deadline)
 
-            content, url = None, ""
-            if target.is_file():
+            content, url = None, paper.get("source", "")
+            if local is not None:
+                content = local.read_bytes()
+                inspect(content)
+                directory.mkdir(parents=True, exist_ok=True)
+                write_atomic(target, lambda dest: dest.write(content))
+                for name in VERSIONS.values():
+                    prior = local.with_name(name)
+                    if valid_translation(prior) and not (directory / name).is_file():
+                        copy_pdf(prior, directory / name)
+            elif target.is_file():
                 content = target.read_bytes()
                 try:
                     inspect(content)
@@ -157,18 +170,21 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                 content, url = tool["download_open_pdf"](paper, deadline, inspect)
                 directory.mkdir(parents=True, exist_ok=True)
                 write_atomic(target, lambda dest: dest.write(content))
-            meta = {k: paper[k] for k in ("title", "doi")}
+            meta = {k: paper[k] for k in ("title", "doi", "date")}
             if url:
                 meta["source"] = url
             metadata = directory / "文献信息.json"
-            if url or not metadata.is_file():
-                write_atomic(metadata, lambda dest: dest.write(json.dumps(meta, ensure_ascii=False).encode("utf-8")))
+            if not url and metadata.is_file():
+                previous = paper_metadata(target, folder)
+                if previous.get("source"):
+                    meta["source"] = previous["source"]
+            write_atomic(metadata, lambda dest: dest.write(json.dumps(meta, ensure_ascii=False).encode("utf-8")))
             refs.append(str(target))
             seen_files.add(sha256(content).digest())
             seen_titles.add(title)
             if doi:
                 seen_dois.add(doi)
-            outcome = "已保存原文"
+            outcome = "沿用原文" if local is not None else "已保存原文"
         except ValueError as error:
             outcome = str(error)
         except (OSError, RuntimeError):
@@ -181,9 +197,27 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                 break
             save(paper)
 
+    for seed in state.get("reuse_papers", []):
+        if len(refs) >= goal or time.monotonic() >= deadline:
+            break
+        try:
+            source = workspace_pdf(seed["path"], context, default_workspace)
+            archive = source.parents[2]
+            if (archive.parent != folder.parent or archive == folder or source.name != "原文.pdf"
+                    or source.parent.parent.name != "论文" or not re.fullmatch(r"W[0-9]+", source.parent.name)):
+                raise ValueError("复用原文须来自当前工作区的旧文献研究归档")
+            info = paper_metadata(source, archive)
+            if not info["title"] or info["title"] == source.stem:
+                raise ValueError("复用原文缺少文献信息")
+            if info.get("date") and info["date"] != seed["date"]:
+                raise ValueError("复用原文的发表日期与归档不一致")
+            save({**info, "id": source.parent.name, "date": seed["date"]}, local=source)
+        except (KeyError, TypeError, IndexError, OSError, ValueError, RuntimeError) as error:
+            lines.append("- 未复用一篇原文 · " + (str(error) if type(error) is ValueError else "输入路径或日期无效"))
     collect(papers)
     if len(refs) < goal and time.monotonic() < deadline:
-        extra, issue = reserve_papers(state, context, tool, command, node, rewrite_prompt, set(p["id"] for p in state["candidates"]))
+        extra, issue = reserve_papers({**state, "publication_range": window}, context, tool, command, node,
+                                      rewrite_prompt, set(p["id"] for p in state["candidates"]) | seen_ids)
         collect(extra)
         if issue:
             lines.append(issue)
@@ -193,7 +227,8 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
         lines.append("部分检索未完成。")
     shortfall = goal - len(refs)
     title = f"目标 {goal} 篇，已保存 {len(refs)} 篇有效原文。" + (f"未达标，缺 {shortfall} 篇。" if shortfall else "已达标。")
-    return {"downloaded_refs": refs, "output": "\n".join([title, *([note] if note else []), *lines])}
+    return {"downloaded_refs": refs, "publication_range": window,
+            "output": "\n".join([title, *([note] if note else []), *lines])}
 
 
 def resolve_local(state, context, default_workspace):
@@ -408,6 +443,8 @@ def markdown_text(text):
 def export_report(state, context, default_workspace, include_details=True):
     folder = output_folder(context, default_workspace)
     text = state["output"].rstrip()
+    if (window := state.get("publication_range")) and "逐篇论文分析" in text:
+        text = text.replace("## 逐篇论文分析\n", f"## 逐篇论文分析\n\n发表日期范围 {window['start']} 至 {window['end']}。\n", 1)
     if include_details and (state["paper_files"] or state["paper_file_issues"]):
         lines = ["## 本轮论文文件"]
         for paper in state["paper_files"]:

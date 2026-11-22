@@ -9,6 +9,8 @@ import re
 import subprocess
 import time
 from contextlib import contextmanager
+from calendar import monthrange
+from datetime import date
 from ipaddress import ip_address
 from pathlib import Path
 from socket import getaddrinfo
@@ -56,6 +58,64 @@ class QueryRejected(RuntimeError):
     pass
 
 
+def workspace_publication_range(state, today=None):
+    window = state.get("publication_range")
+    if window:
+        return window
+    today = today or date.today()
+    years = download_setting(state, "publication_years", 3, "回溯年数")
+    year = today.year - years
+    if year < 1:
+        raise ValueError("回溯年数超出发表日期范围。")
+    day = min(today.day, monthrange(year, today.month)[1])
+    return {"start": today.replace(year=year, day=day).isoformat(), "end": today.isoformat()}
+
+
+def in_publication_range(value, window):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return False
+    try:
+        return date.fromisoformat(window["start"]) <= date.fromisoformat(value) <= date.fromisoformat(window["end"])
+    except ValueError:
+        return False
+
+
+def dated_openalex_papers(query, limit, remaining, window):
+    params = {
+        "search": query,
+        "filter": f"from_publication_date:{window['start']},to_publication_date:{window['end']}",
+        "per-page": min(max(12, limit), 200),
+        "select": "id,title,authorships,doi,abstract_inverted_index,best_oa_location,primary_location,open_access,publication_date",
+    }
+    if api_key := os.environ.get("OPENALEX_API_KEY"):
+        params["api_key"] = api_key
+    request = Request("https://api.openalex.org/works?" + urlencode(params), headers={"User-Agent": "Autoloop literature research"})
+    try:
+        with urlopen(request, timeout=min(30, remaining)) as response:
+            works = json.load(response)["results"]
+    except HTTPError as error:
+        if error.code in {400, 413, 414, 422}:
+            raise QueryRejected(f"OpenAlex HTTP {error.code}：检索式或请求参数无效。") from None
+        raise RuntimeError(f"OpenAlex HTTP {error.code}：检索未完成。") from None
+    papers = []
+    for work in works:
+        publication_date = work.get("publication_date")
+        if not work.get("title") or not in_publication_range(publication_date, window):
+            continue
+        words = (work.get("abstract_inverted_index") or {}).items()
+        indexed = sorted((pos, word) for word, positions in words for pos in positions if 0 <= pos < 500)
+        authors = [(item.get("author") or {}).get("display_name") for item in (work.get("authorships") or [])]
+        oa = work.get("open_access") or {}
+        pdf = ((work.get("best_oa_location") or {}).get("pdf_url") or
+               (work.get("primary_location") or {}).get("pdf_url") or
+               (oa.get("oa_url") if oa.get("is_oa") else None))
+        papers.append({"paper_id": work["id"].rsplit("/", 1)[-1], "title": work["title"],
+                       "published_date": publication_date, "doi": work.get("doi"),
+                       "authors": "; ".join(author for author in authors if author),
+                       "abstract": " ".join(word for _, word in indexed), "pdf_url": pdf})
+    return papers
+
+
 def openalex_papers(command, query, limit, remaining):
     result = subprocess.run(
         [*command, "search", "-s", "openalex", "-n", str(max(12, limit)), "--", query],
@@ -84,6 +144,9 @@ def query_strings(raw, limit=3):
 
 
 def search(state, command, rewrite=None):
+    window = state.get("publication_range")
+    def fetch(query, limit, remaining):
+        return dated_openalex_papers(query, limit, remaining, window) if window else openalex_papers(command, query, limit, remaining)
     try:
         queries = query_strings(state["queries"])
     except ValueError:
@@ -109,7 +172,7 @@ def search(state, command, rewrite=None):
             break
         try:
             try:
-                papers = openalex_papers(command, query, max_papers, remaining)
+                papers = fetch(query, max_papers, remaining)
             except QueryRejected as error:
                 if rewrite is None:
                     raise
@@ -119,7 +182,7 @@ def search(state, command, rewrite=None):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(command, 0)
-                papers = openalex_papers(command, revised, max_papers, remaining)
+                papers = fetch(revised, max_papers, remaining)
         except subprocess.TimeoutExpired:
             timed_out = True
             failed.extend(queries[index:])
@@ -176,7 +239,9 @@ def search_with_rewrite(state, context, node, command):
 
 def search_workspace_papers(state, context, node, command):
     target = download_setting(state, "max_papers", 30, "原文目标篇数")
-    return search_with_rewrite({**state, "search_limit": min(60, target * 2)}, context, node, command)
+    window = workspace_publication_range(state)
+    result = search_with_rewrite({**state, "search_limit": min(60, target * 2), "publication_range": window}, context, node, command)
+    return {**result, "publication_range": window}
 
 
 def selected_papers(state, limit=None):

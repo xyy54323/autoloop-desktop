@@ -324,9 +324,11 @@ def recipes(file):
     name = Path(file).name
     if name.startswith("paper_download_") or "paper-download" in str(file):
         tool["Zotero"] = denied
-        papers = [{"id":"W1234", "title":"Open embedded lab", "doi":"10.1234/example", "pdf_url":"https://example.org/paper.pdf"},
-                  {"id":"W5678", "title":"Unavailable paper", "doi":"10.1234/missing", "pdf_url":""}]
-        if mode == "empty":
+        tool["workspace_publication_range"] = lambda state: state.get("publication_range") or {"start":"2023-11-22","end":"2026-11-22"}
+        papers = [{"id":"W1234", "title":"Open embedded lab", "doi":"10.1234/example", "date":"2025-05-01", "pdf_url":"https://example.org/paper.pdf"},
+                  {"id":"W5678", "title":"Unavailable paper", "doi":"10.1234/missing", "date":"2025-05-01", "pdf_url":""},
+                  {"id":"W9999", "title":"Older paper", "doi":"10.1234/older", "date":"2020-05-01", "pdf_url":"https://example.org/old.pdf"}]
+        if mode in ("empty", "reuse"):
             papers = []
         tool["search"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False}
         tool["search_workspace_papers"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False,"search_note":""}
@@ -356,7 +358,7 @@ class Fixture(runtime.WorkflowContext):
         if step == "plan":
             return {output:'["remote embedded labs"]'}
         if step == "screen":
-            return {output:'["W1234","W5678"]'}
+            return {output:'["W1234","W5678","W9999"]'}
         if step == "focus":
             assert "禁止评价本项目的不足" in prompt
             return {output:"研究方向是远程实验。"}
@@ -368,23 +370,28 @@ class Fixture(runtime.WorkflowContext):
                 limits[0]["quote"] = "Quote absent from the full text"
             if mode == "supported":
                 limits.append({**claim,"claim":"别的实验的不足","kind":"实验未覆盖"})
-            return {output:json.dumps({"research_method":[claim],"unsolved":[*limits,
+            return {output:json.dumps({"research_method":[{**claim,"claim":"搭建一个网页"}],"experimental_method":[claim],"unsolved":[*limits,
                 {**claim,"claim":"模型推断的不足","kind":"分析推断"}],
                 "solved":[{**claim,"claim":"测得当前样本集的精确率"}]})}
         source = {"path":"prototype.txt","line":1,"quote":"Uses isolated device sessions"}
         if step == "contributions":
             assert "禁止评价项目不足" in prompt
-            items = [{"title":"会话级隔离","implementation":"按设备会话隔离实验", "source":source,
+            items = [{"title":"会话级隔离","method_kind":"method_improvement","impact":"防止不同学生的任务互相干扰",
+                      "implementation":"按设备会话隔离实验", "source":source,
                       "closest_evidence_id":"P1.unsolved.1" if mode == "supported" else "P9.invented",
                       "comparison":"different","difference":"验证单位落实到独立设备会话","missing":"项目整改建议"}]
             matched = {"evidence_id":"P1.unsolved.1","relation":"同样面向独立设备会话","source":source}
-            return {output:json.dumps({"items":items,"project_comparisons":[
+            small = {**items[0], "title":"按钮改名", "method_kind":"configuration"}
+            return {output:json.dumps({"items":[small,*items],"project_comparisons":[
                 matched, {**matched,"evidence_id":"P1.unsolved.2","source":{**source,"line":2}},
                 {**matched,"evidence_id":"P999.unsolved.1"},
             ]})}
         if step == "synthesize":
+            if mode == "reuse":
+                return {output:'{"ideas":[]}'}
             assert mode == "supported"
-            idea = {"title":"跨环境对照","proposal":"在独立设备会话间对照同一机制的迁移效果。",
+            idea = {"title":"跨环境对照","method_kind":"new_method","impact":"检查方法能否在独立设备之间迁移",
+                    "proposal":"在独立设备会话间对照同一机制的迁移效果。第二句不进入正文。",
                     "evidence_ids":["P1.unsolved.1"],"project_status":"unimplemented",
                     "project_difference":"现有代码按会话隔离", "project_source":source,
                     "search_terms":["remote embedded labs", "isolated experiment sessions"]}
@@ -392,6 +399,7 @@ class Fixture(runtime.WorkflowContext):
                 {**idea,"title":"只援引研究方法","evidence_ids":["P1.research_method.1"]},
                 {**idea,"title":"与项目无关的机制","evidence_ids":["P1.unsolved.2"]},
                 {**idea,"title":"项目依据无效","project_source":{**source,"line":2}},
+                {**idea,"title":"换个按钮","method_kind":"feature"},
                 idea, {**idea,"title":"已有同类方案"},
             ]})}
         if step == "verify":
@@ -404,6 +412,13 @@ scope = {}
 exec(request["source"],scope)
 initial = {field["name"]:field["default"] for field in request["workflow"]["fields"]}
 initial["input"] = "remote embedded labs"
+if mode == "reuse":
+    archive = Path(request["cwd"]) / "文献研究" / "older-run" / "论文" / "W1234"
+    archive.mkdir(parents=True, exist_ok=True)
+    original = archive / "原文.pdf"
+    original.write_bytes(raw)
+    (archive / "文献信息.json").write_text(json.dumps({"title":"Reused original","doi":"10.1234/reused"}),encoding="utf8")
+    initial["reuse_papers"] = [{"path":str(original), "date":"2025-05-01"}]
 final = scope["build_graph"](Fixture(request),None).invoke(initial,{"recursion_limit":500})
 print(json.dumps(final,ensure_ascii=False))
 `);
@@ -424,25 +439,31 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.processing_summary, /缺少开放 PDF/);
   assert.match(state.processing_summary, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
   assert.equal(state.innovations.find(idea => idea.title === "已有同类方案").status, "已有等价方案");
-  assert.match(state.output, /## 逐篇论文分析\n\n本轮共 1 篇/);
+  assert.match(state.output, /## 逐篇论文分析\n\n发表日期范围 .+ 至 .+。\n\n本轮共 1 篇/);
   assert.match(state.output, /\[Open embedded lab\]\(https:\/\/doi\.org\/10\.1234\/example\)/);
   assert.match(state.output, /解决了什么问题\*\*　测得当前样本集的精确率（PDF 第 1 页）/);
   assert.match(state.output, /用了什么方法\*\*　使用留出测试集（PDF 第 1 页）/);
   assert.match(state.output, /未解决的问题\*\*　缺少跨测试集验证（PDF 第 1 页）/);
-  assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*\n.*验证单位落实到独立设备会话/);
-  assert.match(state.output, /## 可挖掘创新点\n\n- \*\*跨环境对照\*\*.*\n.*现有代码按会话隔离/);
-  assert.doesNotMatch(state.output, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查/);
+  assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
+  assert.match(state.output, /## 可挖掘创新点\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
+  assert.doesNotMatch(state.output, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查|搭建一个网页|第二句|按钮改名|换个按钮|Older paper/);
   assert.equal(await readFile(state.report_path, "utf8"), state.output + "\n");
   const { summary } = taskRunResult({ state: "done", summary: "" }, { state: "done", summary: state.output });
   const [message] = markdownResultPosts(summary, 1);
   assert.equal(message.post.zh_cn.content[0][0].text, state.output);
 
-  for (const mode of ["inconclusive", "empty"]) {
+  for (const mode of ["inconclusive", "empty", "reuse"]) {
     const result = await run(mode);
     assert.match(result.output, new RegExp(`本轮共 ${mode === "empty" ? 0 : 1} 篇`));
-    assert.doesNotMatch(result.output, /缺少跨测试集验证|模型推断的不足|跨环境对照|会话级隔离/);
+    assert.doesNotMatch(result.output, /模型推断的不足|跨环境对照|会话级隔离/);
+    if (mode !== "reuse") assert.doesNotMatch(result.output, /缺少跨测试集验证/);
     assert.equal((await readFile(result.report_path, "utf8")).trim(), result.output);
     assert.equal(result.downloaded_refs.length, mode === "empty" ? 0 : 1);
+    if (mode === "reuse") {
+      assert.equal(result.paper_analysis[0].title, "Reused original");
+      assert.equal(result.paper_analysis[0].date, "2025-05-01");
+      assert.match(result.processing_summary, /沿用原文/);
+    }
   }
 });
 
