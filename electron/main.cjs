@@ -205,7 +205,7 @@ else {
             "stop",
             "runDetails",
             "deleteHistory", "clearHistory",
-            "getPlatform", "agentModels", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "organizeWorkflows", "setWorkflowEnabled", "deleteWorkflow", "workflowCode", "runWorkflow", "workflowRun", "workflowCheckpoints", "runtimeStatus",
+            "getPlatform", "agentModels", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "organizeWorkflows", "setWorkflowEnabled", "deleteWorkflow", "workflowDeletionPreview", "workflowCode", "runWorkflow", "workflowRun", "workflowCheckpoints", "runtimeStatus",
           ];
           if (method === "pickFolder") {
             const result = await dialog.showOpenDialog(window, {

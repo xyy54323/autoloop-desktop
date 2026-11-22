@@ -338,29 +338,76 @@ export class Platform {
     if (test.id !== id || test.workflow.id !== workflowId) throw new Error("测试快照与工作流不一致");
     return test;
   }
-  deleteWorkflow(input) {
-    return this.update(input.revision, async data => {
-      if (!validId(input.id) || !data.workflows.some(entry => entry.id === input.id)) throw new Error("工作流不存在，请刷新列表");
-      const parents = data.workflows.filter(entry => entry.id !== input.id &&
-        [entry.draft, entry.published].some(workflow => workflow?.nodes?.some(node => node.type === "module" && node.moduleId === input.id)));
-      if (parents.length) throw new Error(`工作流仍被模块引用：${parents.map(entry => entry.draft.name).slice(0, 3).join("、")}`);
-      const { rules, revision } = await this.desk.configuration();
-      const linked = rules.rules.filter(rule => this.workflowOf(rule, rules.agents) === input.id);
-      const references = linked.filter(rule => !this.isTestRule(rule, rules.agents));
-      if (references.length) throw new Error(`工作流仍被任务引用：${references.map(rule => rule.name).slice(0, 3).join("、")}。请先解除关联`);
-      if ((await this.snapshot({ all: true })).runs.some(run => run.workflowId === input.id && ["running", "waiting", "routing"].includes(run.state))) throw new Error("工作流仍在运行或等待确认");
-      const tests = new Set(linked.filter(rule => this.isTestRule(rule, rules.agents)).map(rule => rule.name));
-      if (tests.size) {
-        const state = await this.desk.request("/v1/state");
-        if (state.runs.some(run => tests.has(run.rule) && ["queued", "claimed", "unknown"].includes(run.state)) || state.cards.some(card => tests.has(card.rule))) throw new Error("测试仍在运行或等待确认");
-        await this.desk.mutate(revision, stored => {
-          const agents = new Set(stored.rules.filter(rule => tests.has(rule.name)).map(rule => rule.to));
-          stored.rules = stored.rules.filter(rule => !tests.has(rule.name));
-          for (const id of agents) if (!stored.rules.some(rule => rule.to === id)) delete stored.agents[id];
-        });
+  async workflowDeletionPreview({ id }) {
+    const { rules, revision } = await this.desk.configuration();
+    const tasks = rules.rules.filter(rule => this.workflowOf(rule, rules.agents) === id && !this.isTestRule(rule, rules.agents));
+    return { taskRevision: revision, tasks: tasks.map(rule => rule.displayName || rule.name) };
+  }
+
+  async deleteWorkflow(input) {
+    const changedPauses = [];
+    const reason = "工作流已删除，请重新选择工作流";
+    const control = (name, action, body = {}) => this.desk.request(`/v1/rules/${encodeURIComponent(name)}/${action}`, body);
+    try {
+      return await this.update(input.revision, async data => {
+        if (!validId(input.id) || !data.workflows.some(entry => entry.id === input.id)) throw new Error("工作流不存在，请刷新列表");
+        const parents = data.workflows.filter(entry => entry.id !== input.id &&
+          [entry.draft, entry.published].some(workflow => workflow?.nodes?.some(node => node.type === "module" && node.moduleId === input.id)));
+        if (parents.length) throw new Error(`工作流仍被模块引用：${parents.map(entry => entry.draft.name).slice(0, 3).join("、")}`);
+        const { rules, revision } = await this.desk.configuration();
+        const linked = rules.rules.filter(rule => this.workflowOf(rule, rules.agents) === input.id);
+        const references = linked.filter(rule => !this.isTestRule(rule, rules.agents));
+        if (references.length && input.taskRevision !== revision)
+          throw new Error(`工作流仍被任务引用：${references.map(rule => rule.displayName || rule.name).slice(0, 3).join("、")}。请刷新并确认暂停这些任务。`);
+        if ((await this.snapshot({ all: true })).runs.some(run => run.workflowId === input.id && ["running", "waiting", "routing"].includes(run.state))) throw new Error("工作流仍在运行或等待确认");
+        const tests = new Set(linked.filter(rule => this.isTestRule(rule, rules.agents)).map(rule => rule.name));
+        if (linked.length) {
+          const names = new Set(linked.map(rule => rule.name));
+          const assertIdle = state => {
+            if (state.runs.some(run => names.has(run.rule) && ["queued", "claimed", "unknown"].includes(run.state)) ||
+                state.cards.some(card => names.has(card.rule)))
+              throw new Error(references.length ? "引用此工作流的任务仍在运行或等待确认" : "测试仍在运行或等待确认");
+          };
+          const state = await this.desk.request("/v1/state");
+          assertIdle(state);
+          const lines = new Map(state.lines.map(line => [line.name, line]));
+          for (const rule of references) {
+            const line = lines.get(rule.name);
+            if (!line) throw new Error("调度服务尚未载入引用任务，请稍后重试");
+            const previous = line.paused;
+            if (previous && !previous.until) continue;
+            const result = await control(rule.name, "pause", { reason });
+            if (result.changed) changedPauses.push({ name: rule.name, previous });
+          }
+          if (changedPauses.length) assertIdle(await this.desk.request("/v1/state"));
+          if ((await this.desk.configuration()).revision !== revision)
+            throw new Error("任务配置已更新，请重新确认删除");
+        }
+        if (tests.size) {
+          await this.desk.mutate(revision, stored => {
+            const agents = new Set(stored.rules.filter(rule => tests.has(rule.name)).map(rule => rule.to));
+            stored.rules = stored.rules.filter(rule => !tests.has(rule.name));
+            for (const id of agents) if (!stored.rules.some(rule => rule.to === id)) delete stored.agents[id];
+          });
+        }
+        data.workflows = data.workflows.filter(entry => entry.id !== input.id);
+      });
+    } catch (error) {
+      if (changedPauses.length && (await this.read()).workflows.some(entry => entry.id === input.id)) {
+        const state = await this.desk.request("/v1/state").catch(() => null);
+        const restored = await Promise.allSettled(changedPauses.map(async ({ name, previous }) => {
+          if (!state) throw new Error("调度服务不可用");
+          const paused = state.lines.find(line => line.name === name)?.paused;
+          if (paused?.reason !== reason || paused.until) return;
+          if (previous && Date.parse(previous.until) > Date.now())
+            await control(name, "pause", { reason: previous.reason, until: previous.until });
+          else await control(name, "resume");
+        }));
+        if (restored.some(result => result.status === "rejected"))
+          throw new Error(error.message + "。部分任务暂停状态恢复失败，请在任务页检查。", { cause: error });
       }
-      data.workflows = data.workflows.filter(entry => entry.id !== input.id);
-    });
+      throw error;
+    }
   }
   isTestRule(rule, agents) { const agent = agents[rule.to]; return agent?.use === "desk-flow" && Boolean(agent.command?.includes("--workflow") && agent.command?.includes("--test-id")); }
   workflowOf(rule, agents) { const command = agents[rule.to]?.command || []; const position = command.indexOf("--workflow"); return position < 0 ? null : command[position + 1]; }

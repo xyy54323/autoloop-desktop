@@ -515,12 +515,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if (deleting) return;
     const target = data.workflows.find(item => item.id === id); if (!target) return;
     const name = workflow?.id === id ? workflow.name : target.draft.name;
-    if (!await confirmAction({ title: "删除工作流", message: `删除工作流“${name}”？已有运行记录会保留。`, confirmLabel: "删除", danger: true })) return;
+    const { tasks, taskRevision } = await call("workflowDeletionPreview", { id });
+    const affected = tasks.length ? `\n以下 ${tasks.length} 个任务会暂停，重新选择工作流后可恢复：\n${tasks.join("、")}` : "";
+    if (!await confirmAction({ title: "删除工作流", message: `删除工作流“${name}”？已有运行记录会保留。${affected}`, confirmLabel: tasks.length ? "暂停任务并删除" : "删除", danger: true })) return;
     deleting = true; sidebarBusy(); readEpoch++; clearTimeout(saveTimer);
     try {
       await saving;
       const fresh = await call("getPlatform");
-      data = await call("deleteWorkflow", { revision: fresh.revision, id });
+      data = await call("deleteWorkflow", { revision: fresh.revision, id, taskRevision });
       editUndo.remove(id);
       delete workflowDrafts[id]; storeWorkflowDrafts();
       if (selectedId === id) { dirty = false; workflow = null; base = null; selectedId = null; drawer = null; activeRun = null; runDetail = null; disposeEditor(); }

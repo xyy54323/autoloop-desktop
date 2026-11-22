@@ -492,8 +492,14 @@ export class DeskService {
     if (!["run", "pause", "resume"].includes(input.action))
       throw new Error("未知操作。");
     const { rules } = await this.configuration();
-    if (!rules.rules.some((rule) => rule.name === input.name))
+    const rule = rules.rules.find(rule => rule.name === input.name);
+    if (!rule)
       throw new Error("任务不存在。");
+    const workflowId = this.platform.workflowOf(rule, rules.agents);
+    if (input.action !== "pause" && workflowId && workflowId !== "auto" && !this.platform.isTestRule(rule, rules.agents)) {
+      const { workflows } = await this.platform.read();
+      if (!workflows.some(entry => entry.id === workflowId)) throw new Error("工作流已删除，请先为任务重新选择工作流。");
+    }
     // Wait for the scheduler's config watcher to see a newly saved task.
     for (let attempt = 0; attempt < 12; attempt++) {
       const state = await this.request("/v1/state");
@@ -608,6 +614,7 @@ export class DeskService {
   setWorkflowEnabled(input) { return this.platform.setWorkflowEnabled(input); }
   saveWorkflow(input) { return this.platform.saveWorkflow(input); }
   deleteWorkflow(input) { return this.platform.deleteWorkflow(input); }
+  workflowDeletionPreview(input) { return this.platform.workflowDeletionPreview(input); }
   workflowCode(input) { return this.platform.code(input); }
   runWorkflow(input) { return this.platform.runWorkflow(input); }
   workflowCheckpoints(input) { return this.platform.checkpoints(input); }

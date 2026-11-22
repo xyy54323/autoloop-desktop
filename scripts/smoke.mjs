@@ -67,6 +67,8 @@ await writeFile(path.join(home, "desk/runs", flowRunId, "run.json"), JSON.string
 }));
 let seq = 1;
 let paused = false;
+const pausedWorkflowTasks = new Map();
+const linkedTaskName = "关联工作流删除验收";
 let nextRunId = 3;
 let cards = [
   {
@@ -145,7 +147,7 @@ async function state() {
       agent: rule.to,
       source: rule.when.source,
       types: rule.when.types || [],
-      paused: paused ? { reason: "test" } : null,
+      paused: rule.name === linkedTaskName ? pausedWorkflowTasks.get(rule.name) ?? null : paused ? { reason: "test" } : null,
       next: rule.when.cron ? now : null,
     })),
     agents: Object.entries(current.agents).map(([id, agent]) => ({
@@ -199,11 +201,23 @@ const server = createServer(async (request, response) => {
       return response.end("{}");
     }
     if (/\/pause$/.test(url.pathname)) {
+      const name = decodeURIComponent(url.pathname.split("/")[3]);
+      if (name === linkedTaskName) {
+        const pause = { reason: body.reason, until: body.until ?? null };
+        pausedWorkflowTasks.set(name, pause);
+        seq++;
+        return response.end(JSON.stringify({ changed: true, paused: pause }));
+      }
       paused = true;
       seq++;
       return response.end("{}");
     }
     if (/\/resume$/.test(url.pathname)) {
+      const name = decodeURIComponent(url.pathname.split("/")[3]);
+      if (name === linkedTaskName) {
+        seq++;
+        return response.end(JSON.stringify({ changed: pausedWorkflowTasks.delete(name) }));
+      }
       paused = false;
       seq++;
       return response.end("{}");
@@ -1082,17 +1096,43 @@ try {
   await page.waitForSelector("#workflow-preset", { timeout: 10000 });
   assert(!JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.draft.name === "待删除 <b>草稿</b>"));
   console.log("PASS deleting an incomplete workflow draft");
+  await page.locator("#workflow-preset").selectOption("code");
   await page.locator("#create-from-preset").click();
   await page.locator("#workflow-name").fill("工具栏删除验收");
   assert.equal(await page.locator("#delete-current-workflow").count(), 0);
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");
   const extraDeleteId = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.draft.name === "工具栏删除验收").id;
+  await page.evaluate(async ({ id, cwd, name }) => {
+    const platform = await window.desk.call("getPlatform");
+    await window.desk.call("setWorkflowEnabled", { revision: platform.revision, id, enabled: true });
+    const { revision } = await window.desk.call("snapshot");
+    await window.desk.call("saveTask", { revision, name, workflowId: id, cwd, agent: "dsh", prompt: "保留任务内容", schedule: "manual" });
+  }, { id: extraDeleteId, cwd: home, name: linkedTaskName });
   await page.locator(`[data-delete-flow="${extraDeleteId}"]`).click();
+  assert((await page.locator("#app-confirm-message").innerText()).includes(linkedTaskName));
+  assert.equal(await page.locator("[data-confirm-accept]").innerText(), "暂停任务并删除");
   await page.locator("[data-confirm-accept]").click();
   await page.locator(`[data-delete-flow="${extraDeleteId}"]`).waitFor({ state: "detached" });
   await page.waitForSelector("#workflow-preset");
   assert(!JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.some(item => item.draft.name === "工具栏删除验收"));
+  assert.match(pausedWorkflowTasks.get(linkedTaskName)?.reason, /工作流已删除/);
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator(`#item-list [data-task="${linkedTaskName}"]`).click();
+  assert.equal(await page.locator("#task-workflow").inputValue(), extraDeleteId);
+  assert.equal(await page.locator("#task-workflow option:checked").textContent(), "工作流已删除，请重新选择");
+  await page.locator("#task-workflow").selectOption(initialFlow.id);
+  await page.locator("#save-task").click();
+  await waitForAsync(async ({ name, id }) => (await window.desk.call("snapshot")).tasks.some(task =>
+    task.name === name && task.workflowId === id && task.prompt === "保留任务内容"), { name: linkedTaskName, id: initialFlow.id });
+  await page.locator("#pause-task").click();
+  await waitForAsync(async name => !(await window.desk.call("snapshot")).state.lines.find(line => line.name === name)?.paused, linkedTaskName);
+  assert.equal(pausedWorkflowTasks.has(linkedTaskName), false);
+  await page.locator("#delete-task").click();
+  await page.locator("[data-confirm-accept]").click();
+  await waitForRule(items => !items.some(rule => rule.name === linkedTaskName));
+  await page.locator('[data-view="workflows"]').click();
+  await page.waitForSelector("#workflow-preset");
   await page.locator("#create-from-preset").click();
   await page.locator("#workflow-name").fill("列表删除验收");
   await page.locator("#back-workflows").click();
@@ -2219,8 +2259,10 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
         r.top >= view.top && r.bottom <= view.bottom),
       scrolls: canvas.scrollWidth > canvas.clientWidth || canvas.scrollHeight > canvas.clientHeight };
   });
-  assert.deepEqual(fit, { count: 10, ports: 22, unique: 22, fits: true, scrolls: false });
-  console.log("PASS compact layout at actual 100% shows all ten paper nodes with distinct ports");
+  const portCount = compact.edges.length * 2;
+  const visibleNodeCount = compact.nodes.length + 2; // The canvas adds Start and End.
+  assert.deepEqual(fit, { count: visibleNodeCount, ports: portCount, unique: portCount, fits: true, scrolls: false });
+  console.log("PASS compact layout at actual 100% shows all paper nodes with distinct ports");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
