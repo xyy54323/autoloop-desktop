@@ -106,6 +106,13 @@ test("LangGraph processes five Zotero papers, preserves only source-backed claim
 TRANSLATIONS = {"mono": "中文版", "dual": "中英对照版"}
 def normalized_doi(value):
     return value
+def valid_paper_id(value):
+    return value in ("W456", "W457")
+def source_url(paper):
+    return "https://openalex.org/" + paper["id"]
+def search_summary(attempts):
+    assert not attempts
+    return []
 def record(index):
     return {"key": f"REF{index:05}", "data": {"title": f"Public Benchmark Paper {index}", "DOI": f"10.1234/{index}", "itemType": "journalArticle"}}
 class Zotero:
@@ -362,7 +369,7 @@ def recipes(file):
     if name.startswith("paper_download_") or "paper-download" in str(file):
         tool["Zotero"] = denied
         tool["workspace_publication_range"] = lambda state: state.get("publication_range") or {"start":"2023-11-22","end":"2026-11-22"}
-        papers = [{"id":"W1234", "title":"Open embedded lab", "doi":"10.1234/example", "date":"2025-05-01", "pdf_url":"https://example.org/paper.pdf"},
+        papers = [{"id":"P1234567890abcdef12345678", "title":"Open embedded lab", "doi":"10.1234/example", "date":"2025-05-01", "pdf_url":"https://example.org/paper.pdf"},
                   {"id":"W5678", "title":"Unavailable paper", "doi":"10.1234/missing", "date":"2025-05-01", "pdf_url":""},
                   {"id":"W9999", "title":"Older paper", "doi":"10.1234/older", "date":"2020-05-01", "pdf_url":"https://example.org/old.pdf"}]
         if mode == "empty":
@@ -373,8 +380,12 @@ def recipes(file):
             assert "queries" not in state
             novelty_queries.extend(row["query"] for row in state["reviewed_search"]["queries"])
             assert novelty_queries == queries_used[1:]
-            return {"candidates":[{"id":"W4321","title":"Nearest lab work","doi":"10.1234/nearest",
-                "pdf_url":"https://example.org/nearest.pdf"}],"failed_queries":[],"search_timed_out":False}
+            return {"candidates":[{"id":"Pabcdef1234567890abcdef12","title":"Nearest lab work","doi":"",
+                "link":"https://dblp.org/rec/conf/lab/nearest","pdf_url":"https://example.org/nearest.pdf"}],
+                "failed_queries":[],"search_timed_out":False,
+                "search_attempts":[{"query":novelty_queries[0],"sources":[
+                    {"source":"Semantic Scholar","status":"error","reason":"HTTP 429"},
+                    {"source":"DBLP","status":"ok","count":1}]}]}
         tool["search"] = novelty_search
         def live_search(state, *args):
             assert not queries_used
@@ -444,7 +455,7 @@ class Fixture(runtime.WorkflowContext):
             assert queries_used
             target = "方向" if mode == "direction" else "M1"
             return {output:json.dumps({"matches":[{"id":key,"target":target,"reason":"可对照独立设备会话"}
-                for key in ("W1234","W5678","W9999")]})}
+                for key in ("P1234567890abcdef12345678","W5678","W9999")]})}
         if step == "analyze":
             assert state["paper"]["link"].endswith(".pdf")
             claim = {"page":1,"claim":"使用留出测试集","quote":"${quote}"}
@@ -492,8 +503,8 @@ class Fixture(runtime.WorkflowContext):
             ]})}
         if step == "verify":
             assert mode == "supported" and novelty_queries
-            assert [paper["id"] for paper in state["public_papers"]] == ["W4321"]
-            return {output:json.dumps({"checks":[{"work_id":"W4321","page":1,"quote":"${quote}",
+            assert [paper["id"] for paper in state["public_papers"]] == ["Pabcdef1234567890abcdef12"]
+            return {output:json.dumps({"checks":[{"work_id":"Pabcdef1234567890abcdef12","page":1,"quote":"${quote}",
                 "comparison":"different","difference":"对照文献只评估单一留出集"}]})}
         raise AssertionError(step)
 runtime.WorkflowContext = Fixture
@@ -507,7 +518,7 @@ if mode == "reuse":
     archive.mkdir(parents=True, exist_ok=True)
     original = archive / "原文.pdf"
     original.write_bytes(raw)
-    (archive / "文献信息.json").write_text(json.dumps({"title":"Reused original","doi":"10.1234/reused"}),encoding="utf8")
+    (archive / "文献信息.json").write_text(json.dumps({"title":"Reused original","doi":"10.1234/example"}),encoding="utf8")
     initial["reuse_papers"] = [{"path":str(original), "date":"2025-05-01"}]
 graph = scope["build_graph"](Fixture(request),InMemorySaver())
 config = {"recursion_limit":500, "configurable":{"thread_id":mode}}
@@ -557,15 +568,15 @@ print(json.dumps(final,ensure_ascii=False))
   const state = await run("supported");
   const folder = path.join(workspace, "文献研究", "workspace-fixture");
   assert.equal(state.report_path, path.join(folder, "研究报告.md"));
-  assert.deepEqual(state.downloaded_refs, [path.join(folder, "论文", "W1234", "原文.pdf")]);
+  assert.deepEqual(state.downloaded_refs, [path.join(folder, "论文", "P1234567890abcdef12345678", "原文.pdf")]);
   assert.equal(state.paper_analysis[0].research_method[0].page, 1);
   const content = await readFile(pdf);
   for (const label of ["原文", "中文版", "中英对照版"])
-    assert.deepEqual(await readFile(path.join(folder, "论文", "W1234", label + ".pdf")), content);
+    assert.deepEqual(await readFile(path.join(folder, "论文", "P1234567890abcdef12345678", label + ".pdf")), content);
   assert.match(state.processing_summary, /缺少开放 PDF/);
   assert.match(state.processing_summary, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
   assert.equal(state.innovations[0].status, "待核查");
-  assert.deepEqual(state.innovations[0].prior_art.map(work => [work.id, work.page, work.comparison]), [["W4321", 1, "different"]]);
+  assert.deepEqual(state.innovations[0].prior_art.map(work => [work.id, work.page, work.comparison]), [["Pabcdef1234567890abcdef12", 1, "different"]]);
   assert.equal(state.innovations[0].verification_queries.length, 1);
   assert.match(state.output, /## 项目技术方法对照[\s\S]*M1 · 会话隔离[\s\S]*执行环境不同/);
   assert.match(state.output, /对比单板会话和跨板会话任务成功率/);
@@ -577,6 +588,8 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
   assert.match(state.output, /## 可挖掘创新点\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
   assert.match(state.output, /## 新颖性检查[\s\S]*跨环境对照\*\* · 证据不足[\s\S]*Nearest lab work[\s\S]*PDF 第 1 页/);
+  assert.match(state.output, /Semantic Scholar 请求失败（HTTP 429）.*DBLP 1 篇/);
+  assert.match(state.output, /Nearest lab work\]\(https:\/\/dblp\.org\/rec\/conf\/lab\/nearest\)/);
   assert.doesNotMatch(state.output, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查|第二句|按钮改名|换个按钮/);
   assert.equal(await readFile(state.report_path, "utf8"), state.output + "\n");
   const { summary } = taskRunResult({ state: "done", summary: "" }, { state: "done", summary: state.output });
@@ -643,14 +656,14 @@ recipe = runpy.run_path(sys.argv[1])
 search = recipe["search"]
 used = []
 terms = ["embedded lab", "board lease", "host device sessions", "driver debugging", "firmware restore"]
-def fetch(query, limit, remaining, window):
+def fetch(query, limit, deadline, window, attempts):
     used.append(query)
     if query == terms[1]:
         raise recipe["QueryRejected"]("test rejection")
     return []
 def rewrite(*args):
     raise AssertionError("a rejected approved query must never be replaced automatically")
-search.__globals__["dated_openalex_papers"] = fetch
+search.__globals__["search_sources"] = fetch
 state = {"reviewed_search":{"queries":[{"query": term} for term in terms]},
          "queries":'["outside scope"]', "publication_range":{"start":"2023-11-22", "end":"2026-11-22"}}
 result = search(state, [], rewrite)

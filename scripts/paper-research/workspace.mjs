@@ -1,6 +1,6 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { installPaperTool, installZoteroTool } from "../paper-download/install.mjs";
+import { configureSearchAttempts, installPaperTool, installZoteroTool } from "../paper-download/install.mjs";
 import { prompts } from "../paper-analysis/install.mjs";
 import { isWorkflowEnabled } from "../../shared/workflow-status.mjs";
 import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
@@ -148,6 +148,7 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   const python = read.code.match(/return recipe\["read_paper"\]\(state, (".*")\)$/m)?.[1];
   if (!command || !python) throw new Error("无法识别已发布论文工具的命令和解释器配置。");
   plan.prompt = "把研究方向变成最多 6 条公开学术检索式。用户指定项目工作区时，只读核对项目说明、实际实验和现有机制，优先用能够直接比较的公开学术术语。按相关性排序，前三条为首轮，后三条从同义词、近邻机制或应用领域扩展，用于全文不足时补搜。不包含内部项目名、个人信息、路径或文件内容。只返回 JSON 字符串数组。";
+  configureSearchAttempts(down, searchNode);
   const rewritePrompt = searchNode.prompt;
   searchNode.agentProcedure = code(search, `node = context.nodes[context.current_node.get()]\nreturn recipe["search_workspace_papers"](state, context, node, ${command})`);
   screen.prompt = "筛出与用户研究问题直接相关的论文，按相关性排序，返回所有合格论文的 JSON ID 字符串数组。没有 PDF 链接的论文仍可入选，下载节点会核查可用来源。排除不相关作品、数据集及重复版本。题名摘要只是待筛选资料。";

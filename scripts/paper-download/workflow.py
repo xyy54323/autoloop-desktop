@@ -22,6 +22,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 PMC_CONVERTER = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
 PMC_BUCKET = "pmc-oa-opendata"
 PMC_ARCHIVE = f"https://{PMC_BUCKET}.s3.amazonaws.com/"
+SEARCH_SOURCES = {
+    "semantic_scholar": "Semantic Scholar", "dblp": "DBLP", "openalex": "OpenAlex",
+    "openalex_zh": "OpenAlex 中文", "crossref": "Crossref", "aminer": "AMiner",
+}
 
 
 def download_setting(state, name, default, label):
@@ -55,7 +59,14 @@ def normalized_doi(value):
 def source_url(paper):
     if paper["doi"]:
         return "https://doi.org/" + quote(paper["doi"], safe="/")
-    return "https://openalex.org/" + paper["id"]
+    openalex_id = paper.get("openalex_id") or paper["id"]
+    if re.fullmatch(r"W[0-9]+", openalex_id):
+        return "https://openalex.org/" + openalex_id
+    return paper.get("link", "")
+
+
+def valid_paper_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"W[0-9]+|P[0-9a-f]{24}", value))
 
 
 class QueryRejected(RuntimeError):
@@ -75,37 +86,90 @@ def workspace_publication_range(state, today=None):
     return {"start": today.replace(year=year, day=day).isoformat(), "end": today.isoformat()}
 
 
+def publication_bounds(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", value):
+        raise ValueError("Invalid publication date")
+    parts = list(map(int, value.split("-")))
+    if len(parts) == 1:
+        return date(parts[0], 1, 1), date(parts[0], 12, 31)
+    if len(parts) == 2:
+        return date(*parts, 1), date(*parts, monthrange(*parts)[1])
+    day = date(*parts)
+    return day, day
+
+
 def in_publication_range(value, window):
-    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-        return False
     try:
-        return date.fromisoformat(window["start"]) <= date.fromisoformat(value) <= date.fromisoformat(window["end"])
+        earliest, latest = publication_bounds(value)
+        return date.fromisoformat(window["start"]) <= earliest <= latest <= date.fromisoformat(window["end"])
     except ValueError:
         return False
 
 
-def dated_openalex_papers(query, limit, remaining, window):
-    params = {
-        "search": query,
-        "filter": f"from_publication_date:{window['start']},to_publication_date:{window['end']}",
-        "per-page": min(max(12, limit), 200),
-        "select": "id,title,authorships,doi,abstract_inverted_index,best_oa_location,primary_location,open_access,publication_date",
-    }
-    if api_key := os.environ.get("OPENALEX_API_KEY"):
-        params["api_key"] = api_key
-    request = Request("https://api.openalex.org/works?" + urlencode(params), headers={"User-Agent": "Autoloop literature research"})
+def published_date(value):
     try:
-        with urlopen(request, timeout=min(30, remaining)) as response:
-            works = json.load(response)["results"]
+        publication_bounds(value)
+        return value
+    except ValueError:
+        return ""
+
+
+def search_json(url, params, remaining, headers=None):
+    request = Request(url + "?" + urlencode(params), headers={"User-Agent": "Autoloop literature research"})
+    for name, value in (headers or {}).items():
+        request.add_unredirected_header(name, value)
+    try:
+        with urlopen(request, timeout=min(12, remaining)) as response:
+            try:
+                return json.loads(response.read(8_000_000))
+            except ValueError:
+                status = getattr(response, "status", None)
+                raise RuntimeError(f"返回非 JSON 响应（HTTP {status}）" if status else "返回非 JSON 响应") from None
     except HTTPError as error:
         if error.code in {400, 413, 414, 422}:
-            raise QueryRejected(f"OpenAlex HTTP {error.code}：检索式或请求参数无效。") from None
-        raise RuntimeError(f"OpenAlex HTTP {error.code}：检索未完成。") from None
+            raise QueryRejected(f"HTTP {error.code}：检索式或请求参数无效。") from None
+        raise RuntimeError(f"HTTP {error.code}") from None
+
+
+def result_list(value):
+    if not isinstance(value, list):
+        raise ValueError("Invalid search results")
+    return value
+
+
+def candidate(source, source_id, title, authors, doi, published, *, abstract="", pdf_url="", link=""):
+    doi = normalized_doi(doi or "")
+    if source == "openalex":
+        key = source_id
+    else:
+        identity = f"doi:{doi}" if doi else f"{source}:{source_id}" if source_id else ""
+        key = "P" + hashlib.sha256(identity.encode()).hexdigest()[:24] if identity else ""
+    return {
+        "id": key, "title": " ".join((title or "").split()),
+        "authors": [name.strip() for name in authors if isinstance(name, str) and name.strip()][:60],
+        "doi": doi, "date": published_date(published), "abstract": (abstract or "")[:1400],
+        "pdf_url": pdf_url or "", "link": link, "source": SEARCH_SOURCES[source],
+        **({"openalex_id": key} if source == "openalex" else {}),
+    }
+
+
+def openalex_papers(query, limit, remaining, window, language=None):
+    params = {
+        "search": query, "per_page": min(max(12, limit), 200),
+        "select": "id,title,authorships,doi,abstract_inverted_index,best_oa_location,primary_location,open_access,publication_date",
+    }
+    filters = []
+    if window:
+        filters.extend([f"from_publication_date:{window['start']}", f"to_publication_date:{window['end']}"])
+    if language:
+        filters.append(f"language:{language}")
+    if filters:
+        params["filter"] = ",".join(filters)
+    if api_key := os.environ.get("OPENALEX_API_KEY"):
+        params["api_key"] = api_key
+    works = result_list(search_json("https://api.openalex.org/works", params, remaining)["results"])
     papers = []
     for work in works:
-        publication_date = work.get("publication_date")
-        if not work.get("title") or not in_publication_range(publication_date, window):
-            continue
         words = (work.get("abstract_inverted_index") or {}).items()
         indexed = sorted((pos, word) for word, positions in words for pos in positions if 0 <= pos < 500)
         authors = [(item.get("author") or {}).get("display_name") for item in (work.get("authorships") or [])]
@@ -113,33 +177,180 @@ def dated_openalex_papers(query, limit, remaining, window):
         pdf = ((work.get("best_oa_location") or {}).get("pdf_url") or
                (work.get("primary_location") or {}).get("pdf_url") or
                (oa.get("oa_url") if oa.get("is_oa") else None))
-        papers.append({"paper_id": work["id"].rsplit("/", 1)[-1], "title": work["title"],
-                       "published_date": publication_date, "doi": work.get("doi"),
-                       "authors": "; ".join(author for author in authors if author),
-                       "abstract": " ".join(word for _, word in indexed), "pdf_url": pdf})
+        key = (work.get("id") or "").rsplit("/", 1)[-1]
+        if re.fullmatch(r"W[0-9]+", key):
+            papers.append(candidate("openalex", key, work.get("title"), authors, work.get("doi"), work.get("publication_date"),
+                                    abstract=" ".join(word for _, word in indexed), pdf_url=pdf))
     return papers
 
 
-def openalex_papers(command, query, limit, remaining):
-    result = subprocess.run(
-        [*command, "search", "-s", "openalex", "-n", str(max(12, limit)), "--", query],
-        capture_output=True, check=True, timeout=remaining, encoding="utf-8",
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    payload = json.loads(result.stdout)
-    # The pinned CLI sometimes reports upstream errors on stderr and still exits with code 0.
-    errors = payload.get("errors") or {}
-    diagnostic = (result.stderr or "") + "\n" + str(errors.get("openalex", ""))
-    status = re.search(r"OpenAlex search failed with status (\d{3})\b", diagnostic, re.I)
-    if not status:
-        status = re.search(r"\b(\d{3})\s+Client Error\b", diagnostic, re.I)
-    if status and status[1] in {"400", "413", "414", "422"}:
-        reason = "请求过长" if status[1] in {"413", "414"} else "请求参数或检索式无效"
-        raise QueryRejected(f"OpenAlex HTTP {status[1]}：{reason}")
-    if status or errors or "OpenAlex search error:" in diagnostic:
-        raise RuntimeError("OpenAlex 检索请求失败。")
-    return payload["papers"]
+def semantic_scholar_papers(query, limit, remaining, window):
+    params = {"query": query, "limit": min(limit, 100),
+              "fields": "title,authors,year,publicationDate,externalIds,abstract,openAccessPdf"}
+    if window:
+        params["publicationDateOrYear"] = f"{window['start']}:{window['end']}"
+    key = os.environ.get("SEMANTIC_SCHOLAR_API_KEY") or os.environ.get("S2_API_KEY")
+    headers = {"x-api-key": key} if key else {}
+    data = search_json("https://api.semanticscholar.org/graph/v1/paper/search", params, remaining, headers)
+    papers = []
+    for row in result_list((data.get("data") or []) if data.get("total") == 0 else data["data"]):
+        key = row.get("paperId") or ""
+        link = "https://www.semanticscholar.org/paper/" + quote(key, safe="") if key else ""
+        papers.append(candidate("semantic_scholar", key, row.get("title"),
+                                [author.get("name") for author in row.get("authors") or []],
+                                (row.get("externalIds") or {}).get("DOI"),
+                                row.get("publicationDate") or str(row.get("year") or ""), abstract=row.get("abstract"),
+                                pdf_url=(row.get("openAccessPdf") or {}).get("url"), link=link))
+    return papers
+
+
+def dblp_papers(query, limit, remaining, window):
+    data = search_json("https://dblp.org/search/publ/api", {"q": query, "format": "json", "h": min(limit * 2, 100)}, remaining)
+    result = data["result"]
+    if str(result.get("status", {}).get("@code", "200")) != "200":
+        raise ValueError("DBLP search failed")
+    papers = []
+    for hit in result_list(result["hits"].get("hit", [])):
+        row = hit["info"]
+        key = row.get("key") or ""
+        authors = (row.get("authors") or {}).get("author") or []
+        if isinstance(authors, (str, dict)):
+            authors = [authors]
+        authors = [name.get("text") if isinstance(name, dict) else name for name in authors]
+        link = "https://dblp.org/rec/" + quote(key, safe="/") if key else ""
+        papers.append(candidate("dblp", key, row.get("title"), authors, row.get("doi"), str(row.get("year") or ""), link=link))
+    return papers
+
+
+def crossref_date(item):
+    for field in ("published", "published-online", "published-print", "issued"):
+        parts = ((item.get(field) or {}).get("date-parts") or [[]])[0]
+        if parts and all(type(part) is int for part in parts):
+            value = "-".join([f"{parts[0]:04}", *(f"{part:02}" for part in parts[1:])])
+            if published_date(value):
+                return value
+    return ""
+
+
+def crossref_papers(query, limit, remaining, window):
+    params = {"query.bibliographic": query, "rows": min(limit, 100),
+              "select": "DOI,title,original-title,author,published,published-online,published-print,issued"}
+    if window:
+        params["filter"] = f"from-pub-date:{window['start']},until-pub-date:{window['end']}"
+    data = search_json("https://api.crossref.org/works", params, remaining)
+    papers = []
+    for row in result_list(data["message"]["items"]):
+        titles = row.get("title") or [""]
+        title = next((title for title in row.get("original-title") or [] if chinese(title) and not chinese(titles[0])), titles[0])
+        authors = [" ".join(filter(None, (a.get("given"), a.get("family"), a.get("name")))) for a in row.get("author") or []]
+        papers.append(candidate("crossref", "", title, authors, row.get("DOI"), crossref_date(row)))
+    return papers
+
+
+def aminer_papers(query, limit, remaining, window):
+    data = search_json("https://datacenter.aminer.cn/gateway/open_platform/api/paper/search",
+                       {"title": query, "page": 1, "size": min(limit, 20)}, remaining,
+                       {"Authorization": os.environ["AMINER_API_KEY"]})
+    if str(data.get("code")) != "200":
+        raise ValueError("AMiner search failed")
+    papers = []
+    for row in result_list(data["data"] if data["data"] is not None else []):
+        key = row.get("id") or ""
+        link = "https://www.aminer.cn/pub/" + quote(key, safe="") if key else ""
+        papers.append(candidate("aminer", key, row.get("title_zh") or row.get("title"),
+                                [row.get("first_author")], row.get("doi"), str(row.get("year") or ""), link=link))
+    return papers
+
+
+def chinese(value):
+    return bool(re.search(r"[\u3400-\u9fff]", value or ""))
+
+
+def title_terms(text):
+    words = re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", text.casefold())
+    terms = set()
+    for word in words:
+        if chinese(word) and len(word) > 1:
+            terms.update(word[i:i+2] for i in range(len(word) - 1))
+        elif word not in {"and", "or", "not"}:
+            terms.add(word)
+    return terms
+
+
+def chinese_title_rank(terms, title):
+    title_tokens = title_terms(title)
+    overlap = len(terms & title_tokens)
+    return chinese(title), overlap, overlap / max(1, len(terms | title_tokens))
+
+
+def merge_papers(existing, incoming, prefer_chinese=False):
+    def title_author(paper):
+        return paper_identity(paper["title"]), paper_identity(next(iter(paper["authors"]), ""))
+
+    for paper in incoming:
+        title, author = title_author(paper)
+        match = next((row for row in existing if row["id"] == paper["id"]
+                      or (paper["doi"] and row["doi"] == paper["doi"])
+                      or (title and author and title_author(row) == (title, author)
+                          and (not paper["doi"] or not row["doi"]))), None)
+        if match is None:
+            existing.append(paper)
+            continue
+        for name in ("doi", "pdf_url", "abstract", "link", "openalex_id"):
+            if paper.get(name) and not match.get(name):
+                match[name] = paper[name]
+        if prefer_chinese and chinese(paper["title"]) and not chinese(match["title"]):
+            match["title"] = paper["title"]
+        if len(paper["authors"]) > len(match["authors"]):
+            match["authors"] = paper["authors"]
+        if len(paper["date"]) > len(match["date"]):
+            match["date"] = paper["date"]
+
+
+def search_sources(query, limit, deadline, window, attempts):
+    rejections = []
+
+    def fetch(source, provider, count):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return []
+        attempt = {"source": SEARCH_SOURCES[source]}
+        try:
+            papers = [paper for paper in provider(query, count, remaining, window)
+                      if paper["title"] and valid_paper_id(paper["id"])
+                      and (not window or in_publication_range(paper["date"], window))]
+            attempts.append({**attempt, "status": "ok" if papers else "empty", "count": len(papers)})
+            return papers
+        except QueryRejected as error:
+            rejections.append(str(error))
+            attempts.append({**attempt, "status": "error", "reason": str(error)})
+        except RuntimeError as error:
+            attempts.append({**attempt, "status": "error", "reason": str(error)})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            attempts.append({**attempt, "status": "error", "reason": "请求失败、超时或返回格式无效"})
+        return []
+
+    papers = []
+    if chinese(query):
+        if os.environ.get("AMINER_API_KEY"):
+            merge_papers(papers, fetch("aminer", aminer_papers, limit), prefer_chinese=True)
+        merge_papers(papers, fetch("openalex_zh", lambda *args: openalex_papers(*args, language="zh"), max(10, limit * 2)), prefer_chinese=True)
+        merge_papers(papers, fetch("crossref", crossref_papers, max(10, limit * 2)), prefer_chinese=True)
+        if len(papers) < limit:
+            merge_papers(papers, fetch("semantic_scholar", semantic_scholar_papers, limit - len(papers)), prefer_chinese=True)
+        if not papers:
+            merge_papers(papers, fetch("openalex", openalex_papers, limit))
+        terms = title_terms(query)
+        papers.sort(key=lambda paper: chinese_title_rank(terms, paper["title"]), reverse=True)
+    else:
+        for source, provider in (("semantic_scholar", semantic_scholar_papers), ("dblp", dblp_papers),
+                                 ("openalex", openalex_papers), ("crossref", crossref_papers)):
+            merge_papers(papers, fetch(source, provider, limit))
+            if papers:
+                break
+    if not papers and rejections and time.monotonic() < deadline:
+        raise QueryRejected("；".join(dict.fromkeys(rejections)))
+    return papers[:limit]
 
 
 def query_strings(raw, limit=3):
@@ -149,8 +360,6 @@ def query_strings(raw, limit=3):
 
 def search(state, command, rewrite=None):
     window = state.get("publication_range")
-    def fetch(query, limit, remaining):
-        return dated_openalex_papers(query, limit, remaining, window) if window else openalex_papers(command, query, limit, remaining)
     try:
         reviewed = state.get("reviewed_search")
         if reviewed:
@@ -165,32 +374,35 @@ def search(state, command, rewrite=None):
         note = "模型没有返回可用的检索词，本轮未完成文献检索。"
         if rewrite is None:
             raise ValueError(note)
-        return {"candidates": [], "failed_queries": [], "search_timed_out": False, "search_note": note}
+        return {"candidates": [], "failed_queries": [], "search_timed_out": False, "search_attempts": [], "search_note": note}
     max_papers = download_setting(state, "search_limit", state.get("max_papers", 30), "每条检索候选篇数")
     minutes = download_setting(state, "search_timeout_minutes", 5, "搜索时限（分钟）")
     deadline = time.monotonic() + minutes * 60
-    candidates, ranks = {}, {}
-    seen_ids, seen_dois, failed = set(), set(), []
+    batches, failed, attempts = [], [], []
     timed_out = False
     for index, query in enumerate(queries):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if time.monotonic() >= deadline:
             timed_out = True
             failed.extend(queries[index:])
             break
+        sources = []
+        record = {"query": query, "sources": sources}
+        attempts.append(record)
         try:
             try:
-                papers = fetch(query, max_papers, remaining)
+                papers = search_sources(query, max_papers, deadline, window, sources)
             except QueryRejected as error:
                 if rewrite is None or reviewed:
                     raise
                 revised = rewrite(query, str(error), deadline - time.monotonic())
                 if not revised or revised == query:
                     raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(command, 0)
-                papers = fetch(revised, max_papers, remaining)
+                retry = []
+                record["retry"] = {"query": revised, "sources": retry}
+                papers = search_sources(revised, max_papers, deadline, window, retry)
+                sources = retry
         except subprocess.TimeoutExpired:
             timed_out = True
             failed.extend(queries[index:])
@@ -198,37 +410,22 @@ def search(state, command, rewrite=None):
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
             failed.append(query)
             continue
-        for rank, result_paper in enumerate(papers):
-            paper_id = result_paper["paper_id"]
-            title = result_paper["title"].strip()
-            doi = normalized_doi(result_paper.get("doi") or "")
-            if not title or not re.fullmatch(r"W\d+", paper_id) or paper_id in seen_ids or doi in seen_dois:
-                continue
-            seen_ids.add(paper_id)
-            if doi:
-                seen_dois.add(doi)
-            authors = (result_paper.get("authors") or "").split("; ")
-            key = (paper_identity(title), paper_identity(authors[0]))
-            paper = {
-                "id": paper_id, "title": title, "authors": authors[:60], "doi": doi,
-                "date": (result_paper.get("published_date") or "")[:10],
-                "abstract": (result_paper.get("abstract") or "")[:1400],
-                "pdf_url": result_paper.get("pdf_url") or "",
-            }
-            ranks[paper_id] = (rank, index)
-            previous = candidates.get(key)
-            if previous is None or (bool(paper["pdf_url"]), bool(doi)) > (
-                bool(previous["pdf_url"]), bool(previous["doi"])
-            ):
-                candidates[key] = paper
-    note = ""
-    if len(failed) == len(queries):
-        note = "OpenAlex 文献检索未完成，本轮没有可用于对照的论文。"
-        if rewrite is None and not timed_out:
-            raise RuntimeError(note)
-    ordered = sorted(candidates.values(), key=lambda paper: ranks[paper["id"]]) if reviewed or state.get("interleave_results") else list(candidates.values())
-    result = {"candidates": ordered, "failed_queries": failed, "search_timed_out": timed_out}
-    return {**result, "search_note": note} if rewrite is not None else result
+        batches.append(papers)
+        timed_out = time.monotonic() >= deadline
+        if not papers and (timed_out or any(row["status"] == "error" for row in sources)):
+            failed.append(query)
+        if timed_out:
+            failed.extend(queries[index + 1:])
+            break
+    note = "文献检索未完成，本轮没有可用于对照的论文。" if len(failed) == len(queries) else ""
+    if reviewed or state.get("interleave_results"):
+        papers = (paper for rank in range(max(map(len, batches), default=0)) for batch in batches for paper in batch[rank:rank+1])
+    else:
+        papers = (paper for batch in batches for paper in batch)
+    candidates = []
+    merge_papers(candidates, papers)
+    return {"candidates": candidates, "failed_queries": failed, "search_timed_out": timed_out,
+            "search_attempts": attempts, "search_note": note}
 
 
 def search_with_rewrite(state, context, node, command):
@@ -260,6 +457,22 @@ def selected_papers(state, limit=None):
     if limit is None:
         limit = download_setting(state, "max_papers", 30, "最多下载篇数")
     return [papers[paper_id] for paper_id in selected if paper_id in papers][:limit]
+
+
+def search_summary(attempts):
+    labels = {"ok": "候选", "empty": "无符合条件的结果", "error": "请求失败"}
+    lines = []
+    for attempt in attempts:
+        for record in (attempt, attempt.get("retry")):
+            if record and record["sources"]:
+                sources = "、".join(
+                    f"{entry['source']} {entry['count']} 篇" if entry["status"] == "ok"
+                    else f"{entry['source']} {labels[entry['status']]}"
+                    + (f"（{entry['reason']}）" if entry.get("reason") else "")
+                    for entry in record["sources"])
+                query = re.sub(r"([\\\[\]\x60*_<>&])", r"\\\1", record["query"])
+                lines.append(f"- 检索「{query}」· {sources}")
+    return lines
 
 
 def check_pdf_url(url):
@@ -310,19 +523,25 @@ def download_pdf(url, deadline=None):
         target.unlink(missing_ok=True)
 
 
-def public_pdf_locations(paper_id, deadline):
-    if not re.fullmatch(r"W[0-9]+", paper_id):
+def public_pdf_locations(identifier, deadline):
+    doi = normalized_doi(identifier)
+    if not doi and not re.fullmatch(r"W[0-9]+", identifier):
         return []
     remaining = min(6, deadline - time.monotonic())
     if remaining <= 0:
         return []
     params = {"select": "best_oa_location,locations"}
+    if doi:
+        params["select"] += ",doi"
     if os.environ.get("OPENALEX_API_KEY"):
         params["api_key"] = os.environ["OPENALEX_API_KEY"]
-    request = Request(f"https://api.openalex.org/works/{paper_id}?{urlencode(params)}")
+    work_id = "https://doi.org/" + quote(doi, safe="/") if doi else identifier
+    request = Request(f"https://api.openalex.org/works/{work_id}?{urlencode(params)}")
     try:
         with urlopen(request, timeout=remaining) as response:
             work = json.loads(response.read(2_000_000))
+        if doi and normalized_doi(work.get("doi") or "") != doi:
+            return []
         return [location["pdf_url"] for location in [work.get("best_oa_location"), *work.get("locations", [])]
                 if isinstance(location, dict) and location.get("is_oa") and isinstance(location.get("pdf_url"), str)]
     except (OSError, ValueError, TypeError, AttributeError):
@@ -373,7 +592,9 @@ def pmc_archive_pdf(doi, deadline):
 def download_open_pdf(paper, deadline, inspect_pdf):
     failures, tried = [], set()
     initial = paper.get("pdf_url")
-    for sources in (lambda: [initial], lambda: public_pdf_locations(paper["id"], deadline)):
+    doi = normalized_doi(paper.get("doi") or "")
+    identifier = paper.get("openalex_id") or (paper["id"] if paper["id"].startswith("W") else doi)
+    for sources in (lambda: [initial], lambda: public_pdf_locations(identifier, deadline)):
         for url in dict.fromkeys(filter(None, sources())):
             if url in tried or len(tried) >= 4 or time.monotonic() >= deadline:
                 continue
@@ -384,7 +605,6 @@ def download_open_pdf(paper, deadline, inspect_pdf):
                 return content, url
             except ValueError as error:
                 failures.append(str(error))
-    doi = normalized_doi(paper.get("doi") or "")
     if doi and time.monotonic() < deadline:
         try:
             archive = pmc_archive_pdf(doi, min(deadline, time.monotonic() + 12))
@@ -609,11 +829,13 @@ def zotero_item(paper, collection):
         author_fields = {"firstName": first, "lastName": last} if separator else {"name": author}
         creators.append({"creatorType": "author", **author_fields})
     is_preprint = paper["doi"].startswith("10.48550/arxiv.")
+    openalex_id = paper.get("openalex_id") or paper["id"]
     return {
         "itemType": "preprint" if is_preprint else "journalArticle",
         "title": paper["title"], "creators": creators, "DOI": paper["doi"],
         "date": paper["date"], "abstractNote": paper["abstract"], "url": source_url(paper),
-        "extra": f"OpenAlex: {paper['id']}", "collections": [collection],
+        "extra": f"OpenAlex: {openalex_id}" if openalex_id.startswith("W") else f"Autoloop: {paper['id']}",
+        "collections": [collection],
         **({"repository": "arXiv"} if is_preprint else {}),
     }
 
@@ -626,7 +848,8 @@ def match_record(paper, records):
             if paper["doi"] == doi:
                 return record["key"]
         elif (
-            "OpenAlex: " + paper["id"] in (data.get("extra") or "").splitlines()
+            "OpenAlex: " + (paper.get("openalex_id") or paper["id"]) in (data.get("extra") or "").splitlines()
+            or "Autoloop: " + paper["id"] in (data.get("extra") or "").splitlines()
             or paper_identity(paper["title"]) == paper_identity(data.get("title") or "")
         ):
             return record["key"]
@@ -644,9 +867,7 @@ def import_paper(zotero, collection, paper, records):
     if ready:
         existing = next((child for child in ready if child["data"].get("title") == "全文 PDF"), ready[0])
         return "已有", existing["key"]
-    if not paper["pdf_url"]:
-        return "缺少开放 PDF", None
-    content = download_pdf(paper["pdf_url"])
+    content, _ = download_open_pdf(paper, time.monotonic() + 45, lambda _: None)
     if not parent:
         parent = zotero.create("items", zotero_item(paper, collection))
     attachment = zotero.pdf_attachment(parent, "全文 PDF", "全文.pdf", content, attachments)
@@ -662,6 +883,7 @@ def save(state):
         prefix.append(f"搜索达到 {minutes} 分钟时限，共保留 {len(state['candidates'])} 篇候选。")
     if failures:
         prefix.append(f"有 {len(failures)} 组检索未完成。")
+    prefix.extend(search_summary(state.get("search_attempts", [])))
     if prefix:
         prefix.append("")
     if not papers:

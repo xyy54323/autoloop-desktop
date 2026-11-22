@@ -139,7 +139,7 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
         key = paper["id"]
         doi = tool["normalized_doi"](paper.get("doi") or "")
         title = (tool["paper_identity"](paper["title"]), tool["paper_identity"]((paper.get("authors") or [""])[0]))
-        if key in seen_ids or doi and doi in seen_dois or title in seen_titles or not re.fullmatch(r"W[0-9]+", key):
+        if key in seen_ids or doi and doi in seen_dois or title in seen_titles or not tool["valid_paper_id"](key):
             return
         if not tool["in_publication_range"](paper.get("date"), window):
             lines.append(f"- 发表日期不在本轮范围内 · {markdown_text(paper['title'])}")
@@ -212,16 +212,21 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
             source = workspace_pdf(seed["path"], context, default_workspace)
             archive = source.parents[2]
             if (archive.parent != folder.parent or archive == folder or source.name != "原文.pdf"
-                    or source.parent.parent.name != "论文" or not re.fullmatch(r"W[0-9]+", source.parent.name)):
+                    or source.parent.parent.name != "论文" or not tool["valid_paper_id"](source.parent.name)):
                 raise ValueError("复用原文须来自当前工作区的旧文献研究归档")
             info = paper_metadata(source, archive)
             if not info["title"] or info["title"] == source.stem:
                 raise ValueError("复用原文缺少文献信息")
             if info.get("date") and info["date"] != seed["date"]:
                 raise ValueError("复用原文的发表日期与归档不一致")
-            if reviewed and source.parent.name not in matches:
+            doi = tool["normalized_doi"](info["doi"])
+            current = next((paper for paper in papers if paper["id"] == source.parent.name
+                            or (doi and paper["doi"] == doi)), {})
+            key = current.get("id", source.parent.name)
+            if reviewed and key not in matches:
                 raise ValueError("复用原文未通过本轮批准范围的相关性筛选")
-            save({**info, "id": source.parent.name, "date": seed["date"]}, local=source)
+            save({**current, **info, "id": key, "date": seed["date"],
+                  "source": info.get("source", "")}, local=source)
         except (KeyError, TypeError, IndexError, OSError, ValueError, RuntimeError) as error:
             lines.append("- 未复用一篇原文 · " + (str(error) if type(error) is ValueError else "输入路径或日期无效"))
     collect(papers)
@@ -237,6 +242,7 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
         lines.append("部分检索未完成。")
         if reviewed:
             lines.extend("- 未完成检索 · " + markdown_text(query) for query in state["failed_queries"])
+    lines.extend(tool["search_summary"](state.get("search_attempts", [])))
     shortfall = goal - len(refs)
     title = f"目标 {goal} 篇，已保存 {len(refs)} 篇有效原文。" + (f"未达标，缺 {shortfall} 篇。" if shortfall else "已达标。")
     return {"downloaded_refs": refs, "publication_range": window,

@@ -432,7 +432,7 @@ def prior_art_documents(papers, common, python, run_directory):
                 continue
             if parsed:
                 documents[paper["id"]] = {
-                    "id": paper["id"], "title": paper["title"], "doi": paper["doi"],
+                    "id": paper["id"], "title": paper["title"], "doi": paper["doi"], "link": common["source_url"](paper),
                     "pages": [{"page": page["page"], "text": page["text"][:2200]} for page in parsed[:20]],
                 }
     return documents
@@ -453,7 +453,8 @@ def verified_comparisons(raw, documents):
         if (len(quote) >= 12 and difference and normalized_quote(quote) in normalized_quote(excerpt)
                 and checked.get(key, {}).get("comparison") != "equivalent"):
             checked[key] = {"id": key, "title": document["title"], "doi": document["doi"],
-                            "page": page, "quote": quote, "comparison": verdict, "difference": difference}
+                            "page": page, "quote": quote, "comparison": verdict, "difference": difference,
+                            **({"link": document["link"]} if document.get("link") else {})}
     return list(checked.values())
 
 
@@ -488,20 +489,26 @@ def verify_idea(idea, state, context, agent, prompt, common, command, python):
     try:
         result = common["search"](search_state, command)
         outcome["search_hits"] = len(result["candidates"])
-        ranked = [paper for paper in result["candidates"] if re.fullmatch(r"W[0-9]+", paper["id"])][:6]
+        attempts = result.get("search_attempts", [])
+        incomplete = result.get("failed_queries") or result.get("search_timed_out") or any(
+            source["status"] == "error" for attempt in attempts for source in attempt["sources"])
+        outcome["verification_search_summary"] = common["search_summary"](attempts)
+        ranked = [paper for paper in result["candidates"] if common["valid_paper_id"](paper["id"])][:6]
         documents = prior_art_documents(ranked, common, python, context.request["runDirectory"])
         if not documents:
-            return {**outcome, "verification_note": "未取得可引用的相近研究原文。"}
+            note = "部分检索来源未返回有效响应，且未取得可引用的相近研究原文。" if incomplete else "未取得可引用的相近研究原文。"
+            return {**outcome, "verification_note": note}
         update = context.agent(agent, prompt, "paper_draft", {"innovation": idea, "public_papers": list(documents.values())},
                                ["innovation", "public_papers"], cwd=context.request["runDirectory"], timeout=2)
         checked = verified_comparisons(decoded_object(update["paper_draft"]).get("checks"), documents)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
         return {**outcome, "verification_note": "检索或全文比对未完成。"}
-    status, note = "待核查", "项目基线、检索覆盖或可核对的全文差异证据不足。"
+    status = "待核查"
+    note = "部分检索来源未返回有效响应，检索覆盖不足。" if incomplete else "项目基线、检索覆盖或可核对的全文差异证据不足。"
     if any(row["comparison"] == "equivalent" for row in checked):
         status, note = "已有等价方案", ""
     elif ((idea.get("project_source") or (plan or {}).get("mode") == "仅按研究方向")
-          and len(terms) >= 2 and not result.get("failed_queries") and not result.get("search_timed_out")
+          and len(terms) >= 2 and not incomplete
           and len(checked) >= 2 and len(checked) == len(documents) and ranked[0]["id"] in documents):
         status, note = "在本次检索范围内未发现等价方案", ""
     return {**outcome, "status": status, "verification_note": note, "prior_art": checked, "fulltexts_checked": len(checked)}
@@ -534,6 +541,15 @@ def literature_citation(paper, page=None, label=None):
     return f"[{label}]({link})" + (f"（PDF 第 {page} 页）" if page else "")
 
 
+def prior_art_citation(work):
+    link = work.get("link")
+    if not link and re.fullmatch(r"W[0-9]+", work["id"]):
+        link = "https://openalex.org/" + work["id"]
+    if not link and not work.get("doi"):
+        return f"{literature_text(work['title'])}（PDF 第 {work['page']} 页）"
+    return literature_citation({**work, "link": link}, work["page"])
+
+
 def file_reference(source):
     return f"{literature_text(source['path'])} 第 {source['line']} 行"
 
@@ -552,9 +568,10 @@ def novelty_report(ideas):
         if "search_hits" in idea:
             lines.append(f"  - 核查范围 · {len(idea['verification_queries'])} 条检索式，"
                          f"{idea['search_hits']} 篇候选文献，{idea['fulltexts_checked']} 篇有可核对的全文引文。")
+        lines.extend("  " + row for row in idea.get("verification_search_summary", []))
         for work in idea.get("prior_art", []):
             comparison = "机制等价" if work["comparison"] == "equivalent" else "机制差异"
-            citation = literature_citation({**work, "link": "https://openalex.org/" + work["id"]}, work["page"])
+            citation = prior_art_citation(work)
             lines.append(f"  - {comparison} · {citation} · {literature_text(work['difference'])} "
                          f"· 原文「{literature_text(work['quote'])}」")
         if note := idea.get("verification_note"):
@@ -714,7 +731,8 @@ def report(state):
         if "search_hits" in idea:
             lines.append(f"- 核查范围：{idea['search_hits']} 篇候选，{idea['fulltexts_checked']} 篇全文有可核对的对照引文。")
         for work in idea.get("prior_art", []):
-            lines.append(f"- 全文对照：[{markdown_cell(work['title'])}](https://openalex.org/{work['id']})，PDF 第 {work['page']} 页。{work['difference']} 原文：{work['quote']}")
+            lines.append(f"- 全文对照：{prior_art_citation(work)}。{work['difference']} 原文：{work['quote']}")
+        lines.extend(idea.get("verification_search_summary", []))
         if idea.get("verification_note"):
             lines.append(f"- 待核查原因：{idea['verification_note']}")
     return {"output": "\n".join(lines)}
