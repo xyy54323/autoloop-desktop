@@ -1923,8 +1923,8 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator("#flow-issues").waitFor({ state: "hidden" });
   console.log("PASS published module mismatch warning and repairing a removed output mapping");
 
-  const addFolder = (name, parentId = "") => page.evaluate(async ({ name, parentId }) => {
-    const result = await window.desk.call("organizeWorkflows", { action: "create", group: "module", name, parentId });
+  const addFolder = (name, parentId = "module") => page.evaluate(async ({ name, parentId }) => {
+    const result = await window.desk.call("organizeWorkflows", { action: "create", name, parentId });
     return result.workflowFolders.find(folder => folder.name === name && folder.parentId === parentId).id;
   }, { name, parentId });
   const papers = await addFolder("论文");
@@ -1935,12 +1935,12 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   const sidebarScroll = page.locator(".sidebar-list-region");
   const folderButton = id => page.locator(`[data-folder-toggle="${id}"]`);
   const moduleButton = page.locator(`[data-flow="${moduleParent.id}"]`);
-  const dragTo = async (source, target) => {
+  const dragTo = async (source, target, offset = .5) => {
     const from = await source.boundingBox(), to = await target.boundingBox();
     assert(from && to);
     await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
     await page.mouse.down();
-    await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 8 });
+    await page.mouse.move(to.x + to.width / 2, to.y + to.height * offset, { steps: 8 });
   };
   await moduleButton.waitFor();
   await sidebarScroll.evaluate(element => { element.scrollTop = element.scrollHeight; });
@@ -1971,9 +1971,11 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator(`[data-drop-folder="${archive}"] + .workflow-folder-items [data-flow="${moduleParent.id}"]`).waitFor();
   await sidebarScroll.evaluate(element => { element.scrollTop = element.scrollHeight; });
   await dragTo(folderButton(papers), folderButton("module"));
-  await page.locator('[data-drop-group="module"][data-drop-folder=""].folder-drop-target').waitFor();
+  await page.locator('[data-drop-folder="module"].folder-drop-target').waitFor();
   await page.mouse.up();
-  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflowFolders.find(item => item.id === id).parentId === "", papers);
+  const folderParentIs = (id, parentId) => waitForAsync(async ({ id, parentId }) =>
+    (await window.desk.call("getPlatform")).workflowFolders.find(item => item.id === id).parentId === parentId, { id, parentId });
+  await folderParentIs(papers, "module");
 
   const scrollBefore = await sidebarScroll.evaluate(element => {
     element.scrollTop = element.scrollHeight;
@@ -1992,7 +1994,46 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.mouse.up();
   await dragPreview.waitFor({ state: "detached" });
   assert.equal(await sidebarScroll.evaluate(element => element.classList.contains("workflow-dragging")), false);
-  console.log("PASS workflow and folder drag with hover expansion, root drops, edge scrolling and cancellation");
+
+  const rootHeading = page.locator("[data-workflow-root]");
+  await folderButton(papers).scrollIntoViewIfNeeded();
+  await dragTo(folderButton(papers), rootHeading);
+  await rootHeading.and(page.locator(".folder-drop-target")).waitFor();
+  await page.mouse.up();
+  await folderParentIs(papers, "");
+
+  const moduleFolder = folderButton("module");
+  const basicFolder = folderButton("basic");
+  await sidebarScroll.evaluate(element => { element.scrollTop = 0; });
+  if (await basicFolder.getAttribute("aria-expanded") === "true") await basicFolder.click();
+  await moduleFolder.hover();
+  await page.locator('[data-folder-menu="module"]').click();
+  await page.getByRole("menuitem", { name: "重命名文件夹" }).click();
+  const renameFolder = page.getByRole("dialog", { name: "重命名文件夹" });
+  await renameFolder.locator("#organize-value").fill("论文工具");
+  await renameFolder.getByRole("button", { name: "保存" }).click();
+  await folderButton("module").getByText("论文工具").waitFor();
+  await dragTo(moduleFolder, basicFolder, .12);
+  await page.locator('[data-drop-folder="basic"].library-drop-before').waitFor();
+  await page.mouse.up();
+  const rootRows = page.locator('#item-list > .workflow-library-folder > [data-drop-folder], #item-list > [data-flow-row]');
+  const rootOrder = () => rootRows.evaluateAll(rows => rows.map(row => row.dataset.dropFolder || row.dataset.flowRow));
+  await page.waitForFunction(() => document.querySelector("#item-list > .workflow-library-folder > [data-drop-folder]")?.dataset.dropFolder === "module");
+
+  await moduleButton.scrollIntoViewIfNeeded();
+  await folderButton(papers).scrollIntoViewIfNeeded();
+  await dragTo(moduleButton, folderButton(papers), .12);
+  await page.locator(`[data-drop-folder="${papers}"].library-drop-before`).waitFor();
+  await page.mouse.up();
+  await page.locator(`#item-list > [data-flow-row="${moduleParent.id}"]`).waitFor();
+  const reordered = await rootOrder();
+  assert.equal(reordered.indexOf(moduleParent.id) + 1, reordered.indexOf(papers));
+  await page.reload();
+  await page.locator('[data-view="workflows"]').click();
+  await folderButton("module").getByText("论文工具").waitFor();
+  assert.deepEqual(await rootOrder(), reordered);
+  if (await basicFolder.getAttribute("aria-expanded") === "false") await basicFolder.click();
+  console.log("PASS workflow library rename, mixed sibling order, root and folder drops, cycle prevention, scrolling and reload");
 
   const routeFlow = createWorkflow("", "code");
   routeFlow.name = "论文分支排版验收";

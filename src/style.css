@@ -278,6 +278,7 @@ nav {
   letter-spacing: 0;
   color: #66717d;
 }
+#add-workflow-folder { margin-left: auto; }
 .icon-button {
   width: 30px;
   height: 30px;
@@ -1387,6 +1388,7 @@ main {
 .workflow-folder-row .list-item[aria-expanded="true"] > svg:first-child { transform: rotate(90deg); }
 .workflow-folder-row:is(:hover, :focus-within) .sidebar-more { opacity: 1; }
 .workflow-folder-items { margin-left: 10px; }
+.sidebar-flow-row[data-parent-folder] { margin-bottom: 0; }
 [data-workflow-drag] { cursor: grab; user-select: none; }
 .workflow-dragging, .workflow-dragging .list-item { cursor: grabbing; }
 .workflow-drag-preview {
@@ -1407,12 +1409,14 @@ main {
   pointer-events: none;
 }
 .workflow-drag-preview svg { flex: none; width: 16px; height: 16px; }
-.workflow-folder-row.folder-drop-target {
+:is(.workflow-folder-row, .list-heading).folder-drop-target {
   background: #e3eee7;
   box-shadow: inset 0 0 0 1px #6f8e7b;
   border-radius: 4px;
 }
 .folder-drop-target .list-item { background: transparent; }
+.library-drop-before { box-shadow: inset 0 2px #4e765c; }
+.library-drop-after { box-shadow: inset 0 -2px #4e765c; }
 .app-confirm .form-field:has(#organize-value) { margin: 14px 0; }
 .module-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .sidebar-rename { display: flex; flex: 1; min-width: 0; padding: 3px 7px; }

@@ -18,7 +18,7 @@ import { followupSource, followupType } from "../shared/task-identity.mjs";
 import { followupFile, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
-import { workflowGroup } from "../shared/workflow-library.mjs";
+import { workflowGroup, workflowLibraryChildren } from "../shared/workflow-library.mjs";
 import { workflowFailure } from "../shared/workflow-retry.mjs";
 import { translationWorkflow } from "../scripts/paper-translate/install.mjs";
 import { paperProcessingWorkflow } from "../scripts/paper-processing/install.mjs";
@@ -173,35 +173,57 @@ console.log(JSON.stringify({type:'final',text:'测试处理结果',reason:{kind:
   };
   return { home, workflow, agent, settings, save, options, events, invoke };
 }
-test("moving workflow folders preserves descendants and rejects invalid destinations", async t => {
+test("migrating and moving the workflow library preserves placement and references", async t => {
   const f = await fixture(t);
   const desk = new DeskService({ home: f.home });
+  const papers = { id: "legacy-papers", name: "论文", group: "basic", parentId: "" };
+  const child = { id: "legacy-originals", name: "原文", group: "basic", parentId: papers.id };
+  f.settings.workflowFolders = [papers, child];
+  f.settings.workflows[0].folderId = child.id;
+  const module = createWorkflow("", "code");
+  module.nodes[0] = { ...module.nodes[0], type: "module", moduleId: f.workflow.id };
+  f.settings.workflows.push({ id: module.id, draft: module });
+  await f.save();
+
+  const listing = (data, parentId) => workflowLibraryChildren(data, parentId).map(({ item }) => item.id);
+  const migrated = await desk.platform.read();
+  assert.deepEqual(listing(migrated, ""), ["basic", "module"]);
+  assert.deepEqual(listing(migrated, "basic"), [papers.id]);
+  assert.deepEqual(listing(migrated, "module"), [module.id]);
+  assert.deepEqual(listing(migrated, child.id), [f.workflow.id]);
+  assert.equal(JSON.parse(await readFile(desk.platform.file, "utf8")).workflowLibraryVersion, undefined);
   const organize = input => desk.organizeWorkflows(input);
-  const create = async (name, group = "basic", parentId = "") => {
-    const { workflowFolders } = await organize({ action: "create", name, group, parentId });
-    return workflowFolders.find(item => item.name === name && item.group === group && item.parentId === parentId);
+  const create = async (name, parentId = "") => {
+    const { workflowFolders } = await organize({ action: "create", name, parentId });
+    return workflowFolders.find(item => item.name === name && item.parentId === parentId);
   };
-  const papers = await create("论文");
-  const child = await create("原文", "basic", papers.id);
-  const archive = await create("归档");
-  const modules = await create("模块目录", "module");
-  await organize({ action: "move", id: f.workflow.id, folderId: child.id });
+  const archive = await create("归档", "module");
+  await organize({ action: "rename", id: "module", name: "论文工具" });
   const move = (id, parentId) => organize({ action: "move-folder", id, parentId });
   const revision = (await desk.platform.read()).revision;
   await assert.rejects(move(papers.id, papers.id), /不能移入自己/);
   await assert.rejects(move(papers.id, child.id), /不能移入自己/);
-  await assert.rejects(move(papers.id, modules.id), /当前分类/);
-  await assert.rejects(move(papers.id, "missing"), /当前分类/);
+  await assert.rejects(move(papers.id, "missing"), /目标文件夹不存在/);
+  await assert.rejects(organize({ action: "move-folder", id: papers.id, parentId: "", anchor: { kind: "folder", id: archive.id }, placement: "before" }), /排序位置已变更/);
   assert.equal((await desk.platform.read()).revision, revision);
 
   const moved = await move(papers.id, archive.id);
   assert.equal(moved.workflowFolders.find(item => item.id === papers.id).parentId, archive.id);
   assert.equal(moved.workflowFolders.find(item => item.id === child.id).parentId, papers.id);
   assert.equal(moved.workflows[0].folderId, child.id);
+  assert.deepEqual(moved.workflows[0].published, migrated.workflows[0].published);
+  assert.equal(moved.workflows[1].draft.nodes[0].moduleId, f.workflow.id);
   const restored = await move(papers.id, "");
   assert.equal(restored.workflowFolders.find(item => item.id === papers.id).parentId, "");
-  await create("论文", "basic", archive.id);
+  await create("论文", archive.id);
   await assert.rejects(move(papers.id, archive.id), /同名文件夹/);
+  await organize({ action: "move-folder", id: "module", parentId: "", anchor: { kind: "folder", id: "basic" }, placement: "before" });
+  await organize({ action: "move", id: module.id, folderId: "", anchor: { kind: "folder", id: "basic" }, placement: "after" });
+  const saved = await desk.saveWorkflow({ workflow: { ...module, nodes: f.workflow.nodes } });
+  assert.deepEqual(listing(saved, ""), ["module", "basic", module.id, papers.id]);
+  const reopened = await new DeskService({ home: f.home }).platform.read();
+  assert.deepEqual(listing(reopened, ""), listing(saved, ""));
+  assert.equal(reopened.workflowFolders.find(item => item.id === "module").name, "论文工具");
 });
 
 test("new module runs sync automatically while approval and retry keep their execution snapshot", { skip: !runtimeAvailable }, async t => {
@@ -229,7 +251,7 @@ test("new module runs sync automatically while approval and retry keep their exe
   const first = (await desk.platform.saveWorkflow({ workflow: source, publish: true })).workflows.find(item => item.id === source.id).published;
   const second = (await desk.platform.saveWorkflow({ workflow: review, publish: true })).workflows.find(item => item.id === review.id).published;
   const grouped = await desk.organizeWorkflows({ action: "create", group: "basic", name: "论文" });
-  const folder = grouped.workflowFolders[0];
+  const folder = grouped.workflowFolders.find(item => item.name === "论文" && item.parentId === "basic");
   await desk.organizeWorkflows({ action: "move", id: source.id, folderId: folder.id });
   await assert.rejects(desk.organizeWorkflows({ action: "delete", id: folder.id }), /移出/);
   const parent = f.workflow;
@@ -460,6 +482,9 @@ class Zotero:
   assert.equal(entry.enabled, true);
   assert.deepEqual(entry.errors, []);
   assert((await installPaperResearch(desk)).existing);
+  await desk.organizeWorkflows({ action: "move", id: entry.id, folderId: "" });
+  assert((await installPaperResearch(desk, { pdfTools })).existing);
+  assert.equal((await desk.platform.read()).workflows.find(w => w.id === entry.id).folderId, "");
   for (const [session, topic, project, workspace] of [
     ["topic", "开放研究问题", "papers", analysis.cwd], ["workspace", "", "papers", projectDir],
     ["empty", "研究问题", "empty", projectDir], ["no-input", "", "", analysis.cwd],

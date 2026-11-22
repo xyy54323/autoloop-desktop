@@ -175,7 +175,7 @@ export async function installPaperAnalysis(desk = new DeskService({ home: proces
     ]);
     const workflow = paperAnalysisWorkflow({ agentId: agent.id, script, zotero, translation, pdfPython, defaultCwd });
     settings = await desk.saveWorkflow({ revision: settings.revision, workflow, publish: true });
-    const folder = settings.workflowFolders?.find(item => item.name === "论文" && item.group === "basic" && !item.parentId);
+    const folder = settings.workflowFolders.find(item => item.name === "论文" && item.parentId === "basic");
     if (folder) settings = await desk.organizeWorkflows({ revision: settings.revision, action: "move", id: workflowId, folderId: folder.id });
   } else settings = await upgradePublishedAnalysis(desk, settings);
   const processingUpdated = await publishPaperProcessingReferences(desk, settings);

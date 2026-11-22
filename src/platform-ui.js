@@ -13,7 +13,7 @@ import { resetWorkflowLineShape, routeWorkflowEdges, workflowEdgeLabel, workflow
 import { beginLineAdjustment, lineHit, moveWorkflowLine, moveWorkflowSegment, restoreWorkflowPolyline, workflowEndpointHit } from "../shared/workflow-edge-edit.mjs";
 import { planWorkflowLayout, workflowBounds, workflowFitZoom } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
-import { workflowFolderMoveError, workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
+import { workflowFolderPath, workflowLibraryChildren, workflowLibraryItem, workflowLibraryMoveError } from "../shared/workflow-library.mjs";
 import { moduleFields, resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { confirmAction } from "./dialog.js";
@@ -230,22 +230,25 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     await selectWorkflow(created.id);
   }
   function workflowTree(query) {
-    const folders = data?.workflowFolders || [];
-    const items = data?.workflows || [];
-    function branch(group, id, label, parentId) {
-      const contents = folders.filter(folder => folder.group === group && folder.parentId === parentId)
-        .map(folder => branch(group, folder.id, folder.name, folder.id)).join("") +
-        items.filter(item => workflowGroup(item.draft) === group && (item.folderId || "") === parentId)
-          .filter(item => [item.draft.name, workflowGroups[group], workflowFolderPath(folders, item.folderId)].some(name => name.toLowerCase().includes(query)))
-          .map(item => `<div class="sidebar-flow-row ${selectedId === item.id ? "selected" : ""}" data-flow-row="${e(item.id)}"><button class="list-item ${selectedId === item.id ? "selected" : ""}" data-flow="${e(item.id)}" data-workflow-drag="workflow">${icon("workflow")}<span class="item-title">${e(item.draft.name)}</span></button><button class="sidebar-more" data-flow-menu="${e(item.id)}" aria-label="${e(item.draft.name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" ${workflowActionBusy || deleting ? "disabled" : ""}>⋯</button></div>`).join("");
-      if (query && !contents && !label.toLowerCase().includes(query)) return "";
-      const expand = Boolean(query) || !closedFolders.has(id);
-      return `<section class="workflow-library-folder">
-        <div class="workflow-folder-row" data-drop-folder="${e(parentId)}" data-drop-group="${e(group)}"><button class="list-item" data-folder-toggle="${e(id)}" ${parentId ? 'data-workflow-drag="folder"' : ""} aria-expanded="${expand}">${icon("chevron")}${icon("folder")}<span class="item-title">${e(label)}</span></button><button class="sidebar-more" data-folder-menu="${e(id)}" aria-label="${e(label)}的文件夹操作" aria-haspopup="menu" aria-expanded="false">⋯</button></div>
-        <div class="workflow-folder-items" ${expand ? "" : "hidden"}>${contents}</div>
-      </section>`;
+    function branch(parentId) {
+      return workflowLibraryChildren(data, parentId).map(({ kind, item }) => {
+        if (kind === "workflow") {
+          const name = item.draft.name;
+          if (query && ![name, workflowFolderPath(data.workflowFolders, parentId)].some(text => text.toLowerCase().includes(query))) return "";
+          const picked = selectedId === item.id ? "selected" : "";
+          return `<div class="sidebar-flow-row ${picked}" data-parent-folder="${e(parentId)}" data-flow-row="${e(item.id)}"><button class="list-item ${picked}" data-flow="${e(item.id)}" data-workflow-drag="workflow">${icon("workflow")}<span class="item-title">${e(name)}</span></button><button class="sidebar-more" data-flow-menu="${e(item.id)}" aria-label="${e(name)}的更多操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" ${workflowActionBusy || deleting ? "disabled" : ""}>⋯</button></div>`;
+        }
+        const { id, name } = item;
+        const contents = branch(id);
+        if (query && !contents && !name.toLowerCase().includes(query)) return "";
+        const expand = Boolean(query) || !closedFolders.has(id);
+        return `<section class="workflow-library-folder">
+          <div class="workflow-folder-row" data-parent-folder="${e(parentId)}" data-drop-folder="${e(id)}"><button class="list-item" data-folder-toggle="${e(id)}" data-workflow-drag="folder" aria-expanded="${expand}">${icon("chevron")}${icon("folder")}<span class="item-title">${e(name)}</span></button><button class="sidebar-more" data-folder-menu="${e(id)}" aria-label="${e(name)}的文件夹操作" aria-haspopup="menu" aria-expanded="false">⋯</button></div>
+          <div class="workflow-folder-items" ${expand ? "" : "hidden"}>${contents}</div>
+        </section>`;
+      }).join("");
     }
-    return Object.entries(workflowGroups).map(([group, label]) => branch(group, group, label, "")).join("") ||
+    return (data && branch("")) ||
       '<div class="list-placeholder">没有匹配项</div>';
   }
   async function organize(input) {
@@ -269,33 +272,31 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       dialog.showModal();
     });
   }
-  async function editFolder(action, group, folder) {
+  async function editFolder(action, folder) {
     const name = await folderForm(action === "rename" ? "重命名文件夹" : "新建文件夹", "文件夹名称",
       `<input id="organize-value" maxlength="60" value="${e(action === "rename" ? folder.name : "")}" required autofocus>`);
-    if (name !== null) await organize({ action, group, ...(action === "rename" ? { id: folder.id } : { parentId: folder?.id }), name });
+    if (name !== null) await organize({ action, ...(action === "rename" ? { id: folder.id } : { parentId: folder?.id || "" }), name });
   }
   function showFolderMenu(button) {
     const id = button.dataset.folderMenu;
     const folder = data?.workflowFolders?.find(item => item.id === id);
-    const group = folder?.group || id;
+    if (!folder) return;
     openContextMenu({ anchor: () => $("#item-list").querySelector(`[data-folder-menu="${CSS.escape(id)}"]`), label: "文件夹操作", items: [
-      { id: "create-folder", label: "新建文件夹", action: () => editFolder("create", group, folder) },
-      ...(folder ? [
-        { id: "rename-folder", label: "重命名文件夹", action: () => editFolder("rename", group, folder) },
-        { id: "delete-folder", label: "删除空文件夹", danger: true, action: () => organize({ action: "delete", id }) },
-      ] : []),
+      { id: "create-folder", label: "新建文件夹", action: () => editFolder("create", folder) },
+      { id: "rename-folder", label: "重命名文件夹", action: () => editFolder("rename", folder) },
+      { id: "delete-folder", label: "删除空文件夹", danger: true, action: () => organize({ action: "delete", id }) },
     ], onError: error => toast(error.message, true) });
   }
   async function moveWorkflow(item) {
-    const group = workflowGroup(item.draft);
     const folders = data.workflowFolders || [];
-    const options = folders.filter(folder => folder.group === group).map(folder => `<option value="${e(folder.id)}" ${item.folderId === folder.id ? "selected" : ""}>${e(workflowFolderPath(folders, folder.id))}</option>`).join("");
-    const folderId = await folderForm("移动工作流", "目标文件夹", `<select id="organize-value" autofocus><option value="">${workflowGroups[group]}</option>${options}</select>`);
+    const options = folders.map(folder => `<option value="${e(folder.id)}" ${item.folderId === folder.id ? "selected" : ""}>${e(workflowFolderPath(folders, folder.id))}</option>`).join("");
+    const folderId = await folderForm("移动工作流", "目标文件夹", `<select id="organize-value" autofocus><option value="">工作流列表根目录</option>${options}</select>`);
     if (folderId === null) return;
-    await moveLibraryItem({ kind: "workflow", id: item.id }, { group, folderId });
+    await moveLibraryItem({ kind: "workflow", id: item.id }, { folderId });
   }
-  async function moveLibraryItem({ kind, id }, { group, folderId }) {
-    await organize(kind === "folder" ? { action: "move-folder", id, parentId: folderId } : { action: "move", id, folderId });
+  async function moveLibraryItem({ kind, id }, { folderId, anchor, placement }) {
+    const change = kind === "folder" ? { action: "move-folder", id, parentId: folderId } : { action: "move", id, folderId };
+    await organize({ ...change, anchor, placement });
     const folders = data.workflowFolders || [];
     const visited = new Set();
     let folder = folders.find(entry => entry.id === folderId);
@@ -304,21 +305,16 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       closedFolders.delete(folder.id);
       folder = folders.find(entry => entry.id === folder.parentId);
     }
-    closedFolders.delete(group);
     refreshFolders();
   }
   function refreshFolders() {
     localStorage.setItem("autoloop.closed-workflow-folders", JSON.stringify([...closedFolders]));
     sidebar("workflows");
   }
-  function canMoveLibraryItem({ kind, id }, { group, folderId }) {
-    if (kind === "folder") {
-      const folders = data.workflowFolders || [];
-      const folder = folders.find(entry => entry.id === id);
-      return folder?.group === group && folder.parentId !== folderId && !workflowFolderMoveError(folders, folder, folderId);
-    }
-    const item = data.workflows.find(entry => entry.id === id);
-    return item && workflowGroup(item.draft) === group && (item.folderId || "") !== folderId;
+  function canMoveLibraryItem(source, target) {
+    const item = workflowLibraryItem(data, source);
+    return item && (target.anchor || (item.parentId ?? item.folderId) !== target.folderId) &&
+      !workflowLibraryMoveError(data, source, target);
   }
   function sidebar(view) {
     if (getView() !== view || !knownViews.includes(view)) return false;
@@ -330,7 +326,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if (view === "workflows") {
       const list = $("#item-list");
       if (sidebarRename && list.contains(sidebarRename.input)) return true;
-      const signature = JSON.stringify([selectedId, query, workflowActionBusy, deleting, [...closedFolders], data?.workflowFolders, (data?.workflows || []).map(item => [item.id, item.draft.name, item.folderId, workflowGroup(item.draft), isWorkflowEnabled(item)])]);
+      const signature = JSON.stringify([selectedId, query, workflowActionBusy, deleting, [...closedFolders], data?.workflowFolders, (data?.workflows || []).map(item => [item.id, item.draft.name, item.folderId, item.libraryOrder, isWorkflowEnabled(item)])]);
       if (signature === sidebarSignature && list.firstChild === sidebarNode) return true;
       list.innerHTML = workflowTree(query);
       sidebarSignature = signature; sidebarNode = list.firstChild;
@@ -1567,11 +1563,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     } catch { /* The connection banner is maintained by the main workspace poll. */ }
   }
   setInterval(poll, 1800);
+  $("#add-workflow-folder").onclick = () => { if (data) act(() => editFolder("create")); };
   bindWorkflowSidebarDrag($("#item-list"), {
     enabled: () => getView() === "workflows" && Boolean(data) && !loading && !deleting && !workflowActionBusy && !sidebarRename,
     canDrop: canMoveLibraryItem,
-    expand: ({ group, folderId }) => {
-      if (closedFolders.delete(folderId || group)) refreshFolders();
+    expand: ({ folderId, anchor }) => {
+      if (!anchor && closedFolders.delete(folderId)) refreshFolders();
     },
     drop: (source, target) => act(() => moveLibraryItem(source, target)),
   });

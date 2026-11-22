@@ -553,6 +553,7 @@ function renderConnection() {
 
 function renderSidebar() {
   const navView = view === "about" ? "settings" : view === "scheduler" ? "agents" : view;
+  $("#add-workflow-folder").hidden = view !== "workflows";
   const hideItems = ["overview", "settings", "connections", "tools"].includes(navView);
   $(".sidebar-list-region").hidden = hideItems;
   document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === navView));

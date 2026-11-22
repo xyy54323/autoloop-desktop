@@ -16,13 +16,14 @@ import { detectAgents, AGENT_CATALOG, inspectProgram } from "./external-agents.m
 import { agentStatus, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { validateWorkflow, generateWorkflowCode, withApprovalComments } from "../shared/workflows.mjs";
-import { workflowFolderMoveError, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
+import { migrateWorkflowLibrary, workflowGroup, workflowGroups, workflowLibraryChildren, workflowLibraryItem, workflowLibraryMoveError } from "../shared/workflow-library.mjs";
 import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { backupConfiguration } from "./config-backups.mjs";
 const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = value => createHash("sha256").update(value).digest("hex");
 const validId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(id);
+const nextLibraryOrder = (data, parentId) => (workflowLibraryChildren(data, parentId).at(-1)?.item.libraryOrder ?? -1) + 1;
 function moduleReferences(workflow) {
   if (!Array.isArray(workflow?.nodes)) return [];
   return new Set(workflow.nodes.filter(node => node.type === "module" && node.moduleId).map(node => node.moduleId));
@@ -51,7 +52,7 @@ export class Platform {
       });
       raw = JSON.stringify({ version: 1, agents, workflows: [], router: { mode: "ask", agentId: "", instruction: "根据用户任务选择最合适的已启用工作流，不修改工作流，不直接执行具体业务。" } });
     }
-    return { ...JSON.parse(raw), revision: digest(raw) };
+    return { ...migrateWorkflowLibrary(JSON.parse(raw)), revision: digest(raw) };
   }
   update(revision, change) {
     const operation = this.pending.then(async () => {
@@ -203,7 +204,9 @@ export class Platform {
       const published = ready ? publishVersion(resolved, previous?.published) : previous?.published || null;
       const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published, errors, updatedAt: new Date().toISOString() };
       if (!ready && previous?.moduleSyncErrors) entry.moduleSyncErrors = previous.moduleSyncErrors;
-      if (previous?.folderId && workflowGroup(previous.draft) === workflowGroup(workflow)) entry.folderId = previous.folderId;
+      const defaultFolder = workflowGroup(workflow);
+      entry.folderId = previous?.folderId ?? (data.workflowFolders.some(folder => folder.id === defaultFolder) ? defaultFolder : "");
+      entry.libraryOrder = previous?.libraryOrder ?? nextLibraryOrder(data, entry.folderId);
       if (index < 0) data.workflows.push(entry); else data.workflows[index] = entry;
       if (published !== previous?.published && published) await this.syncPublishedModules(data, before, entry.id);
     });
@@ -255,24 +258,25 @@ export class Platform {
   }
   organizeWorkflows(input) {
     return this.update(input.revision, data => {
-      const folders = data.workflowFolders ??= [];
-      if (input.action === "move") {
-        const entry = data.workflows.find(item => item.id === input.id);
-        if (!entry) throw new Error("工作流不存在，请刷新列表");
-        const folder = folders.find(item => item.id === input.folderId);
-        if (input.folderId && folder?.group !== workflowGroup(entry.draft)) throw new Error("请选择当前分类中的文件夹");
-        if (folder) entry.folderId = folder.id;
-        else delete entry.folderId;
+      const folders = data.workflowFolders;
+      if (input.action === "move" || input.action === "move-folder") {
+        const kind = input.action === "move-folder" ? "folder" : "workflow";
+        const source = { kind, id: input.id };
+        const parentKey = kind === "folder" ? "parentId" : "folderId";
+        const folderId = input[parentKey] || "";
+        const { anchor, placement } = input;
+        const error = workflowLibraryMoveError(data, source, { folderId, anchor, placement });
+        if (error) throw new Error(error);
+        const item = workflowLibraryItem(data, source);
+        if (!anchor && item[parentKey] === folderId) return;
+        const siblings = workflowLibraryChildren(data, folderId).map(({ item }) => item).filter(sibling => sibling !== item);
+        const index = anchor ? siblings.indexOf(workflowLibraryItem(data, anchor)) + (placement === "after" ? 1 : 0) : siblings.length;
+        siblings.splice(index, 0, item);
+        item[parentKey] = folderId;
+        siblings.forEach((sibling, order) => { sibling.libraryOrder = order; });
         return;
       }
       const folder = input.action !== "create" && folders.find(item => item.id === input.id);
-      if (input.action === "move-folder") {
-        const parentId = input.parentId || "";
-        const error = workflowFolderMoveError(folders, folder, parentId);
-        if (error) throw new Error(error);
-        folder.parentId = parentId;
-        return;
-      }
       if (input.action === "delete") {
         if (!folder) throw new Error("文件夹不存在");
         if (folders.some(item => item.parentId === folder.id) || data.workflows.some(item => item.folderId === folder.id))
@@ -284,14 +288,12 @@ export class Platform {
       if (!name || name.length > 60) throw new Error("文件夹名称需为 1–60 个字符");
       if (input.action === "rename" && !folder) throw new Error("文件夹不存在");
       if (!["create", "rename"].includes(input.action)) throw new Error("未知文件夹操作");
-      const parentId = folder ? folder.parentId : input.parentId || "";
-      const parent = folders.find(item => item.id === parentId);
-      const group = folder?.group ?? input.group;
-      if (!Object.hasOwn(workflowGroups, group) || (parentId && parent?.group !== group)) throw new Error("文件夹所在分类无效");
-      if (folders.some(item => item.id !== folder?.id && item.parentId === parentId && item.group === group && item.name.toLowerCase() === name.toLowerCase()))
+      const parentId = folder ? folder.parentId : input.parentId || (Object.hasOwn(workflowGroups, input.group) ? input.group : "");
+      if (parentId && !folders.some(item => item.id === parentId)) throw new Error("目标文件夹不存在，请刷新列表");
+      if (folders.some(item => item !== folder && item.parentId === parentId && item.name.toLowerCase() === name.toLowerCase()))
         throw new Error("此处已有同名文件夹");
       if (folder) folder.name = name;
-      else folders.push({ id: randomUUID(), name, group, parentId });
+      else folders.push({ id: randomUUID(), name, parentId, libraryOrder: nextLibraryOrder(data, parentId) });
     });
   }
   checkName(data, id, name) {

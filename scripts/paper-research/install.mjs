@@ -215,7 +215,7 @@ export async function installPaperResearch(desk, { pdfTools } = {}) {
       workflow = withPaperFiles(workflow, workspace, pdfTools || await installPaperExportTools(desk));
     settings = await updatePublished(desk, settings, entry, workflow);
   }
-  if (processing?.folderId && !entry.folderId) await desk.organizeWorkflows({
+  if (!existing && processing?.folderId) await desk.organizeWorkflows({
     revision: settings.revision, action: "move", id: workflowId, folderId: processing.folderId,
   });
   if (!pdfTools) await upgradeWorkspacePaperResearch(desk, await desk.platform.read(), workflowId);

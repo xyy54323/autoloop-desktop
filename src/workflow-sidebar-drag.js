@@ -1,18 +1,34 @@
 export function bindWorkflowSidebarDrag(list, { enabled, canDrop, expand, drop }) {
   const scroller = list.closest(".sidebar-list-region");
   const tools = scroller.querySelector(".sidebar-list-tools");
-  let gesture, targetRow, frame;
+  let gesture, feedback, frame;
   let suppressClick = false;
 
   function clearTarget() {
-    targetRow?.classList.remove("folder-drop-target");
-    targetRow = null;
+    feedback?.row.classList.remove(feedback.className);
+    feedback = null;
   }
 
   function targetAt(x, y) {
-    const row = document.elementFromPoint(x, y)?.closest("[data-drop-folder]");
+    const hit = document.elementFromPoint(x, y);
+    const root = hit?.closest("[data-workflow-root]");
+    if (root && tools.contains(root)) {
+      const target = { row: root, folderId: "", className: "folder-drop-target" };
+      return canDrop(gesture.source, target) ? target : null;
+    }
+    const row = hit?.closest("[data-parent-folder]");
     if (!row || !list.contains(row)) return null;
-    const target = { row, folderId: row.dataset.dropFolder, group: row.dataset.dropGroup };
+    const { parentFolder, dropFolder, flowRow } = row.dataset;
+    const box = row.getBoundingClientRect();
+    const offset = (y - box.top) / box.height;
+    const target = dropFolder && offset >= .25 && offset <= .75
+      ? { row, folderId: dropFolder, className: "folder-drop-target" }
+      : { folderId: parentFolder, anchor: { kind: dropFolder ? "folder" : "workflow", id: dropFolder || flowRow },
+          placement: offset < .5 ? "before" : "after" };
+    if (target.anchor) {
+      target.className = `library-drop-${target.placement}`;
+      target.row = dropFolder && target.placement === "after" ? row.closest(".workflow-library-folder") : row;
+    }
     return canDrop(gesture.source, target) ? target : null;
   }
 
@@ -61,15 +77,15 @@ export function bindWorkflowSidebarDrag(list, { enabled, canDrop, expand, drop }
     const { x, y } = gesture;
     scrollAt(x, y);
     const target = targetAt(x, y);
-    if ((target?.row || null) !== targetRow) {
+    if (target?.row !== feedback?.row || target?.className !== feedback?.className) {
       clearTarget();
       if (target) {
-        targetRow = target.row;
-        targetRow.classList.add("folder-drop-target");
+        feedback = target;
+        feedback.row.classList.add(feedback.className);
         gesture.expandAt = now + 500;
       }
     }
-    if (target && now >= gesture.expandAt) {
+    if (target?.folderId && !target.anchor && now >= gesture.expandAt) {
       gesture.expandAt = Infinity;
       expand(target);
     }
