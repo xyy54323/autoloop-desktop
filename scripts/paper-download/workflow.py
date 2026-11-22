@@ -148,7 +148,11 @@ def search(state, command, rewrite=None):
     def fetch(query, limit, remaining):
         return dated_openalex_papers(query, limit, remaining, window) if window else openalex_papers(command, query, limit, remaining)
     try:
-        queries = query_strings(state["queries"])
+        reviewed = state.get("reviewed_search")
+        if reviewed:
+            queries = list(dict.fromkeys(row["query"] for row in reviewed["queries"]))
+        else:
+            queries = query_strings(state["queries"])
     except ValueError:
         if rewrite is None:
             raise
@@ -174,7 +178,7 @@ def search(state, command, rewrite=None):
             try:
                 papers = fetch(query, max_papers, remaining)
             except QueryRejected as error:
-                if rewrite is None:
+                if rewrite is None or reviewed:
                     raise
                 revised = rewrite(query, str(error), deadline - time.monotonic())
                 if not revised or revised == query:
@@ -218,7 +222,7 @@ def search(state, command, rewrite=None):
         note = "OpenAlex 文献检索未完成，本轮没有可用于对照的论文。"
         if rewrite is None and not timed_out:
             raise RuntimeError(note)
-    ordered = sorted(candidates.values(), key=lambda paper: ranks[paper["id"]]) if state.get("interleave_results") else list(candidates.values())
+    ordered = sorted(candidates.values(), key=lambda paper: ranks[paper["id"]]) if reviewed or state.get("interleave_results") else list(candidates.values())
     result = {"candidates": ordered, "failed_queries": failed, "search_timed_out": timed_out}
     return {**result, "search_note": note} if rewrite is not None else result
 

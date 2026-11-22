@@ -310,13 +310,17 @@ w.write(sys.argv[1])`, pdf]);
   const runner = path.join(home, "run.py");
   const runDirectory = path.join(home, "desk", "runs", "workspace-fixture");
   await mkdir(runDirectory, { recursive: true });
-  await writeFile(request, JSON.stringify({ workflow, source: generateWorkflowCode(workflow), cwd: workspace, session: "workspace-fixture", runDirectory }));
+  await writeFile(request, JSON.stringify({ workflow, source: generateWorkflowCode(workflow), cwd: workspace,
+    session: "workspace-fixture", runDirectory, approvalCommentsField: "approval_comments" }));
   await writeFile(runner, `import json, runpy, sys
 from pathlib import Path
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 import workflow_runtime as runtime
 raw = Path(sys.argv[2]).read_bytes()
 mode = sys.argv[3]
 real = runpy.run_path
+queries_used = []
 def denied(*args):
     raise AssertionError("Zotero was called")
 def recipes(file):
@@ -328,10 +332,16 @@ def recipes(file):
         papers = [{"id":"W1234", "title":"Open embedded lab", "doi":"10.1234/example", "date":"2025-05-01", "pdf_url":"https://example.org/paper.pdf"},
                   {"id":"W5678", "title":"Unavailable paper", "doi":"10.1234/missing", "date":"2025-05-01", "pdf_url":""},
                   {"id":"W9999", "title":"Older paper", "doi":"10.1234/older", "date":"2020-05-01", "pdf_url":"https://example.org/old.pdf"}]
-        if mode in ("empty", "reuse"):
+        if mode == "empty":
             papers = []
-        tool["search"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False}
-        tool["search_workspace_papers"] = lambda *args: {"candidates":papers,"failed_queries":[],"search_timed_out":False,"search_note":""}
+        tool["search"] = denied
+        def live_search(state, *args):
+            assert not queries_used
+            queries_used.extend(row["query"] for row in state["reviewed_search"]["queries"])
+            assert state["queries"] == "[]"
+            return {"candidates":papers,"failed_queries":[],"search_timed_out":False,"search_note":"",
+                    "publication_range":{"start":"2023-11-22","end":"2026-11-22"}}
+        tool["search_workspace_papers"] = live_search
         def open_pdf(paper, deadline, inspect):
             if not paper["pdf_url"]:
                 raise ValueError("缺少开放 PDF")
@@ -355,13 +365,33 @@ runpy.run_path = recipes
 class Fixture(runtime.WorkflowContext):
     def agent(self, aid, prompt, output, state, inputs, **kwargs):
         step = self.current_node.get()
-        if step == "plan":
-            return {output:'["remote embedded labs"]'}
+        source = {"path":"prototype.txt","line":1,"quote":"Uses isolated device sessions"}
+        if step in ("read_project", "define_direction"):
+            assert not queries_used
+            expected = request["runDirectory"] if step == "define_direction" else request["cwd"]
+            assert kwargs["cwd"] == expected
+            if step == "read_project":
+                assert {"path":"prototype.txt","lines":[{"line":1,"text":"Uses isolated device sessions"}]} in state["project_excerpts"]
+            else:
+                assert "project_excerpts" not in state
+            methods = [{"name":"会话隔离","problem":"避免实验互相干扰","mechanism":"按设备会话隔离","source":{**source,"line":2}}]
+            return {output:json.dumps({"summary":"研究远程实验","domain":"远程设备实验","methods":methods})}
+        if step == "plan_search":
+            assert not queries_used
+            if mode == "direction":
+                assert not state["basis"]["methods"]
+                targets = ["方向"]
+            else:
+                assert [item["id"] for item in state["basis"]["methods"]] == ["M1"]
+                assert state["basis"]["methods"][0]["source"]["line"] == 1
+                targets = ["领域", "M1"]
+            return {output:json.dumps({"queries":[{"target":target,"query":f"public query {i} " + state["feedback"],
+                "include":"直接对应设备实验或机制","exclude":"仅远程教学"} for i, target in enumerate(targets)]})}
         if step == "screen":
-            return {output:'["W1234","W5678","W9999"]'}
-        if step == "focus":
-            assert "禁止评价本项目的不足" in prompt
-            return {output:"研究方向是远程实验。"}
+            assert queries_used
+            target = "方向" if mode == "direction" else "M1"
+            return {output:json.dumps({"matches":[{"id":key,"target":target,"reason":"可对照独立设备会话"}
+                for key in ("W1234","W5678","W9999")]})}
         if step == "analyze":
             assert state["paper"]["link"].endswith(".pdf")
             claim = {"page":1,"claim":"使用留出测试集","quote":"${quote}"}
@@ -373,8 +403,8 @@ class Fixture(runtime.WorkflowContext):
             return {output:json.dumps({"research_method":[{**claim,"claim":"搭建一个网页"}],"experimental_method":[claim],"unsolved":[*limits,
                 {**claim,"claim":"模型推断的不足","kind":"分析推断"}],
                 "solved":[{**claim,"claim":"测得当前样本集的精确率"}]})}
-        source = {"path":"prototype.txt","line":1,"quote":"Uses isolated device sessions"}
         if step == "contributions":
+            assert mode != "direction"
             assert "禁止评价项目不足" in prompt
             items = [{"title":"会话级隔离","method_kind":"method_improvement","impact":"防止不同学生的任务互相干扰",
                       "implementation":"按设备会话隔离实验", "source":source,
@@ -382,29 +412,31 @@ class Fixture(runtime.WorkflowContext):
                       "comparison":"different","difference":"验证单位落实到独立设备会话","missing":"项目整改建议"}]
             matched = {"evidence_id":"P1.unsolved.1","relation":"同样面向独立设备会话","source":source}
             small = {**items[0], "title":"按钮改名", "method_kind":"configuration"}
-            return {output:json.dumps({"items":[small,*items],"project_comparisons":[
+            return {output:json.dumps({"items":[small,*items],"method_comparisons":[
+                {"method_id":"M1","evidence_id":"P1.experimental_method.1","paper_method":"使用留出测试集","difference":"执行环境不同"},
+            ],"project_comparisons":[
                 matched, {**matched,"evidence_id":"P1.unsolved.2","source":{**source,"line":2}},
                 {**matched,"evidence_id":"P999.unsolved.1"},
             ]})}
         if step == "synthesize":
-            if mode == "reuse":
+            if mode in ("reuse", "direction"):
+                if mode == "direction":
+                    assert kwargs["cwd"] == request["runDirectory"]
                 return {output:'{"ideas":[]}'}
             assert mode == "supported"
             idea = {"title":"跨环境对照","method_kind":"new_method","impact":"检查方法能否在独立设备之间迁移",
                     "proposal":"在独立设备会话间对照同一机制的迁移效果。第二句不进入正文。",
                     "evidence_ids":["P1.unsolved.1"],"project_status":"unimplemented",
                     "project_difference":"现有代码按会话隔离", "project_source":source,
+                    "experiment":"用同一个固件对比单板会话和跨板会话任务成功率",
                     "search_terms":["remote embedded labs", "isolated experiment sessions"]}
             return {output:json.dumps({"ideas":[
                 {**idea,"title":"只援引研究方法","evidence_ids":["P1.research_method.1"]},
                 {**idea,"title":"与项目无关的机制","evidence_ids":["P1.unsolved.2"]},
                 {**idea,"title":"项目依据无效","project_source":{**source,"line":2}},
                 {**idea,"title":"换个按钮","method_kind":"feature"},
-                idea, {**idea,"title":"已有同类方案"},
+                idea,
             ]})}
-        if step == "verify":
-            checks = [{"work_id":"W1234","comparison":"equivalent","difference":"机制相同","page":1,"quote":"${quote}"}]
-            return {output:json.dumps({"checks":checks if state["innovation"]["title"] == "已有同类方案" else []})}
         raise AssertionError(step)
 runtime.WorkflowContext = Fixture
 request = json.loads(Path(sys.argv[1]).read_text(encoding="utf8"))
@@ -419,7 +451,25 @@ if mode == "reuse":
     original.write_bytes(raw)
     (archive / "文献信息.json").write_text(json.dumps({"title":"Reused original","doi":"10.1234/reused"}),encoding="utf8")
     initial["reuse_papers"] = [{"path":str(original), "date":"2025-05-01"}]
-final = scope["build_graph"](Fixture(request),None).invoke(initial,{"recursion_limit":500})
+graph = scope["build_graph"](Fixture(request),InMemorySaver())
+config = {"recursion_limit":500, "configurable":{"thread_id":mode}}
+first = graph.invoke(initial, config)
+assert first["__interrupt__"][0].value["node"] == "choose_research_mode"
+assert not queries_used
+selection = "仅按研究方向" if mode == "direction" else "结合当前项目"
+prepared = graph.invoke(Command(resume={"chosen":selection}), config)
+assert prepared["__interrupt__"][0].value["node"] == "review_search_plan"
+assert not queries_used and not prepared["reviewed_search"]
+if mode == "supported":
+    prepared = graph.invoke(Command(resume={"chosen":"退回修改", "text":"revised scope"}), config)
+    assert prepared["__interrupt__"][0].value["node"] == "review_search_plan"
+    assert "revised scope" in prepared["output"]
+    assert not queries_used
+final = graph.invoke(Command(resume={"chosen":"结束本轮" if mode == "cancel" else "批准检索"}), config)
+if mode == "cancel":
+    assert not queries_used and "__interrupt__" not in final
+else:
+    assert queries_used == list(dict.fromkeys(row["query"] for row in prepared["proposed_search"]["queries"]))
 print(json.dumps(final,ensure_ascii=False))
 `);
   const run = async mode => {
@@ -438,15 +488,17 @@ print(json.dumps(final,ensure_ascii=False))
     assert.deepEqual(await readFile(path.join(folder, "论文", "W1234", label + ".pdf")), content);
   assert.match(state.processing_summary, /缺少开放 PDF/);
   assert.match(state.processing_summary, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
-  assert.equal(state.innovations.find(idea => idea.title === "已有同类方案").status, "已有等价方案");
+  assert.equal(state.innovations[0].status, "待核查");
+  assert.match(state.output, /## 项目技术方法对照[\s\S]*M1 · 会话隔离[\s\S]*执行环境不同/);
+  assert.match(state.output, /对比单板会话和跨板会话任务成功率/);
   assert.match(state.output, /## 逐篇论文分析\n\n发表日期范围 .+ 至 .+。\n\n本轮共 1 篇/);
   assert.match(state.output, /\[Open embedded lab\]\(https:\/\/doi\.org\/10\.1234\/example\)/);
   assert.match(state.output, /解决了什么问题\*\*　测得当前样本集的精确率（PDF 第 1 页）/);
-  assert.match(state.output, /用了什么方法\*\*　使用留出测试集（PDF 第 1 页）/);
+  assert.match(state.output, /实验方法\*\*　使用留出测试集（PDF 第 1 页）/);
   assert.match(state.output, /未解决的问题\*\*　缺少跨测试集验证（PDF 第 1 页）/);
   assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
   assert.match(state.output, /## 可挖掘创新点\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
-  assert.doesNotMatch(state.output, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查|搭建一个网页|第二句|按钮改名|换个按钮|Older paper/);
+  assert.doesNotMatch(state.output, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查|第二句|按钮改名|换个按钮/);
   assert.equal(await readFile(state.report_path, "utf8"), state.output + "\n");
   const { summary } = taskRunResult({ state: "done", summary: "" }, { state: "done", summary: state.output });
   const [message] = markdownResultPosts(summary, 1);
@@ -465,6 +517,11 @@ print(json.dumps(final,ensure_ascii=False))
       assert.match(result.processing_summary, /沿用原文/);
     }
   }
+  const direction = await run("direction");
+  assert.match(direction.output, /## 文献空白/);
+  assert.doesNotMatch(direction.output, /项目技术方法对照|我的创新点/);
+  assert.equal(direction.reviewed_search.mode, "仅按研究方向");
+  assert.match((await run("cancel")).output, /已结束/);
 });
 
 test("the literature report retains all 30 papers and every field across Feishu replies", { skip: !existsSync(pdfPython) }, async () => {
@@ -497,4 +554,28 @@ print(json.dumps(report(state)))
   assert.equal(delivered.split("文件没有文字层").length - 1, 1);
   assert.equal(delivered.split("本轮未取得可核对的原文证据").length - 1, 3);
   assert.match(delivered, /## 我的创新点[\s\S]*## 可挖掘创新点/);
+});
+
+test("the approved literature plan searches every listed query and never generates an unapproved replacement", { skip: !existsSync(python) }, async () => {
+  const download = path.join(root, "scripts/paper-download/workflow.py");
+  await exec(python, ["-B", "-c", `
+import runpy, sys
+recipe = runpy.run_path(sys.argv[1])
+search = recipe["search"]
+used = []
+terms = ["embedded lab", "board lease", "host device sessions", "driver debugging", "firmware restore"]
+def fetch(query, limit, remaining, window):
+    used.append(query)
+    if query == terms[1]:
+        raise recipe["QueryRejected"]("test rejection")
+    return []
+def rewrite(*args):
+    raise AssertionError("a rejected approved query must never be replaced automatically")
+search.__globals__["dated_openalex_papers"] = fetch
+state = {"reviewed_search":{"queries":[{"query": term} for term in terms]},
+         "queries":'["outside scope"]', "publication_range":{"start":"2023-11-22", "end":"2026-11-22"}}
+result = search(state, [], rewrite)
+assert used == terms
+assert result["failed_queries"] == [terms[1]]
+`, download]);
 });

@@ -150,7 +150,7 @@ def extract_pages(filename):
 def read_paper(state, python):
     current, *remaining = state["paper_queue"]
     paper = {key: current[key] for key in ("id", "key", "title", "doi")}
-    paper.update({key: current[key] for key in ("link", "date") if current.get(key)})
+    paper.update({key: current[key] for key in ("link", "date", "research_matches") if current.get(key)})
     try:
         completed = subprocess.run(
             [python, "-B", __file__, "--extract", current["path"]],
@@ -211,7 +211,7 @@ def verified_claims(raw, paper):
 def save_paper(state):
     paper = state["paper"]
     result = {key: paper[key] for key in ("id", "key", "title", "doi")}
-    result.update({key: paper[key] for key in ("link", "date") if paper.get(key)})
+    result.update({key: paper[key] for key in ("link", "date", "research_matches") if paper.get(key)})
     result["partial"] = bool(paper.get("omitted_pages")) or any(page["partial"] for page in paper.get("pages", []))
     issues = []
     if paper.get("error"):
@@ -258,15 +258,24 @@ def method_innovation(raw):
 
 def contributions(state, context, agent, prompt, default_cwd, literature_only=False):
     root = Path(context.request["cwd"]).resolve()
+    plan = state.get("reviewed_search", {})
+    methods = plan.get("methods", [])
     def result(items, note, comparisons=()):
         data = {"items": items, "note": note}
         if literature_only:
             data["project_comparisons"] = list(comparisons)
         return {"existing_contributions": data}
-    if root == Path(default_cwd).resolve():
+    if plan.get("mode") == "仅按研究方向" or (not plan and root == Path(default_cwd).resolve()):
         return result([], "只提供了研究方向，缺少项目材料，无法判断项目已有贡献。")
     try:
-        response = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis"])
+        inputs = ["research_summary", "paper_analysis"]
+        if plan:
+            inputs.append("reviewed_search")
+            prompt += ("\n逐项用已批准的方法编号（M1 等）比较已核对的论文证据。"
+                       "额外返回 method_comparisons 数组，元素含 method_id、evidence_id、"
+                       "paper_method（论文怎么做）、difference（与项目机制的差异或共同点）。"
+                       "每项引用该方法对应论文的一条证据。没有证据可留空。")
+        response = context.agent(agent, prompt, "paper_draft", state, inputs)
         draft = decoded_object(response["paper_draft"])
         proposals = draft.get("items")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -275,6 +284,7 @@ def contributions(state, context, agent, prompt, default_cwd, literature_only=Fa
         return result([], "项目材料分析结果格式异常，需要重新核查。")
     citations = {claim["id"]: {"title": paper["title"], "key": paper["key"], "link": paper_link(paper), "page": claim["page"], "id": claim["id"]}
                  for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])}
+    papers_by_id = {paper["id"]: paper for paper in state["paper_analysis"]}
     items = []
     for raw in proposals:
         if not isinstance(raw, dict):
@@ -315,7 +325,24 @@ def contributions(state, context, agent, prompt, default_cwd, literature_only=Fa
             if source:
                 comparisons.append({"evidence_id": evidence_id, "relation": relation, "source": source})
                 allowed.remove(evidence_id)
-    return result(items, "" if items else "本轮未找到可用项目文件及原文片段核对的已实现贡献。", comparisons)
+    update = result(items, "" if items else "本轮未找到可用项目文件及原文片段核对的已实现贡献。", comparisons)
+    if methods:
+        allowed = {row["id"] for row in methods}
+        rows = draft.get("method_comparisons")
+        matches = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            method_id, evidence_id, paper_method, difference = (
+                summarize_text(row.get(key)) for key in ("method_id", "evidence_id", "paper_method", "difference"))
+            paper = papers_by_id.get(evidence_id.split(".", 1)[0], {})
+            if (method_id in allowed and evidence_id in citations and
+                    method_id in paper.get("research_matches", {}) and paper_method and difference):
+                matches.append({"method_id": method_id, "evidence_id": evidence_id,
+                                "paper_method": paper_method, "difference": difference, "page": citations[evidence_id]["page"]})
+                allowed.remove(method_id)
+        update["existing_contributions"]["method_comparisons"] = matches
+    return update
 
 
 def literature_limitations(state):
@@ -336,7 +363,12 @@ def synthesize(state, context, agent, prompt, literature_only=False):
         evidence_ids &= project_comparison_ids(state)
     if not evidence_ids:
         return {"innovations": []}
-    update = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis", "existing_contributions"])
+    plan = state.get("reviewed_search", {})
+    if plan:
+        prompt = prompt.replace("、实验计划", "")
+        prompt += "\n候选额外填写 experiment，以一句话说明对照组、指标和准备验证的假设。"
+    kwargs = {"cwd": context.request["runDirectory"]} if plan.get("mode") == "仅按研究方向" else {}
+    update = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis", "existing_contributions"], **kwargs)
     raw_ideas = decoded_object(update.pop("paper_draft")).get("ideas")
     ideas = []
     fields = ("title", "proposal") if literature_only else ("title", "project_problem", "gap", "proposal", "experiment")
@@ -350,7 +382,7 @@ def synthesize(state, context, agent, prompt, literature_only=False):
             continue
         if cited and all(idea.values()):
             difference = summarize_text(raw.get("project_difference"))
-            source = project_source(Path(context.request["cwd"]).resolve(), raw.get("project_source"))
+            source = project_source(Path(context.request["cwd"]).resolve(), raw.get("project_source")) if known_project else None
             confirmed = known_project and raw.get("project_status") == "unimplemented" and difference and source
             if literature_only and known_project and not confirmed:
                 continue
@@ -359,7 +391,8 @@ def synthesize(state, context, agent, prompt, literature_only=False):
                                   re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 \-]{9,119}", term.strip())) if isinstance(terms, list) else {}
             ideas.append({**idea, **method, "id": f"I{len(ideas) + 1}", "evidence_ids": cited[:8], "status": "待核查",
                           "search_terms": list(terms)[:3], "project_source": source if confirmed else None,
-                          "project_difference": difference if confirmed else ""})
+                          "project_difference": difference if confirmed else "",
+                          **({"experiment": summarize_text(raw.get("experiment"))} if plan else {})})
         if len(ideas) == 3:
             break
     return {**update, "innovations": ideas}
@@ -452,7 +485,7 @@ def verify_idea(idea, context, agent, prompt, common, command, python):
 
 def verify(state, context, agent, prompt, zotero_script, command, python=None):
     ideas = state["innovations"]
-    if not ideas or python is None:
+    if not ideas or python is None or state.get("reviewed_search"):
         return {}
     common = run_path(zotero_script)
     return {"innovations": [verify_idea(idea, context, agent, prompt, common, command, python) for idea in ideas]}
@@ -487,6 +520,7 @@ def brief_line(text):
 
 def literature_report(state):
     existing = state["existing_contributions"]
+    plan = state.get("reviewed_search", {})
     contributions = [item for item in existing.get("items", []) if item["comparison"] == "different" and item["closest"]]
     comparisons = {row["evidence_id"]: row for row in existing.get("project_comparisons", [])}
     relevant = set(comparisons) | {item["closest"]["id"] for item in contributions}
@@ -494,7 +528,10 @@ def literature_report(state):
     papers_by_id = {paper["id"]: paper for paper in papers}
     ranked = {evidence_id.split(".", 1)[0] for evidence_id in relevant}
     gaps = {claim["id"]: claim for claim in literature_limitations(state)}
-    lines = ["## 逐篇论文分析", "", f"本轮共 {len(papers)} 篇。"]
+    lines = []
+    if plan:
+        lines.extend(["## 研究问题摘要", "", literature_text(plan["summary"]), "", "技术范围 · " + literature_text(plan["domain"]), ""])
+    lines.extend(["## 逐篇论文分析", "", f"本轮共 {len(papers)} 篇。"])
     for paper in sorted(papers, key=lambda row: row["id"] not in ranked):
         published = f"（{paper['date']}）" if paper.get("date") else ""
         lines.extend(["", f"### {paper['id']} · {literature_citation(paper)}{published}", ""])
@@ -506,29 +543,52 @@ def literature_report(state):
         algorithms = [claim for claim in paper.get("research_method", []) if claim.get("kind") == "算法"]
         methods = algorithms or paper.get("experimental_method", [])
         limits = [claim for claim in paper.get("unsolved", []) if claim["id"] in gaps]
-        for label, claims in [("解决了什么问题", paper.get("solved", [])), ("用了什么方法", methods), ("未解决的问题", limits)]:
+        fields = [("解决了什么问题", paper.get("solved", [])), ("用了什么方法", methods), ("未解决的问题", limits)]
+        if plan:
+            fields[1:2] = [("研究方法", paper.get("research_method", [])), ("实验方法", paper.get("experimental_method", []))]
+        for label, claims in fields:
             if claims:
                 claim = claims[0]
                 detail = f"{brief_line(claim['claim'])}（PDF 第 {claim['page']} 页）"
             else:
                 detail = "本轮未取得可核对的原文证据。"
             lines.append(f"- **{label}**　{detail}")
+        for target, reason in paper.get("research_matches", {}).items():
+            lines.append(f"- **纳入依据 · {literature_text(target)}**　{literature_text(reason)}")
     if state.get("paper_issues"):
         lines.extend(["", "原文核对记录", ""])
         lines.extend(f"- {literature_text(issue['reference'])} · {literature_text(issue['reason'])}"
                      for issue in state["paper_issues"])
 
-    lines.extend(["", "## 我的创新点", ""])
-    if not contributions:
-        lines.append(existing.get("note") or "本轮未找到有源码依据和直接文献对照的已实现创新点。")
+    direction_only = existing.get("note", "").startswith("只提供了研究方向")
+    if plan.get("methods"):
+        lines.extend(["", "## 项目技术方法对照", ""])
+        by_method = {row["method_id"]: row for row in existing.get("method_comparisons", [])}
+        for method in plan["methods"]:
+            comparison = by_method.get(method["id"])
+            lines.append(f"- **{method['id']} · {literature_text(method['name'])}**　{literature_text(method['mechanism'])} · {file_reference(method['source'])}")
+            if comparison:
+                paper = papers_by_id[comparison["evidence_id"].split(".", 1)[0]]
+                lines.append(f"  - 论文机制 · {literature_text(comparison['paper_method'])} · {literature_citation(paper, comparison['page'])}")
+                lines.append(f"  - 对照结果 · {literature_text(comparison['difference'])}")
+            else:
+                lines.append("  - 本轮没有足够的论文证据判断机制差异。")
+    if not plan or not direction_only:
+        lines.extend(["", "## 我的创新点", ""])
+        if not contributions:
+            lines.append(existing.get("note") or "本轮未找到有源码依据和直接文献对照的已实现创新点。")
     for item in contributions:
         closest = item["closest"]
         paper = papers_by_id.get(closest["id"].split(".", 1)[0], closest)
         lines.append(f"- **{literature_text(item['title'])}**　{brief_line(item['implementation'])}。 "
                      f"{literature_citation(paper, closest['page'], '对照论文')} · {file_reference(item['source'])}")
 
+    if plan and direction_only:
+        lines.extend(["", "## 文献空白", "", *(
+            [f"- {brief_line(claim['claim'])} · {literature_citation(papers_by_id[key.split('.', 1)[0]], claim['page'])}"
+             for key, claim in gaps.items()] or ["本轮没有取得可核对的文献空白证据。"]),
+        ])
     lines.extend(["", "## 可挖掘创新点", ""])
-    direction_only = existing.get("note", "").startswith("只提供了研究方向")
     eligible = gaps if direction_only else comparisons
     proposals = []
     for idea in state["innovations"]:
@@ -538,6 +598,8 @@ def literature_report(state):
         references = "、".join(literature_citation(papers_by_id[key.split(".", 1)[0]], gaps[key]["page"], f"对照 {key.split('.', 1)[0]}") for key in ids)
         scope = "（同类方法比对证据有限）" if idea["status"] == "待核查" else ""
         proposals.append(f"- **{literature_text(idea['title'])}**　{brief_line(idea['proposal'])}。 {references}{scope}")
+        if idea.get("experiment"):
+            proposals.append(f"  - 验证实验 · {literature_text(idea['experiment'])}")
     lines.extend(proposals or ["本轮没有证据充分、可与项目或研究方向直接对应的创新点。"])
     return {"output": "\n".join(lines)}
 

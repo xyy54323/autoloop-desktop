@@ -4,6 +4,7 @@ import { installPaperTool, installZoteroTool } from "../paper-download/install.m
 import { prompts } from "../paper-analysis/install.mjs";
 import { isWorkflowEnabled } from "../../shared/workflow-status.mjs";
 import { resolveWorkflowModules } from "../../shared/workflow-modules.mjs";
+import { configureReviewedResearch } from "./review.mjs";
 
 const setup = (file, name = "recipe") => `${name} = run_path(${JSON.stringify(file)})`;
 const code = (file, body, imports = []) => ["from runpy import run_path", setup(file), ...imports, body].join("\n");
@@ -126,11 +127,12 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   const entries = [download, translation, processing, analysis, research];
   if (!entries.every(canMigrate)) return settings;
   const workspace = JSON.stringify(path.join(desk.home, "desk", "paper-analysis-workspace"));
-  const [exporter, search, translator, analyzer] = await Promise.all([
+  const [exporter, search, translator, analyzer, review] = await Promise.all([
     installPaperTool(desk, new URL("./export.py", import.meta.url), "paper_research_export", "py"),
     installZoteroTool(desk),
     installPaperTool(desk, new URL("../paper-translate/workflow.py", import.meta.url), "paper_translate", "py"),
     installPaperTool(desk, new URL("../paper-analysis/workflow.py", import.meta.url), "paper_analysis", "py"),
+    installPaperTool(desk, new URL("./review.py", import.meta.url), "paper_research_review", "py"),
   ]);
   const [down, trans, process, extract, root] = entries.map(entry => structuredClone(entry.draft));
 
@@ -194,7 +196,8 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   const empty = node(root, "no_papers");
   empty.name = "保留文献分析结论";
   empty.code = "return {}";
-  node(root, "export_report").code = code(exporter, `return recipe["export_report"](state, context, ${workspace}, include_details=False)`);
+  node(root, "export_report").code = code(exporter, `return recipe["export_report"](state, context, ${workspace}, include_details=bool(state.get("reviewed_search")))`);
+  configureReviewedResearch({ download: down, processing: process, analysis: extract, root, review, analyzer, exporter, workspace });
 
   for (const workflow of [down, trans, process, extract, root]) {
     // Current module versions are resolved by saveWorkflow.

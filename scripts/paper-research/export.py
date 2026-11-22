@@ -79,7 +79,11 @@ def paper_metadata(source, folder):
             try:
                 data = json.loads(metadata.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and all(isinstance(data.get(key), str) for key in ("title", "doi")):
-                    return {key: data[key] for key in ("title", "doi", "date", "source") if isinstance(data.get(key), str)}
+                    result = {key: data[key] for key in ("title", "doi", "date", "source") if isinstance(data.get(key), str)}
+                    matches = data.get("research_matches")
+                    if isinstance(matches, dict):
+                        result["research_matches"] = {key: value for key, value in matches.items() if isinstance(value, str)}
+                    return result
             except (OSError, ValueError):
                 pass
     return {"title": source.stem, "doi": ""}
@@ -121,6 +125,8 @@ def reserve_papers(state, context, tool, command, node, rewrite_prompt, known_id
 
 def download_to_workspace(state, context, default_workspace, tool, python, command, node, rewrite_prompt=""):
     papers = tool["selected_papers"](state, limit=len(state["candidates"]))
+    reviewed = state.get("reviewed_search")
+    matches = state.get("research_matches", {})
     goal = tool["download_setting"](state, "max_papers", 30, "原文目标篇数")
     note = "" if papers else (state.get("search_note") or "首轮没有筛选出符合研究方向的论文。")
     folder = output_folder(context, default_workspace)
@@ -171,6 +177,8 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                 directory.mkdir(parents=True, exist_ok=True)
                 write_atomic(target, lambda dest: dest.write(content))
             meta = {k: paper[k] for k in ("title", "doi", "date")}
+            if reviewed and key in matches:
+                meta["research_matches"] = matches[key]
             if url:
                 meta["source"] = url
             metadata = directory / "文献信息.json"
@@ -211,11 +219,13 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                 raise ValueError("复用原文缺少文献信息")
             if info.get("date") and info["date"] != seed["date"]:
                 raise ValueError("复用原文的发表日期与归档不一致")
+            if reviewed and source.parent.name not in matches:
+                raise ValueError("复用原文未通过本轮批准范围的相关性筛选")
             save({**info, "id": source.parent.name, "date": seed["date"]}, local=source)
         except (KeyError, TypeError, IndexError, OSError, ValueError, RuntimeError) as error:
             lines.append("- 未复用一篇原文 · " + (str(error) if type(error) is ValueError else "输入路径或日期无效"))
     collect(papers)
-    if len(refs) < goal and time.monotonic() < deadline:
+    if not reviewed and len(refs) < goal and time.monotonic() < deadline:
         extra, issue = reserve_papers({**state, "publication_range": window}, context, tool, command, node,
                                       rewrite_prompt, set(p["id"] for p in state["candidates"]) | seen_ids)
         collect(extra)
@@ -225,6 +235,8 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
         lines.append("达到全文下载时限，未继续尝试余下候选。")
     if state["failed_queries"] or state.get("search_timed_out"):
         lines.append("部分检索未完成。")
+        if reviewed:
+            lines.extend("- 未完成检索 · " + markdown_text(query) for query in state["failed_queries"])
     shortfall = goal - len(refs)
     title = f"目标 {goal} 篇，已保存 {len(refs)} 篇有效原文。" + (f"未达标，缺 {shortfall} 篇。" if shortfall else "已达标。")
     return {"downloaded_refs": refs, "publication_range": window,
