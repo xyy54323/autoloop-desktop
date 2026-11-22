@@ -138,9 +138,10 @@ export function configureReviewedResearch({ download, processing, analysis, root
     { ...edge("revise_search", "review_search_plan", null, null, true), label: "改完再审" },
   ];
   for (const item of branches) {
+    const previous = originalEdges.get(item.id);
+    if (previous?.lineStyle) item.lineStyle = previous.lineStyle;
     if (!reflow) {
-      const previous = originalEdges.get(item.id);
-      for (const key of ["sourceSide", "targetSide", "autoRoute", "manualCurve", "bendOffset", "labelOffset"])
+      for (const key of ["sourceSide", "targetSide", "autoRoute", "manualCurve", "manualPolyline", "bendOffset", "labelOffset"])
         if (previous && Object.hasOwn(previous, key)) item[key] = previous[key];
     }
     root.edges.push(item);

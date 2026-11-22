@@ -41,9 +41,9 @@ export function workflowRouter(nodes) {
   };
 }
 
-export function roundWorkflowCorners([start, ...tail]) {
+export function roundWorkflowCorners([start, ...tail], radius = 8) {
   const path = rounded(new Point(start.x, start.y), new Point(tail.at(-1).x, tail.at(-1).y),
-    tail.slice(0, -1).map(({ x, y }) => new Point(x, y)), { radius: 8, raw: true });
+    tail.slice(0, -1).map(({ x, y }) => new Point(x, y)), { radius, raw: true });
   const plain = ({ x, y }) => ({ x, y });
   return path.segments.slice(1).map(segment => segment.type === "C"
     ? [plain(segment.controlPoint1), plain(segment.controlPoint2), plain(segment.end)]

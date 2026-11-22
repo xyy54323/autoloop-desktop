@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { layoutWorkflow, planWorkflowLayout } from "../shared/workflow-layout.mjs";
 import { routeOrthogonalWorkflow } from "../shared/workflow-orthogonal.mjs";
-import { routeWorkflowEdges, workflowLineCanBePlaced } from "../shared/workflow-edge.mjs";
-import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
+import { resetWorkflowLineShape, routeWorkflowEdges, workflowLineCanBePlaced, workflowPolylineCanBePlaced } from "../shared/workflow-edge.mjs";
+import { beginLineAdjustment, lineHit, moveWorkflowLine, moveWorkflowSegment, restoreWorkflowPolyline } from "../shared/workflow-edge-edit.mjs";
 
 const start = "__start__", end = "__end__";
 const edge = (source, target, options) => ({ source, target, ...options });
@@ -231,6 +231,55 @@ test("two arrows can overlap while dragging only the selected arrow", () => {
   const adjustment = beginLineAdjustment(reopened, lineHit(reopened, secondGrab));
   assert.deepEqual(adjustment.from, main.points[0]);
   assert.deepEqual(adjustment.to, main.points.at(-1));
+});
+
+test("an invalid saved curve recovers a short route that can be dragged again", () => {
+  const source = { id: "prepare", x: 168, y: 210, ...size("prepare") };
+  const choice = { id: "choice", x: 456, y: 210, ...size("choice") };
+  const target = { id: "project", x: 457.333, y: 41.714, ...size("project") };
+  const nodes = [source, target, choice];
+  const from = { x: 263, y: 210 }, to = { x: 552.333, y: 41.714 };
+  const controlPoints = [{ x: 190, y: 155 }, { x: 500, y: 150 }, to];
+  const offsets = controlPoints.flatMap((point, index) => ["x", "y"].map(axis =>
+    point[axis] - (from[axis] + (to[axis] - from[axis]) * (index + 1) / 3)));
+  const damaged = edge(source, target, { sourceSide: "top", targetSide: "top", autoRoute: true, manualCurve: { segments: [offsets] } });
+  const links = [damaged, edge(source, choice, { autoRoute: true }), edge(choice, target, { autoRoute: true })];
+  assert.equal(workflowLineCanBePlaced(nodes, from, to, damaged.manualCurve), false);
+  const [recovered, , vertical] = routeWorkflowEdges(nodes, links);
+  assert.equal(recovered.recovered, true);
+  assert.deepEqual([recovered.sourceSide, recovered.targetSide, recovered.legs.length], ["top", "left", 2]);
+  assert.equal(vertical.points.length, 2, "near alignment should render as one segment");
+  const grab = recovered.points[Math.floor(recovered.points.length * .6)];
+  const adjustment = beginLineAdjustment(recovered, lineHit(recovered, grab));
+  const move = { x: grab.x - 12, y: grab.y - 20 };
+  const curve = moveWorkflowLine(adjustment, move);
+  assert(workflowLineCanBePlaced(nodes, adjustment.from, adjustment.to, curve));
+  resetWorkflowLineShape(damaged);
+  assert.equal(damaged.manualCurve, undefined);
+  assert.equal(damaged.targetSide, undefined);
+});
+
+test("right-angle segments stay orthogonal when dragged and can be displayed as a curve", () => {
+  const source = { id: "a", x: 100, y: 100, ...size("a") };
+  const target = { id: "b", x: 460, y: 100, ...size("b") };
+  const nodes = [source, target];
+  const link = edge(source, target, { lineStyle: "orthogonal", autoRoute: true });
+  const [initial] = routeWorkflowEdges(nodes, [link]);
+  const grab = { x: 375, y: 143 };
+  const shape = moveWorkflowSegment(initial.waypoints, 0, grab, { x: 395, y: 200 });
+  const from = initial.points[0], to = initial.points.at(-1);
+  const points = restoreWorkflowPolyline(from, to, shape);
+  assert(workflowPolylineCanBePlaced(nodes, points, "right", "left"));
+  assert(points.some(p => p.y === 200));
+  const saved = { ...link, sourceSide: "right", targetSide: "left", manualPolyline: shape };
+  const [corners] = routeWorkflowEdges(nodes, [saved]);
+  assert.equal(corners.waypoints.length, 6);
+  assert.doesNotMatch(corners.d, /C/);
+  assert(corners.waypoints.every((point, i) => !i || point.x === corners.waypoints[i - 1].x || point.y === corners.waypoints[i - 1].y));
+  const [curved] = routeWorkflowEdges(nodes, [{ ...saved, lineStyle: "curve" }]);
+  assert.match(curved.d, / C/);
+  assert.deepEqual(curved.points[0], from);
+  assert.deepEqual(curved.points.at(-1), to);
 });
 
 test("stacked paper-analysis steps use bottom to top without making a feedback detour", () => {

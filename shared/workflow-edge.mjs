@@ -1,5 +1,5 @@
 import { OPERATORS } from "./workflows.mjs";
-import { restoreWorkflowLine, straightSegment } from "./workflow-edge-edit.mjs";
+import { restoreWorkflowLine, restoreWorkflowPolyline, straightSegment } from "./workflow-edge-edit.mjs";
 import { workflowRouter, roundWorkflowCorners } from "./workflow-x6-routing.mjs";
 import { directions as normals, workflowPort, routeOrthogonalWorkflow } from "./workflow-orthogonal.mjs";
 export { workflowPort };
@@ -7,6 +7,7 @@ export { workflowPort };
 const clearance = 12;
 const elbow = 24;
 export const workflowPortSides = { top: "上", right: "右", bottom: "下", left: "左" };
+export const workflowLineStyles = { orthogonal: "直角", curve: "曲线" };
 const opposite = { top: "bottom", right: "left", bottom: "top", left: "right" };
 
 
@@ -80,8 +81,8 @@ function sampledLine(from, segments) {
   return points;
 }
 
-function roundedRoute(points, bend, center) {
-  const from = points[0], pieces = roundWorkflowCorners(points);
+function roundedRoute(points, bend, center, radius = 8) {
+  const from = points[0], pieces = roundWorkflowCorners(points, radius);
   let previous = from;
   const segments = pieces.map(piece => {
     const segment = piece.length === 1 ? straightSegment(previous, piece[0]) : piece;
@@ -118,6 +119,32 @@ function clears(points, boxes) {
 export function workflowLineCanBePlaced(nodes, from, to, curve) {
   const segments = restoreWorkflowLine(from, to, curve);
   return Boolean(segments && clears(sampledLine(from, segments), nodes.map(node => rectangle(node, -0.01))));
+}
+
+export function workflowPolylineCanBePlaced(nodes, points, sourceSide, targetSide) {
+  if (!points || points.length < 2) return false;
+  const facesOut = (from, next, side) => {
+    const [dx, dy] = normals[side];
+    return (next.x - from.x) * dx + (next.y - from.y) * dy > 0;
+  };
+  return facesOut(points[0], points[1], sourceSide) && facesOut(points.at(-1), points.at(-2), targetSide) &&
+    clears(points, nodes.map(node => rectangle(node, -0.01)));
+}
+
+export function workflowPortLocks(edge) {
+  const saved = edge.manualPolyline || edge.manualCurve;
+  const keys = ["sourceSide", "targetSide"];
+  if (saved) return Array.isArray(saved.lockedPorts) ? keys.filter(key => saved.lockedPorts.includes(key)) : [];
+  return keys.filter(key => Object.hasOwn(normals, edge[key]));
+}
+
+export function resetWorkflowLineShape(edge) {
+  const locked = workflowPortLocks(edge);
+  for (const key of ["sourceSide", "targetSide"]) if (!locked.includes(key)) delete edge[key];
+  delete edge.manualCurve;
+  delete edge.manualPolyline;
+  delete edge.bendOffset;
+  edge.autoRoute = true;
 }
 
 function horizontalCurve(from, to, direction = 1) {
@@ -200,15 +227,46 @@ function placeLabels(routes, edges, boxes) {
 
 export function routeWorkflowEdges(nodes, edges, planned) {
   const boxes = nodes.map(node => rectangle(node));
-  const automatic = edges.filter(edge => edge.autoRoute && !validOffset(edge.bendOffset));
+  const innerBoxes = nodes.map(node => rectangle(node, -0.01));
+  const adjusted = new Map();
+  const recovered = new Set();
+  const resolved = edges.map(edge => {
+    if (!edge.manualCurve && !edge.manualPolyline) return edge;
+    const sides = portsFor(edge);
+    const from = workflowPort(edge.source, sides.sourceSide), to = workflowPort(edge.target, sides.targetSide);
+    const waypoints = restoreWorkflowPolyline(from, to, edge.manualPolyline);
+    const segments = !edge.manualPolyline && edge.lineStyle !== "orthogonal" && restoreWorkflowLine(from, to, edge.manualCurve);
+    if (workflowPolylineCanBePlaced(nodes, waypoints, sides.sourceSide, sides.targetSide) ||
+        segments && clears(sampledLine(from, segments), innerBoxes)) {
+      adjusted.set(edge, { ...sides, from, to, waypoints, segments });
+      return edge;
+    }
+    const fresh = { ...edge };
+    resetWorkflowLineShape(fresh);
+    recovered.add(fresh);
+    return fresh;
+  });
+  const automatic = resolved.filter(edge => (edge.autoRoute || edge.lineStyle) && !adjusted.has(edge) && !validOffset(edge.bendOffset));
+  const automaticSet = new Set(automatic);
   const orthogonal = planned || (automatic.length && routeOrthogonalWorkflow(nodes, automatic,
-    edges.filter(edge => !edge.autoRoute || validOffset(edge.bendOffset)).map(edge => ({ ...edge, ...portsFor(edge) }))));
+    resolved.filter(edge => !automaticSet.has(edge)).map(edge => ({ ...edge, ...portsFor(edge) }))));
   const top = Math.min(...boxes.map(box => box.top)) - 16;
   const bottom = Math.max(...boxes.map(box => box.bottom)) + 16;
   const left = Math.min(...boxes.map(box => box.left)) - elbow;
   const right = Math.max(...boxes.map(box => box.right)) + elbow;
   const routeX6 = workflowRouter(nodes);
   let above = 0, below = 0;
+
+  function styled(edge, points, bend, center) {
+    const straight = points.length === 2;
+    if (edge.lineStyle === "orthogonal" || straight) return { ...polyline(points, bend, center), waypoints: points };
+    if (edge.lineStyle === "curve") {
+      const rounded = roundedRoute(points, bend, center, 32);
+      if (clears(rounded.points, innerBoxes)) return rounded;
+    }
+    const rounded = roundedRoute(points, bend, center);
+    return clears(rounded.points, innerBoxes) ? rounded : polyline(points, bend, center);
+  }
 
   function route(edge, sourceSide, targetSide) {
     const { source, target, feedback, bendOffset } = edge;
@@ -222,12 +280,15 @@ export function routeWorkflowEdges(nodes, edges, planned) {
     const legacyPorts = sourceSide === "right" && targetSide === "left";
     const sourceLead = workflowPort(source, sourceSide, elbow), targetLead = workflowPort(target, targetSide, elbow);
 
-    if (validOffset(bendOffset) && legacyPorts) {
+    if (validOffset(bendOffset) && legacyPorts && !edge.lineStyle) {
       const bend = { x: mid.x + bendOffset.x, y: mid.y + bendOffset.y };
       if (feedback || !facing) return returnCurve(from, to, bend, mid, source, target);
       return bezier(from, [horizontalCurve(from, bend), horizontalCurve(bend, to)], bend, mid);
     }
-    if (!feedback && facing) {
+    const cross = horizontal ? "y" : "x";
+    if (!feedback && facing && Math.abs(from[cross] - to[cross]) <= 2.5 &&
+        workflowPolylineCanBePlaced(nodes, [from, to], sourceSide, targetSide)) return styled(edge, [from, to], mid, mid);
+    if (!feedback && facing && !edge.lineStyle) {
       const curve = horizontal
         ? [{ x: mid.x, y: from.y }, { x: mid.x, y: to.y }, to]
         : [{ x: from.x, y: mid.y }, { x: to.x, y: mid.y }, to];
@@ -241,7 +302,8 @@ export function routeWorkflowEdges(nodes, edges, planned) {
       waypoints = [{ x: sourceLead.x, y: lane }, { x: targetLead.x, y: lane }];
       const outside = [from, sourceLead, ...waypoints, targetLead, to];
       if (clears(outside, nodes.map(node => rectangle(node, -0.01)))) {
-        return polyline(outside, { x: mid.x, y: lane }, mid);
+        const bend = { x: mid.x, y: lane };
+        return edge.lineStyle ? styled(edge, outside, bend, mid) : polyline(outside, bend, mid);
       }
     }
 
@@ -253,42 +315,49 @@ export function routeWorkflowEdges(nodes, edges, planned) {
           Math.hypot(point.x - points[i].x, point.y - points[i].y) > Math.hypot(
             points[longest + 1].x - points[longest].x, points[longest + 1].y - points[longest].y) ? i : longest, 0);
         const a = points[index], b = points[index + 1];
-        return roundedRoute(points, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, mid);
+        return styled(edge, points, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, mid);
       }
-      if (points.length === 2) return polyline(points, mid, mid);
+      if (points.length === 2) return styled(edge, points, mid, mid);
     }
 
     const sideLanes = [top, bottom].map(y => [{ x: sourceLead.x, y }, { x: targetLead.x, y }]);
     const verticalLanes = [left, right].map(x => [{ x, y: sourceLead.y }, { x, y: targetLead.y }]);
     const backups = [...sideLanes, ...verticalLanes].map(lane => [from, sourceLead, ...lane, targetLead, to]);
-    const innerBoxes = nodes.map(node => rectangle(node, -0.01));
     const backup = backups.find(points => clears(points, innerBoxes)) ?? [from, sourceLead, targetLead, to];
-    return polyline(backup, mid, mid);
+    return edge.lineStyle ? styled(edge, backup, mid, mid) : polyline(backup, mid, mid);
   }
 
-  const routes = edges.map(edge => {
+  const routes = resolved.map(edge => {
+    const manual = adjusted.get(edge);
+    if (manual) {
+      const { from, to, waypoints, segments, sourceSide, targetSide } = manual;
+      const center = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
+      const base = waypoints ? null : route(edge, sourceSide, targetSide);
+      const display = waypoints ? styled(edge, waypoints, center, center) :
+        bezier(from, segments, base.bend, base.center, base.bend.y - base.labelAnchor.y);
+      return { ...display, sourceSide, targetSide };
+    }
     const path = orthogonal?.routes?.get(edge);
     if (path) {
       const points = path.points, first = points[0], last = points.at(-1);
       const center = { x: (first.x + last.x) / 2, y: (first.y + last.y) / 2 };
+      const { sourceSide, targetSide } = path;
+      const cross = normals[sourceSide][0] ? "y" : "x";
+      const length = path.segments.reduce((total, leg) => total + leg.hi - leg.lo, 0);
+      if (targetSide === opposite[sourceSide] && Math.abs(first[cross] - last[cross]) <= 2.5 &&
+          length <= Math.hypot(last.x - first.x, last.y - first.y) + 5 &&
+          workflowPolylineCanBePlaced(nodes, [first, last], sourceSide, targetSide)) {
+        return { ...styled(edge, [first, last], center, center), legs: path.segments, sourceSide, targetSide, recovered: recovered.has(edge) };
+      }
       let longest = 0;
       for (let i = 1; i < path.segments.length; i++)
         if (path.segments[i].hi - path.segments[i].lo > path.segments[longest].hi - path.segments[longest].lo) longest = i;
       const a = points[longest], b = points[longest + 1];
       const bend = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      return { ...roundedRoute(points, bend, center), legs: path.segments, sourceSide: path.sourceSide, targetSide: path.targetSide };
+      return { ...styled(edge, points, bend, center), legs: path.segments, sourceSide, targetSide, recovered: recovered.has(edge) };
     }
     const sides = portsFor(edge);
-    return { ...route(edge, sides.sourceSide, sides.targetSide), ...sides };
-  });
-  edges.forEach(({ manualCurve }, index) => {
-    if (!manualCurve) return;
-    const route = routes[index], from = route.points[0], to = route.points.at(-1);
-    const segments = restoreWorkflowLine(from, to, manualCurve);
-    if (segments) {
-      routes[index] = { ...bezier(from, segments, route.bend, route.center, route.bend.y - route.labelAnchor.y),
-        sourceSide: route.sourceSide, targetSide: route.targetSide };
-    }
+    return { ...route(edge, sides.sourceSide, sides.targetSide), ...sides, recovered: recovered.has(edge) };
   });
   placeLabels(routes, edges, automatic.length ? nodes.map(node => rectangle(node, 2)) : boxes);
   return routes;

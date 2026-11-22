@@ -128,3 +128,53 @@ export function restoreWorkflowLine(from, to, curve) {
     return { x: reference.x + offset[control * 2], y: reference.y + offset[control * 2 + 1] };
   }));
 }
+
+const crossAxis = axis => axis === "x" ? "y" : "x";
+const along = (from, to) => Math.abs(to.x - from.x) >= Math.abs(to.y - from.y) ? "x" : "y";
+
+export function moveWorkflowSegment(points, index, start, pointer) {
+  const from = points[index], to = points[index + 1];
+  const axis = along(from, to), cross = crossAxis(axis);
+  const normal = from[cross] + pointer[cross] - start[cross];
+  const sign = Math.sign(to[axis] - from[axis]);
+  const lead = sign * Math.min(24, Math.abs(to[axis] - from[axis]) / 3);
+  const first = index === 0, last = index === points.length - 2;
+  const entry = { ...from, [axis]: from[axis] + (first ? lead : 0) };
+  const exit = { ...to, [axis]: to[axis] - (last ? lead : 0) };
+  const result = [
+    ...points.slice(0, index),
+    ...(first ? [from, entry] : []),
+    { ...entry, [cross]: normal }, { ...exit, [cross]: normal },
+    ...(last ? [exit, to] : []),
+    ...points.slice(index + 2),
+  ];
+  const simplified = [];
+  for (const point of result) {
+    const before = simplified.at(-1);
+    if (before?.x === point.x && before.y === point.y) continue;
+    const prior = simplified.at(-2);
+    if (prior && along(prior, before) === along(before, point)) simplified.pop();
+    simplified.push(point);
+  }
+  const count = simplified.length - 1;
+  const axes = simplified.slice(0, -1).map((p, i) => along(p, simplified[i + 1]));
+  const offsets = axes.map((axis, i) => {
+    const key = crossAxis(axis);
+    return i === 0 || i === count - 1 ? 0 :
+      simplified[i][key] - between(simplified[0], simplified.at(-1), i / (count - 1))[key];
+  });
+  return { axes, offsets };
+}
+
+export function restoreWorkflowPolyline(from, to, shape) {
+  const { axes, offsets } = shape ?? {};
+  if (!Array.isArray(axes) || !axes.length || !Array.isArray(offsets) || axes.length !== offsets.length ||
+      offsets[0] !== 0 || offsets.at(-1) !== 0 || !offsets.every(Number.isFinite) ||
+      axes.some((axis, i) => !["x", "y"].includes(axis) || (i && axis === axes[i - 1]))) return null;
+  if (axes.length === 1) return along(from, to) === axes[0] && from[crossAxis(axes[0])] === to[crossAxis(axes[0])] ? [from, to] : null;
+  const fixed = axes.map((axis, i) => between(from, to, i / (axes.length - 1))[crossAxis(axis)] + offsets[i]);
+  return [from, ...axes.slice(0, -1).map((axis, i) => ({
+    [crossAxis(axis)]: fixed[i],
+    [axis]: fixed[i + 1],
+  })), to];
+}

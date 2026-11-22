@@ -8,8 +8,9 @@ import { setPageContent } from "./page.js";
 import { bindWheelZoom } from "./canvas-zoom.js";
 import { positionViewport, viewportCenter } from "./workflow-viewport.js";
 import { bindWorkflowSidebarDrag } from "./workflow-sidebar-drag.js";
-import { routeWorkflowEdges, workflowEdgeLabel, workflowLineCanBePlaced, workflowPort, workflowPortSides } from "../shared/workflow-edge.mjs";
-import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
+import { resetWorkflowLineShape, routeWorkflowEdges, workflowEdgeLabel, workflowLineCanBePlaced, workflowLineStyles,
+  workflowPolylineCanBePlaced, workflowPort, workflowPortLocks, workflowPortSides } from "../shared/workflow-edge.mjs";
+import { beginLineAdjustment, lineHit, moveWorkflowLine, moveWorkflowSegment, restoreWorkflowPolyline } from "../shared/workflow-edge-edit.mjs";
 import { planWorkflowLayout, workflowBounds, workflowFitZoom } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { workflowFolderMoveError, workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
@@ -32,7 +33,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let tab = "graph", selected = null, drawer = null, codeEditor = null, expandedAgent = null;
   let zoom = 1, drag = null, linking = null, connecting = null, dirty = false, saveTimer, saving = Promise.resolve();
   let fitOnOpen = false;
-  let selectedNodes = new Set(), marquee = null;
+  let selectedNodes = new Set(), selectedEdges = new Set(), marquee = null;
   const editUndo = new WorkflowUndo();
   const modelLists = new Map();
   let activeRun = null, runDetail = null, loading = false, readEpoch = 0, deleting = false;
@@ -137,6 +138,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     workflow = restored;
     const ids = new Set(["__start__", "__end__", ...workflow.nodes.map(node => node.id)]);
     selectedNodes = new Set([...selectedNodes].filter(id => ids.has(id)));
+    selectedEdges = new Set(workflow.edges.filter(edge => selectedEdges.has(edge.id)).map(edge => edge.id));
     if (!ids.has(selected)) selected = null;
     if (drawer?.type === "node" && !workflow.nodes.some(node => node.id === drawer.id)) drawer = null;
     if (drawer?.type === "edge") { const edge = workflow.edges.find(edge => edge.id === drawer.edge.id); drawer = edge ? { ...drawer, edge } : null; }
@@ -215,7 +217,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     editUndo.bind(workflow);
     monitorEpoch++;
     runModulePath = [];
-    selectedNodes.clear(); drag = null; marquee = null; linking = null;
+    selectedNodes.clear(); selectedEdges.clear(); drag = null; marquee = null; linking = null;
     tab = "graph"; selected = null; drawer = null; activeRun = null; runDetail = null; monitoring = false; autoFollow = true; awaitedNative = null; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = "";
     renderWorkflow(); sidebar("workflows"); await syncRun();
   }
@@ -756,7 +758,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const epoch = ++monitorEpoch;
     if (id === "pending") return;
     runModulePath = [];
-    selectedNodes.clear(); selected = null;
+    selectedNodes.clear(); selectedEdges.clear(); selected = null;
     autoFollow = false; awaitedNative = null; checkpointSelected = null; checkpointData = { checkpoints: [] }; checkpointError = ""; drawer = null;
     if (!id) { monitoring = false; activeRun = null; runDetail = null; renderWorkflow(); return; }
     const requested = selectedId, detail = await call("workflowRun", { id });
@@ -774,7 +776,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const detail = await call("workflowRun", { id: candidate });
       if (getView() !== "workflows" || requested !== selectedId || epoch !== monitorEpoch) return;
       const switched = !monitoring || activeRun !== candidate || !runDetail?.workflow !== !detail.workflow;
-      if (switched) { selectedNodes.clear(); selected = null; runModulePath = []; }
+      if (switched) { selectedNodes.clear(); selectedEdges.clear(); selected = null; runModulePath = []; }
       if (activeRun !== candidate) { checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = ""; }
       activeRun = candidate; runDetail = detail; monitoring = true; awaitedNative = null;
       if (switched && ["graph", "state"].includes(tab)) { drawer = null; renderWorkflow(); }
@@ -825,7 +827,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#flow-primary").innerHTML = `<div class="run-watch" id="run-watch"></div><div class="graph-toolbar" ${monitoring ? "hidden" : ""}><select id="node-kind" aria-label="节点类型">${Object.entries(NODE_TYPES).map(([value, name]) => `<option value="${value}">${name}</option>`).join("")}</select><button class="button" id="add-node">添加节点</button><button class="button subtle" id="add-edge">添加连线</button><button class="button subtle" id="auto-layout">自动布局</button><span class="graph-zoom"><button class="icon-button" id="zoom-out" aria-label="缩小流程图">−</button><span id="zoom-label">${Math.round(zoom * 100)}%</span><button class="icon-button" id="zoom-in" aria-label="放大流程图">+</button></span></div><div class="graph-canvas" id="graph-canvas" tabindex="0" aria-label="流程画布"><svg id="workflow-graph" role="img" aria-label="工作流图"></svg></div>`;
     renderWatch();
     $("#add-node").onclick = addNode;
-    $("#add-edge").onclick = () => { selectedNodes.clear(); selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), autoRoute: true, source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); };
+    $("#add-edge").onclick = () => { selectedNodes.clear(); selectedEdges.clear(); selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), autoRoute: true, source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); drawGraph(); };
     const autoLayout = $("#auto-layout");
     autoLayout.onclick = () => act(async () => {
       autoLayout.disabled = true;
@@ -837,11 +839,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         if (!autoLayout.isConnected || initial !== JSON.stringify(workflow) || drag || linking || marquee) return;
         for (const [id, { x, y }] of plan.positions) setPosition(id, x, y);
         for (const edge of workflow.edges) {
-          clearEdgeBend(edge);
+          restoreAutoRoute(edge);
           delete edge.labelOffset;
-          delete edge.sourceSide;
-          delete edge.targetSide;
-          edge.autoRoute = true;
         }
         fitOnOpen = true;
         change();
@@ -859,6 +858,39 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const canvas = $("#graph-canvas");
     canvas.classList.toggle("edge-editable", !monitoring);
     bindWheelZoom(canvas, { stepZoom, anchorToPointer: false, isInteracting: () => drag || marquee || linking });
+    canvas.oncontextmenu = event => {
+      if (monitoring || drag || marquee || linking) return;
+      const svg = $("#workflow-graph");
+      const label = event.target.closest("[data-edge-label]")?.dataset.edgeLabel;
+      const wire = hitGraphLine(svg, event, point(event), Boolean(label));
+      const edge = workflow.edges.find(item => item.id === (wire?.id || label));
+      if (!edge) return;
+      event.preventDefault();
+      if (!selectedEdges.has(edge.id)) selectEdges([edge.id]);
+      const batch = workflow.edges.filter(item => selectedEdges.has(item.id));
+      const anchor = () => canvas.querySelector(`[data-edge="${CSS.escape(edge.id)}"]`);
+      anchor()?.setAttribute("tabindex", "-1");
+      const apply = edit => {
+        for (const item of batch) edit(item);
+        change();
+        if (batch.includes(drawer?.edge)) renderDrawer();
+        canvas.focus({ preventScroll: true });
+      };
+      openContextMenu({
+        anchor, label: "线条风格", point: { x: event.clientX, y: event.clientY }, onError: error => toast(error.message),
+        items: [
+          ...Object.entries(workflowLineStyles).map(([style, name]) => ({
+            id: `line-style-${style}`, label: name, checked: batch.every(item => (item.lineStyle || "curve") === style),
+            action: () => apply(item => setLineStyle(item, style)),
+          })),
+          { id: "line-reset", label: "恢复自动走线", action: () => apply(restoreAutoRoute) },
+          { id: "line-select-all", label: "全选连线", action: () => {
+            selectEdges($("#workflow-graph")._edgeRoutes.keys());
+            canvas.focus({ preventScroll: true });
+          } },
+        ],
+      });
+    };
     canvas.onpointerdown = event => {
       if (monitoring || event.button !== 0) return;
       canvas.focus({ preventScroll: true });
@@ -883,18 +915,29 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         const route = svg._edgeRoutes.get(edgeId);
         if (!route) return;
         const edge = workflow.edges.find(item => item.id === edgeId);
+        if (event.ctrlKey || event.metaKey) {
+          const ids = new Set(selectedEdges);
+          if (ids.has(edgeId)) ids.delete(edgeId); else ids.add(edgeId);
+          selectEdges(ids);
+          event.preventDefault();
+          return;
+        }
         const labelAnchor = !wire
           ? { x: at.x - route.labelX + route.labelAnchor.x, y: at.y - route.labelY + route.labelAnchor.y }
           : null;
-        const line = wire ? beginLineAdjustment(route, wire.hit) : null;
-        if (!labelAnchor && !line) { selectEdge(edge); return; }
+        const segment = wire && edge.lineStyle === "orthogonal" && route.waypoints
+          ? { points: route.waypoints, index: wire.hit.index, start: at } : null;
+        const line = wire && !segment ? beginLineAdjustment(route, wire.hit) : null;
+        if (!labelAnchor && !line && !segment) { selectEdge(edge); return; }
         clearTimeout(saveTimer);
-        drag = { edge, labelAnchor, line, sourceSide: route.sourceSide, targetSide: route.targetSide,
+        drag = { edge, labelAnchor, line, segment, lockedPorts: workflowPortLocks(edge),
+          sourceSide: route.sourceSide, targetSide: route.targetSide,
           clientX: event.clientX, clientY: event.clientY,
           moved: false, before: structuredClone(workflow) };
         canvas.setPointerCapture(event.pointerId); event.preventDefault(); return;
       }
       const node = event.target.closest("[data-node]");
+      selectedEdges.clear();
       if (node) {
         const id = node.dataset.node;
         if (event.ctrlKey) {
@@ -969,10 +1012,21 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (drag) {
         if (drag.edge && drag.moved) setEdgeDragPosition(drag, point(event));
         const completed = drag; drag = null;
-        if (completed.moved) change();
+        if (completed.edge && completed.applied) change();
+        else if (completed.edge && completed.moved) drawGraph();
+        else if (completed.moved) {
+          const moved = new Set(completed.nodes.map(node => node.id));
+          const routes = $("#workflow-graph")._edgeRoutes;
+          for (const edge of workflow.edges) {
+            if ((moved.has(edge.source) || moved.has(edge.target)) && routes.get(edge.id)?.recovered)
+              resetWorkflowLineShape(edge);
+          }
+          change();
+        }
         else if (completed.edge) selectEdge(completed.edge);
         else if (selectedNodes.size === 1) selectNode(completed.id);
-        if (!completed.moved && dirty && autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650);
+        if ((!completed.moved || completed.edge && !completed.applied) && dirty && autoSaveEnabled())
+          saveTimer = setTimeout(() => act(saveWorkflow), 650);
       }
       if (marquee) { marquee = null; drawGraph(); }
     };
@@ -982,6 +1036,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (event.key === "Escape") { event.preventDefault(); cancelGraphGesture(); }
       if (monitoring || drag || marquee || linking || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "a") return;
       event.preventDefault();
+      if (selectedEdges.size) {
+        selectEdges($("#workflow-graph")._edgeRoutes.keys());
+        return;
+      }
       selectedNodes = new Set(positions().map(node => node.id));
       selected = null; connecting = null;
       if (drawer) { drawer = null; renderDrawer(); }
@@ -1009,7 +1067,20 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function clearEdgeBend(edge) {
     delete edge.manualCurve;
+    delete edge.manualPolyline;
     delete edge.bendOffset;
+  }
+  function restoreAutoRoute(edge) {
+    clearEdgeBend(edge);
+    delete edge.sourceSide;
+    delete edge.targetSide;
+    edge.autoRoute = true;
+  }
+  function setLineStyle(edge, style) {
+    if (style === "orthogonal" && edge.lineStyle !== style && (edge.manualCurve || edge.bendOffset))
+      resetWorkflowLineShape(edge);
+    edge.lineStyle = style;
+    edge.autoRoute = true;
   }
   function hitGraphLine(svg, event, point, onLabel) {
     const selectedEdge = drawer?.edge?.id;
@@ -1025,14 +1096,24 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     }
     return best;
   }
-  function setEdgeDragPosition({ edge, labelAnchor, line, sourceSide, targetSide }, at) {
-    if (line) {
+  function setEdgeDragPosition(gesture, at) {
+    const { edge, labelAnchor, line, segment, sourceSide, targetSide, lockedPorts } = gesture;
+    if (segment) {
+      const { points, index, start } = segment;
+      const shape = moveWorkflowSegment(points, index, start, at);
+      const waypoints = restoreWorkflowPolyline(points[0], points.at(-1), shape);
+      if (!workflowPolylineCanBePlaced(positions(), waypoints, sourceSide, targetSide)) return;
+      clearEdgeBend(edge);
+      Object.assign(edge, { sourceSide, targetSide, manualPolyline: { ...shape, lockedPorts } });
+    } else if (line) {
       const curve = moveWorkflowLine(line, at);
-      if (workflowLineCanBePlaced(positions(), line.from, line.to, curve)) {
-        Object.assign(edge, { sourceSide, targetSide, manualCurve: curve });
-      }
+      if (!workflowLineCanBePlaced(positions(), line.from, line.to, curve)) return;
+      clearEdgeBend(edge);
+      Object.assign(edge, { sourceSide, targetSide, manualCurve: { ...curve, lockedPorts } });
+    } else {
+      edge.labelOffset = { x: Math.round(at.x - labelAnchor.x), y: Math.round(at.y - labelAnchor.y) };
     }
-    else edge.labelOffset = { x: Math.round(at.x - labelAnchor.x), y: Math.round(at.y - labelAnchor.y) };
+    gesture.applied = true;
   }
   function selectionBox() { const x = Math.min(marquee.start.x, marquee.end.x), y = Math.min(marquee.start.y, marquee.end.y); return { x, y, width: Math.abs(marquee.end.x - marquee.start.x), height: Math.abs(marquee.end.y - marquee.start.y) }; }
   function point(event) { const svg = $("#workflow-graph"); return new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse()); }
@@ -1049,8 +1130,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       return source && target ? [{ ...edge, source, target, label: workflowEdgeLabel(edge, conditionalSources.has(edge.source)) }] : [];
     });
     const routeKey = JSON.stringify([nodes.map(({ id, x, y, width, height }) => [id, x, y, width, height]),
-      edges.map(({ id, source, target, sourceSide, targetSide, autoRoute, feedback, manualCurve, bendOffset, label, labelOffset }) =>
-        [id, source.id, target.id, sourceSide, targetSide, autoRoute, feedback, manualCurve, bendOffset, label, labelOffset])]);
+      edges.map(({ id, source, target, sourceSide, targetSide, autoRoute, feedback, lineStyle, manualCurve, manualPolyline, bendOffset, label, labelOffset }) =>
+        [id, source.id, target.id, sourceSide, targetSide, autoRoute, feedback, lineStyle, manualCurve, manualPolyline, bendOffset, label, labelOffset])]);
     if (svg._routeKey !== routeKey) {
       svg._routes = routeWorkflowEdges(nodes, edges);
       svg._edgeRoutes = new Map(edges.map((edge, index) => [edge.id, svg._routes[index]]));
@@ -1073,7 +1154,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const edgeMarkup = edges.map((edge, index) => {
       const { source, target } = edge;
       const { d } = routes[index];
-      const selectedClass = drawer?.edge?.id === edge.id ? "selected" : "";
+      const selectedClass = selectedEdges.has(edge.id) ? "selected" : "";
       const stateClass = visual.edges.has(`${tracePath(source.id)}:${tracePath(target.id)}`) ? (states.get(target.id) === "running" ? "running" : "traversed") : "";
       return `<g class="graph-edge ${selectedClass} ${stateClass}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" stroke-linejoin="round" marker-end="url(#flow-arrow)"/></g>`;
     }).join("");
@@ -1114,10 +1195,17 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if ($("#zoom-label")) $("#zoom-label").textContent = `${Math.round(zoom * 100)}%`;
   }
   function selectEdge(edge) {
-    selectedNodes.clear(); selected = null; drawer = { type: "edge", edge };
+    selectedNodes.clear(); selectedEdges = new Set([edge.id]); selected = null; drawer = { type: "edge", edge };
     renderDrawer(); drawGraph();
   }
-  function selectNode(id) { selectedNodes = new Set([id]); if (monitoring) { selected = id; drawer = { type: "run-node", id }; renderDrawer(); drawGraph(); return; } if (id.startsWith("__")) { selected = null; drawer = { type: "settings" }; } else { selected = id; drawer = { type: "node", id }; } renderDrawer(); drawGraph(); }
+  function selectEdges(ids) {
+    selectedEdges = new Set(ids); selectedNodes.clear(); selected = null; connecting = null;
+    if (drawer && (selectedEdges.size !== 1 || !selectedEdges.has(drawer.edge?.id))) {
+      drawer = null; renderDrawer();
+    }
+    drawGraph();
+  }
+  function selectNode(id) { selectedEdges.clear(); selectedNodes = new Set([id]); if (monitoring) { selected = id; drawer = { type: "run-node", id }; renderDrawer(); drawGraph(); return; } if (id.startsWith("__")) { selected = null; drawer = { type: "settings" }; } else { selected = id; drawer = { type: "node", id }; } renderDrawer(); drawGraph(); }
   function addNode() {
     const type = $("#node-kind").value, id = `node_${crypto.randomUUID().slice(0, 8)}`;
     const last = workflow.nodes.at(-1);
@@ -1165,7 +1253,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const options = (current, source) => [source ? { id: "__start__", name: "开始" } : { id: "__end__", name: "结束" }, ...workflow.nodes].map(node => `<option value="${e(node.id)}" ${node.id === current ? "selected" : ""}>${e(node.name)}</option>`).join("");
       const sideOptions = current => '<option value="">自动</option>' + Object.entries(workflowPortSides)
         .map(([side, label]) => `<option value="${side}" ${side === current ? "selected" : ""}>${label}边</option>`).join("");
+      const styleOptions = Object.entries(workflowLineStyles).map(([id, name]) =>
+        `<option value="${id}" ${(edge.lineStyle || "curve") === id ? "selected" : ""}>${e(name)}</option>`).join("");
       body = `<div class="form-field"><label>从</label><select id="edge-source">${options(edge.source, true)}</select><select id="edge-source-side" aria-label="出线端口">${sideOptions(edge.sourceSide)}</select></div><div class="form-field"><label>到</label><select id="edge-target">${options(edge.target, false)}</select><select id="edge-target-side" aria-label="入线端口">${sideOptions(edge.targetSide)}</select></div><label class="checkbox-label"><input type="checkbox" id="edge-conditional" ${edge.condition ? "checked" : ""}>满足条件才走这条连线</label>${edge.condition ? `<div class="form-field"><label>判断字段</label><select id="edge-field">${stateOptions(edge.condition.field)}</select></div><div class="form-field"><label>比较方式</label><select id="edge-op">${Object.entries(OPERATORS).map(([id, name]) => `<option value="${id}" ${edge.condition.op === id ? "selected" : ""}>${name}</option>`).join("")}</select></div><div class="form-field"><label>比较值</label><input id="edge-value" value="${e(typeof edge.condition.value === "string" ? edge.condition.value : JSON.stringify(edge.condition.value))}" ${edge.condition.op === "truthy" ? "disabled" : ""}><div class="help">true / false 表示是或否，数字按数值比较。</div></div>` : '<p class="code-note">有其他条件连线时，这条表示“否则”；没有条件时直接执行下一步。</p>'}<button class="button ${drawer.fresh ? "primary" : "danger"}" id="edge-action">${drawer.fresh ? "添加连线" : "删除连线"}</button>${drawer.fresh ? "" : '<button class="button subtle" id="edge-reset-route">恢复自动走线</button>'}`;
+      body = `<div class="form-field"><label for="edge-line-style">线条风格</label><select id="edge-line-style">${styleOptions}</select></div>${body}`;
     } else if (drawer.type === "source") { title = "LangGraph 代码"; body = '<p class="code-note">这份源码由流程生成，运行器直接编译执行。</p><div id="full-code-editor" class="python-editor full-code"></div>'; }
     else if (drawer.type === "run") { title = "运行测试"; body = `<div class="form-field"><label>工作目录</label><div class="input-action"><input id="flow-run-cwd" value="${e(workflow.cwd || "")}" placeholder="选择工作目录"><button class="button" id="flow-run-folder">浏览</button></div></div>${workflow.fields.filter(field => (field.input ?? (field.name === "input"))).map(field => `<div class="form-field"><label>${e(field.name)} <span class="small-note">${e(field.description || FIELD_TYPES[field.type])}</span></label><textarea data-run-field="${e(field.name)}" rows="4">${e(field.type === "string" ? field.default : JSON.stringify(field.default))}</textarea></div>`).join("")}<button class="button primary" id="start-flow-run">开始测试</button><p class="code-note">测试当前草稿，不改变启用状态。Agent 节点使用本机模型额度。</p>`; }
     else if (drawer.type === "run-detail") { title = "执行详情"; body = `<div id="flow-run-detail">${runDetailMarkup()}</div>`; }
@@ -1327,11 +1418,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         if (!drawer.fresh) change();
       };
       $("#flow-drawer").querySelectorAll("input, select").forEach(input => input.oninput = () => { update(); if (["edge-conditional", "edge-op"].includes(input.id)) renderDrawer(); });
-      $("#edge-action").onclick = () => { update(); if (drawer.fresh) workflow.edges.push(edge); else workflow.edges = workflow.edges.filter(item => item.id !== edge.id); drawer = null; change(); renderDrawer(); };
+      $("#edge-line-style").oninput = event => {
+        setLineStyle(edge, event.target.value);
+        if (!drawer.fresh) change();
+        renderDrawer();
+      };
+      $("#edge-action").onclick = () => { update(); if (drawer.fresh) workflow.edges.push(edge); else { workflow.edges = workflow.edges.filter(item => item.id !== edge.id); selectedEdges.delete(edge.id); } drawer = null; change(); renderDrawer(); };
       if ($("#edge-reset-route")) $("#edge-reset-route").onclick = () => {
-        clearEdgeBend(edge);
-        delete edge.sourceSide; delete edge.targetSide;
-        edge.autoRoute = true;
+        restoreAutoRoute(edge);
         change();
         renderDrawer();
       };

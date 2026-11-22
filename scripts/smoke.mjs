@@ -2243,6 +2243,88 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.deepEqual(await stackedSides(), ["bottom", "right"]);
   console.log("PASS four ports, vertical connection at 60%, endpoint reconnection, reload, single-edge reset and undo");
 
+  const styleFlow = createWorkflow("", "code");
+  styleFlow.name = "连线风格验收";
+  styleFlow.positions = { start: { x: 24, y: 161 }, end: { x: 810, y: 161 } };
+  styleFlow.nodes = [{ ...step, id: "left_step", x: 185, y: 145 },
+    { ...step, id: "right_step", x: 535, y: 145 }];
+  styleFlow.edges = [
+    { id: "style-start", source: "__start__", target: "left_step", autoRoute: true },
+    { id: "style-main", source: "left_step", target: "right_step", autoRoute: true },
+    { id: "style-end", source: "right_step", target: "__end__", autoRoute: true },
+  ];
+  await page.evaluate(workflow => window.desk.call("saveWorkflow", { workflow }), styleFlow);
+  await page.locator("#back-workflows").click();
+  await page.locator(`[data-workflow="${styleFlow.id}"]`).click();
+  const styleLine = page.locator('[data-edge="style-main"] .edge-hit');
+  const pointOnStyledLine = (shape = styleLine) => shape.evaluate(line => {
+    const point = line.getPointAtLength(line.getTotalLength() / 2);
+    return new DOMPoint(point.x, point.y).matrixTransform(line.getScreenCTM()).toJSON();
+  });
+  const openStyles = async () => {
+    const at = await pointOnStyledLine();
+    await page.mouse.click(at.x, at.y, { button: "right" });
+  };
+  await openStyles();
+  const styles = page.getByRole("menu", { name: "线条风格" });
+  await styles.getByRole("menuitemradio", { name: "直角" }).click();
+  const styleStart = await styleLine.getAttribute("d");
+  const pull = await pointOnStyledLine();
+  await dragEdge(pull.x, pull.y, 0, 40);
+  const rightAngles = await styleLine.getAttribute("d");
+  assert.notEqual(rightAngles, styleStart);
+  assert.doesNotMatch(rightAngles, / C/);
+  assert.equal((rightAngles.match(/ L/g) || []).length, 5);
+  await openStyles();
+  assert.equal(await styles.getByRole("menuitemradio", { name: "直角" }).getAttribute("aria-checked"), "true");
+  await styles.getByRole("menuitemradio", { name: "曲线" }).click();
+  assert.match(await styleLine.getAttribute("d"), / C/);
+  await waitForAsync(async id => {
+    const { workflows } = await window.desk.call("getPlatform");
+    const { edges } = workflows.find(item => item.id === id).draft;
+    const styled = edges.find(edge => edge.id === "style-main");
+    return styled.lineStyle === "curve" && styled.manualPolyline && edges.filter(edge => edge.lineStyle).length === 1;
+  }, styleFlow.id);
+  await page.reload();
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${styleFlow.id}"]`).click();
+  assert.match(await styleLine.getAttribute("d"), / C/);
+  const toggleLine = async id => {
+    const at = await pointOnStyledLine(page.locator(`[data-edge="${id}"] .edge-hit`));
+    await page.keyboard.down("Control");
+    try { await page.mouse.click(at.x, at.y); }
+    finally { await page.keyboard.up("Control"); }
+  };
+  const selectedLines = () => page.locator(".graph-edge.selected").evaluateAll(items => items.map(item => item.dataset.edge));
+  await toggleLine("style-main");
+  await toggleLine("style-end");
+  assert.deepEqual(await selectedLines(), ["style-main", "style-end"]);
+  await toggleLine("style-end");
+  assert.deepEqual(await selectedLines(), ["style-main"]);
+  await toggleLine("style-end");
+  await openStyles();
+  await styles.getByRole("menuitemradio", { name: "直角" }).click();
+  const savedStyles = async expected => waitForAsync(async ({ id, expected }) => {
+    const { workflows } = await window.desk.call("getPlatform");
+    const names = workflows.find(item => item.id === id).draft.edges.map(edge => edge.lineStyle || null);
+    return JSON.stringify(names) === JSON.stringify(expected);
+  }, { id: styleFlow.id, expected });
+  await savedStyles([null, "orthogonal", "orthogonal"]);
+  await page.keyboard.press("Control+z");
+  await savedStyles([null, "curve", null]);
+  await page.keyboard.press("Control+a");
+  assert.deepEqual(await selectedLines(), ["style-start", "style-main", "style-end"]);
+  await openStyles();
+  await styles.getByRole("menuitemradio", { name: "曲线" }).click();
+  await savedStyles(["curve", "curve", "curve"]);
+  await openStyles();
+  await styles.getByRole("menuitem", { name: "恢复自动走线" }).click();
+  await waitForAsync(async id => {
+    const { workflows } = await window.desk.call("getPlatform");
+    return workflows.find(item => item.id === id).draft.edges.every(edge => edge.autoRoute && !edge.manualCurve && !edge.manualPolyline && edge.lineStyle === "curve");
+  }, styleFlow.id);
+  console.log("PASS line styles, segment drag, reload, Ctrl-click and Ctrl+A batch editing, single undo and automatic reset");
+
   const compact = paperAnalysisWorkflow({ agentId: "dsh", script: "fixture.py", zotero: "fixture",
     translation: "fixture", pdfPython: "python", defaultCwd: home });
   await page.evaluate(workflow => window.desk.call("saveWorkflow", { workflow }), compact);

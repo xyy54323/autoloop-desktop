@@ -1420,6 +1420,7 @@ main {
 .sidebar-rename input { min-width: 0; width: 100%; border: 1px solid #9aa99f; border-radius: 3px; background: #fff; font-size: 15px; padding: 2px 4px; }
 .context-menu { position: fixed; z-index: 50; min-width: 164px; max-width: calc(100vw - 16px); padding: 5px; background: #fff; border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 5px 20px #1f293722; }
 .context-menu > button { display: block; width: 100%; padding: 7px 11px; text-align: left; border-radius: 4px; font-size: 14px; }
+.context-menu > button[aria-checked="true"]::after { content: "✓"; float: right; margin-left: 18px; color: var(--accent); }
 .context-menu > button:hover, .context-menu > button:focus { background: #eff2f4; outline: none; }
 .context-menu > button.danger { color: var(--danger); }
 .context-menu > button.danger:hover, .context-menu > button.danger:focus { background: #fbefef; }

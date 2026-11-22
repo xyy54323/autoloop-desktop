@@ -24,7 +24,8 @@ export function openContextMenu({ items, anchor, point, onError, label = "工作
   for (const item of items) {
     const button = document.createElement("button");
     button.type = "button";
-    button.setAttribute("role", "menuitem");
+    button.setAttribute("role", item.checked === undefined ? "menuitem" : "menuitemradio");
+    if (item.checked !== undefined) button.setAttribute("aria-checked", String(item.checked));
     button.dataset.menuAction = item.id;
     button.textContent = item.label;
     if (item.danger) button.className = "danger";

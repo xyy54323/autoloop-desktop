@@ -314,10 +314,11 @@ test("published literature research downloads, translates and analyzes local PDF
   assert.equal((await desk.platform.read()).revision, settings.revision);
   const moved = structuredClone(settings.workflows.find(item => item.id === research.id).draft);
   moved.nodes.find(item => item.id === "read_project").y -= 25;
+  moved.edges.find(item => item.id === "prepare-read_project").lineStyle = "orthogonal";
   await publish(moved);
   const movedRevision = settings.revision;
   await upgradeInstalledPaperResearch(desk);
-  assert.equal((await desk.platform.read()).revision, movedRevision, "migration preserves a later manual layout");
+  assert.equal((await desk.platform.read()).revision, movedRevision, "migration preserves the user's layout and line style");
 
   const pdf = path.join(home, "sample.pdf");
   const quote = "We measure precision only on a single held-out test collection.";
