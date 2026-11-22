@@ -1,14 +1,17 @@
+import hashlib
 import json
 import os
 import re
-import subprocess
 from collections import Counter
 from itertools import islice
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 PROJECT = "结合当前项目"
 DIRECTION = "仅按研究方向"
+PROJECT_SESSION = "paper-research-project"
+METHOD_BATCH_SIZE = 12
 SOURCE_TYPES = {".c", ".h", ".cpp", ".dart", ".go", ".java", ".js", ".jsx", ".md", ".ps1", ".py",
                 ".rs", ".sh", ".sv", ".ts", ".tsx", ".txt", ".v", ".vhd", ".vue"}
 SKIP_FOLDERS = {"artifacts", "build", "dist", "node_modules", "target", "vendor", "__pycache__", "文献研究"}
@@ -137,7 +140,8 @@ def research_basis(state, context, analysis, agent, prompt, project):
     cwd = context.request["cwd"] if project else context.request["runDirectory"]
     if project:
         scope["project_excerpts"] = project_material(cwd, direction, inventory=True)
-    update = context.agent(agent, prompt, "scope_draft", scope, list(scope), cwd=cwd)
+    session = {"run_session": PROJECT_SESSION} if project else {}
+    update = context.agent(agent, prompt, "scope_draft", scope, list(scope), cwd=cwd, **session)
     raw = analysis["decoded_object"](update["scope_draft"])
     basis = {"summary": clean(raw.get("summary")), "domain": clean(raw.get("domain")), "methods": []}
     if not basis["summary"] or not basis["domain"]:
@@ -225,22 +229,58 @@ def method_updates(previous, raw, functions, root, analysis):
     return list(methods.values())
 
 
+def read_method_batch(batch, domain, topic, context, analysis, agent, prompt, root):
+    data = {"functions": batch, "domain": domain, "input": topic}
+    key = hashlib.sha256(json.dumps([agent, prompt, data], sort_keys=True).encode()).hexdigest()
+    checkpoint = Path(context.request["runDirectory"]) / "agent-cache" / "research-methods" / f"{key}.json"
+    if checkpoint.is_file():
+        return json.loads(checkpoint.read_text(encoding="utf-8"))
+    # Keep using the inventory session across batches, including when the node is retried.
+    update = context.agent(agent, prompt, "scope_draft", data, list(data), cwd=str(root),
+                           run_session=PROJECT_SESSION)
+    raw = analysis["decoded_object"](update["scope_draft"]).get("results")
+    results = {row.get("function_id"): row["methods"] for row in raw
+               if isinstance(row, dict) and isinstance(row.get("function_id"), str)
+               and isinstance(row.get("methods"), list)} if isinstance(raw, list) else {}
+    validated = {}
+    for function in batch:
+        key = function["id"]
+        if key not in results:
+            continue
+        rows = [{**row, "function_id": key} for row in results[key] if isinstance(row, dict)]
+        validated[key] = method_updates([], rows, [function], root, analysis)
+        for method in validated[key]:
+            del method["id"]
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    temporary = NamedTemporaryFile(mode="w", encoding="utf-8", dir=checkpoint.parent, delete=False)
+    staged = Path(temporary.name)
+    try:
+        with temporary:
+            json.dump(validated, temporary, ensure_ascii=False)
+        staged.replace(checkpoint)
+    finally:
+        staged.unlink(missing_ok=True)
+    return validated
+
+
 def inspect_functions(functions, methods, domain, topic, context, analysis, agent, prompt):
     root = Path(context.request["cwd"]).resolve()
+    # Group nearby entry points while keeping prompts a bounded size.
+    ordered = sorted(functions, key=lambda function: function["source"]["path"].casefold())
+    results = {}
+    for start in range(0, len(ordered), METHOD_BATCH_SIZE):
+        batch = ordered[start:start + METHOD_BATCH_SIZE]
+        results.update(read_method_batch(batch, domain, topic, context, analysis, agent, prompt, root))
+    # Assign method IDs in inventory order. Recheck citations when reusing a completed batch.
+    rows = [row for function in functions for row in results.get(function["id"], [])]
+    methods = method_updates(methods, rows, functions, root, analysis)
+    covered = {method["function_id"] for method in methods}
     failures = []
     for function in functions:
-        data = {"function": function, "domain": domain, "input": topic}
-        try:
-            update = context.agent(agent, prompt, "scope_draft", data, list(data), cwd=str(root))
-            raw = analysis["decoded_object"](update["scope_draft"])
-            rows = [{**row, "function_id": function["id"]} for row in raw.get("methods", [])
-                    if isinstance(row, dict)] if isinstance(raw.get("methods"), list) else []
-            previous_count = len(methods)
-            methods = method_updates(methods, rows, [function], root, analysis)
-            if len(methods) == previous_count:
-                failures.append(f"{function['name']} · 暂无可核对的技术依据，将保留功能场景检索")
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            failures.append(f"{function['name']} · 技术核对未完成，将保留功能场景检索")
+        key = function["id"]
+        if key not in covered:
+            reason = "暂无可核对的技术依据" if key in results else "技术核对未完成"
+            failures.append(f"{function['name']} · {reason}，将保留功能场景检索")
     return methods, failures
 
 

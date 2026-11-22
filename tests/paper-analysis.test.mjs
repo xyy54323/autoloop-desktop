@@ -437,6 +437,7 @@ class Fixture(runtime.WorkflowContext):
             expected = request["runDirectory"] if step == "define_direction" else request["cwd"]
             assert kwargs["cwd"] == expected
             if step == "read_project":
+                assert kwargs["run_session"] == "paper-research-project"
                 assert {"path":"prototype.txt","lines":[{"line":1,"text":"Uses isolated device sessions"}]} in state["project_excerpts"]
                 assert "camera.vue" in {entry["path"] for entry in state["project_excerpts"]}
                 functions = [
@@ -448,25 +449,34 @@ class Fixture(runtime.WorkflowContext):
                 ]
             else:
                 assert "project_excerpts" not in state
+                assert "run_session" not in kwargs
                 functions = []
             return {output:json.dumps({"summary":"研究远程实验","domain":"远程设备实验","functions":functions})}
         if step == "inspect_function_methods":
             assert not queries_used and kwargs["cwd"] == request["cwd"]
+            assert kwargs["run_session"] == "paper-research-project"
+            assert {function["id"] for function in state["functions"]} == {"F1", "F2"}
             methods = [
                 {"name":"会话隔离","problem":"避免实验互相干扰","mechanism":"按设备会话隔离",
                  "variant":"current","source":{**source,"line":2}},
                 {"name":"共享控制器","problem":"调度实验会话","mechanism":"使用共享嵌入式控制器",
                  "variant":"historical","source":historical},
-            ] if state["function"]["id"] == "F1" else []
-            return {output:json.dumps({"methods":methods})}
+            ]
+            return {output:json.dumps({"results":[
+                {"function_id":"F999","methods":methods},
+                {"function_id":"F2","methods":[{**methods[0],"source":{**source,"quote":"Missing source"}}]},
+                {"function_id":"F1","methods":methods},
+            ]})}
         if step in ("plan_search", "revise_search"):
             assert not queries_used
             correction = step == "revise_search" and kwargs["cwd"] == request["cwd"]
             if correction:
-                if "function" in state:
-                    assert state["function"]["id"] == "F3"
-                    return {output:json.dumps({"methods":[{"name":"分阶段切换","problem":"避免误接通",
-                        "mechanism":"先关断再改址后接通","variant":"current","source":switch}]})}
+                if "functions" in state:
+                    assert kwargs["run_session"] == "paper-research-project"
+                    assert [function["id"] for function in state["functions"]] == ["F3"]
+                    return {output:json.dumps({"results":[{"function_id":"F3",
+                        "methods":[{"name":"分阶段切换","problem":"避免误接通",
+                                    "mechanism":"先关断再改址后接通","variant":"current","source":switch}]}]})}
                 assert state["feedback"] == "revised scope"
                 return {output:json.dumps({"function_updates":[
                     {"id":"F1","outcome":"同时保持两名学生的独立会话","source":test},
@@ -558,6 +568,8 @@ class Fixture(runtime.WorkflowContext):
         raise AssertionError(step)
 runtime.WorkflowContext = Fixture
 request = json.loads(Path(sys.argv[1]).read_text(encoding="utf8"))
+if mode != "supported":
+    request["runDirectory"] += "-" + mode
 scope = {}
 exec(request["source"],scope)
 initial = {field["name"]:field["default"] for field in request["workflow"]["fields"]}
@@ -590,7 +602,7 @@ assert prepared["__interrupt__"][0].value["node"] == "review_search_plan"
 assert prepared["__interrupt__"][0].value["options"] == ["批准检索", "退回修改"]
 assert not queries_used
 if mode == "supported":
-    initial_steps = ["read_project", "inspect_function_methods", "inspect_function_methods", "plan_search", "plan_search"]
+    initial_steps = ["read_project", "inspect_function_methods", "plan_search", "plan_search"]
     assert agent_steps == initial_steps
     assert {row["target"] for row in prepared["proposed_search"]["queries"]} == {"领域", "F1", "F2", "M1", "M2"}
     assert prepared["proposed_search"]["functions"][0]["validation"] == "实机已验证"

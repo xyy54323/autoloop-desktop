@@ -14,15 +14,20 @@ async function atomic(file, data) {
   try { await writeFile(temporary, JSON.stringify(data), { mode: 0o600 }); await replaceFile(temporary, file); } finally { await unlink(temporary).catch(() => {}); }
 }
 
-async function updateSession({ file, key, previousSession }, saved) {
+async function updateSession({ file, key, previousSession, runLocal }, saved) {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const database = new DatabaseSync(file, { timeout: 5000 });
   try {
     database.exec("CREATE TABLE IF NOT EXISTS sessions (scope TEXT PRIMARY KEY, session TEXT NOT NULL, cost REAL)");
     if (saved) {
-      database.prepare("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)").run(key, saved.session, saved.cost ?? null);
+      const sql = runLocal
+        ? "INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET cost = excluded.cost WHERE session = excluded.session"
+        : "INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)";
+      if (!database.prepare(sql).run(key, saved.session, saved.cost ?? null).changes)
+        throw new Error("Agent 返回了不同的运行内会话");
       return;
     }
+    if (runLocal) return database.prepare("SELECT session, cost FROM sessions WHERE scope = ?").get(key);
     // An empty row records that the old session has been claimed, including during a parallel call.
     database.exec("BEGIN IMMEDIATE");
     const retained = database.prepare("SELECT session, cost FROM sessions WHERE scope = ?").get(key);
@@ -82,7 +87,13 @@ export async function executeAgent(job) {
         try {
           const next = adapter.read(stdout, null, stderr);
           if (next.session && next.session !== reading.session && job.cacheFile) {
-            pending = pending.then(() => atomic(job.cacheFile, { session: next.session, baseline })).catch(error => { cacheError = error; });
+            pending = pending.then(async () => {
+              if (job.sessionStore?.runLocal) {
+                if (turn.resume && next.session !== turn.resume) throw new Error("Agent 未续接原运行内会话");
+                await updateSession(job.sessionStore, { session: next.session, cost: baseline?.cost });
+              }
+              await atomic(job.cacheFile, { session: next.session, baseline });
+            }).catch(error => { cacheError = error; });
           }
           reading = { ...reading, ...next };
         } catch { /* A partial last event is read again with the next chunk. */ }
@@ -98,6 +109,8 @@ export async function executeAgent(job) {
           const result = { ...reading, ...adapter.read(stdout, code, stderr) };
           if (result.error || code !== 0 || !result.text?.trim()) throw new Error(result.error || stderr.slice(-3000) || `Agent 退出码 ${code}`);
           if (inputError) throw inputError;
+          if (job.sessionStore?.runLocal && (!result.session || (turn.resume && result.session !== turn.resume)))
+            throw new Error("Agent 未返回当前运行内会话");
           const response = { text: result.text, session: result.session, usage: { ...(result.sessionUsage || {}), ...(result.usage || {}) } };
           const cost = result.sessionUsage?.cost;
           if (typeof cost === "number" && typeof baseline?.cost === "number" && baseline.session === result.session) {

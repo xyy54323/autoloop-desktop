@@ -60,3 +60,43 @@ test("retained Agent sessions are claimed once and cumulative cost is reported b
     syncBuiltinESMExports();
   }
 });
+
+test("a running workflow retains its first session through a failed turn and a cached replay", async t => {
+  const home = await mkdtemp(path.join(tmpdir(), "autoloop-run-session-test-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const adapter = path.join(home, "plugins", "claude");
+  await mkdir(adapter, { recursive: true });
+  await writeFile(path.join(adapter, "agent.ts"), `export default {
+    command(turn) { return ["fixture", turn.resume || "fresh"]; },
+    read(stdout) { return stdout ? JSON.parse(stdout) : {}; },
+  };`);
+  const calls = [];
+  t.mock.method(childProcess, "spawn", (_program, [resume]) => {
+    const index = calls.push(resume);
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdout.setEncoding = child.stderr.setEncoding = () => {};
+    queueMicrotask(() => {
+      const session = index === 3 ? "different-session" : resume === "fresh" ? "research-session" : resume;
+      child.stdout.emit("data", JSON.stringify({ text: "完成", session }));
+      child.emit("close", index === 1 ? 1 : 0);
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  try {
+    const agent = { id: "claude", enabled: true, installed: true, launch: { executable: "fixture", args: [] } };
+    const sessionStore = { file: path.join(home, "sessions.sqlite"), key: "research", runLocal: true };
+    const job = name => ({ agent, core: home, cwd: home, prompt: name, sessionStore, cacheFile: path.join(home, name + ".json") });
+    await assert.rejects(executeAgent(job("inventory")), /退出码/);
+    assert.equal((await executeAgent(job("inventory"))).session, "research-session");
+    await assert.rejects(executeAgent(job("first-batch")), /未续接/);
+    assert.equal((await executeAgent(job("inventory"))).cached, true);
+    assert.equal((await executeAgent(job("second-batch"))).session, "research-session");
+    assert.deepEqual(calls, ["fresh", "research-session", "research-session", "research-session"]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});

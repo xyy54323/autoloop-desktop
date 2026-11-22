@@ -671,6 +671,9 @@ return {"output": state["output"] + "，重试成功"}` },
   assert.equal(failed.manualRetry, true);
   assert.match(failed.error, /等待依赖就绪/);
   assert.equal(await readFile(path.join(f.home, "peer.txt"), "utf8"), "x");
+  const cache = path.join(f.home, "desk", "runs", failed.id, "agent-cache", "research-methods");
+  await mkdir(cache, { recursive: true });
+  await writeFile(path.join(cache, "validated.json"), "validated batch");
   assert.deepEqual(await desk.taskFollowups.enqueueRetry({ runId: failed.id }), { queued: true });
   assert.deepEqual(await desk.taskFollowups.enqueueRetry({ runId: failed.id }), { duplicate: true });
   const [request] = await readdir(path.join(f.home, "desk", "task-followups"));
@@ -693,6 +696,8 @@ return {"output": state["output"] + "，重试成功"}` },
   assert.equal(retry.workspaceId, failed.workspaceId);
   assert.equal(retry.workspaceAccess, "full");
   assert.equal(retry.originAutoloopRun, 71);
+  assert.equal(await readFile(path.join(f.home, "desk", "runs", retry.id, "agent-cache", "research-methods", "validated.json"), "utf8"),
+    "validated batch");
   assert.equal(await readFile(path.join(f.home, "prepared.txt"), "utf8"), "x");
   assert.equal(await readFile(path.join(f.home, "peer.txt"), "utf8"), "x");
   assert.equal(await readFile(path.join(f.home, "attempted.txt"), "utf8"), "xx");

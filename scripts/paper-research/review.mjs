@@ -38,9 +38,9 @@ const projectPrompt = [
   verification, localOnly,
 ].join("\n");
 const methodsPrompt = [
-  "只核对给定 function。先找到该功能入口，沿实际调用追溯业务、固件、宿主机或其他实现和对应验收，列出解决问题的机制及方案。区分可观察功能、技术机制和它实际使用的技术名或器件型号。查明每种方案在该功能里的实际用途。",
+  "逐项核对 functions 中给定的功能，每个功能编号都要返回一项。以条目中的入口和本会话已经看过的证据为起点，沿实际调用追溯业务、固件、宿主机或其他实现和验收。相邻功能可共用同一段证据，分别说明机制和方案在各自功能里的实际用途。",
   "当前方案须有实现依据。历史方案可引用工作区内明确记录其用途的原始源码、设计或历史实测记录，并标为 historical。历史方案及未实现设想不得写成当前实现。功能仍未找到机制依据时，methods 可以留空。",
-  "只返回 JSON 对象 {methods:[{name,problem,mechanism,variant,source,validation?,test_source?}]}。variant 取 current 或 historical。",
+  "只返回本批的紧凑 JSON 对象 {results:[{function_id,methods:[{name,problem,mechanism,variant,source,validation?,test_source?}]}]}。function_id 使用输入编号，variant 取 current 或 historical。每个方法只列实际解决的问题、机制和最直接的源码引用。",
   verification, localOnly,
 ].join("\n");
 const correctionPrompt = [

@@ -195,7 +195,8 @@ class WorkflowContext:
             pass
         return None
 
-    def agent(self, agent_id, template, output_field, state, inputs, context_key=None, cwd=None, timeout=None):
+    def agent(self, agent_id, template, output_field, state, inputs, context_key=None, cwd=None, timeout=None,
+              run_session=None):
         agent = next((item for item in self.request["agents"] if item["id"] == agent_id and item.get("enabled")), None)
         if not agent:
             raise ValueError(f"Agent {agent_id} 未接入")
@@ -208,14 +209,22 @@ class WorkflowContext:
         prompt = self.agent_prompt(node, template, state, inputs)
         cwd = cwd or self.request["cwd"]
         directory = Path(self.request["runDirectory"])
-        if context_key is None:
+        if run_session:
+            signature = digest([trace_id, agent_scope(agent), run_session, prompt])
+        elif context_key is None:
             # Saved graphs generated before the node setting still use their original retry cache.
             signature = legacy_cache_key(trace_id, agent_id, prompt)
         else:
             step = get_config()["metadata"]["langgraph_step"]
             signature = digest([step, trace_id, agent_id, prompt])
         job = {"agent": agent, "core": self.request["core"], "cwd": cwd, "prompt": prompt, "cacheFile": str(directory / "agent-cache" / f"{signature}.json")}
-        if context_key:
+        if run_session:
+            real_cwd = os.path.normcase(os.path.realpath(cwd))
+            session_key = digest([self.workflow["id"], self.prefix, run_session, real_cwd, agent_scope(agent)])
+            # Manual retries copy agent-cache into the new attempt.
+            job["sessionStore"] = {"file": str(directory / "agent-cache" / "run-sessions.sqlite"),
+                                   "key": session_key, "runLocal": True}
+        elif context_key:
             scope = self.request.get("contextScope")
             session_directory = Path(self.request["contextDirectory"]) if scope else directory / "agent-sessions"
             real_cwd = os.path.normcase(os.path.realpath(cwd))
