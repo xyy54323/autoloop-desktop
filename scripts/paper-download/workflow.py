@@ -16,8 +16,12 @@ from pathlib import Path
 from socket import getaddrinfo
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
+
+PMC_CONVERTER = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
+PMC_BUCKET = "pmc-oa-opendata"
+PMC_ARCHIVE = f"https://{PMC_BUCKET}.s3.amazonaws.com/"
 
 
 def download_setting(state, name, default, label):
@@ -262,7 +266,11 @@ def check_pdf_url(url):
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.port not in (None, 443):
         raise ValueError("PDF 链接需要使用公开 HTTPS 地址。")
-    if not all(ip_address(result[4][0]).is_global for result in getaddrinfo(parts.hostname, 443)):
+    try:
+        addresses = getaddrinfo(parts.hostname, 443)
+    except OSError as error:
+        raise ValueError("无法解析 PDF 来源的域名。") from error
+    if not addresses or not all(ip_address(result[4][0]).is_global for result in addresses):
         raise ValueError("PDF 链接需要使用公开 HTTPS 地址。")
 
 
@@ -321,6 +329,47 @@ def public_pdf_locations(paper_id, deadline):
         return []
 
 
+def pmc_json(url, deadline):
+    remaining = min(6, deadline - time.monotonic())
+    if remaining <= 0:
+        raise ValueError("达到开放归档查询时限")
+    with urlopen(url, timeout=remaining) as response:
+        data = json.loads(response.read(256_000))
+    if not isinstance(data, dict):
+        raise ValueError("开放归档返回的文献信息无效")
+    return data
+
+
+def pmc_archive_pdf(doi, deadline):
+    params = urlencode({"ids": doi, "idtype": "doi", "format": "json", "versions": "yes"})
+    data = pmc_json(PMC_CONVERTER + "?" + params, deadline)
+    record = next((entry for entry in data.get("records", [])
+                   if normalized_doi(entry.get("doi") or "") == doi), {})
+    pmcid = record.get("pmcid") or ""
+    if not re.fullmatch(r"PMC[0-9]+", pmcid):
+        return None
+
+    versions = sorted(record.get("versions", []), key=lambda entry: not entry.get("current"))
+    candidates = dict.fromkeys(entry["pmcid"] for entry in versions
+                               if re.fullmatch(rf"{pmcid}\.[1-9][0-9]*", entry.get("pmcid") or ""))
+    for version in list(candidates)[:3]:
+        try:
+            metadata = pmc_json(PMC_ARCHIVE + f"{version}/{version}.json", deadline)
+        except HTTPError as error:
+            if error.code == 404:
+                continue
+            raise
+        if (metadata.get("pmcid") != pmcid or normalized_doi(metadata.get("doi") or "") != doi
+                or metadata.get("is_manuscript") is not False):
+            continue
+        pdf = urlsplit(metadata.get("pdf_url") or "")
+        checksum = parse_qs(pdf.query).get("md5", [""])[0]
+        if (pdf.scheme == "s3" and pdf.netloc == PMC_BUCKET and pdf.path == f"/{version}/{version}.pdf"
+                and re.fullmatch(r"[0-9a-f]{32}", checksum)):
+            return PMC_ARCHIVE + pdf.path.lstrip("/"), checksum
+    return None
+
+
 def download_open_pdf(paper, deadline, inspect_pdf):
     failures, tried = [], set()
     initial = paper.get("pdf_url")
@@ -335,6 +384,20 @@ def download_open_pdf(paper, deadline, inspect_pdf):
                 return content, url
             except ValueError as error:
                 failures.append(str(error))
+    doi = normalized_doi(paper.get("doi") or "")
+    if doi and time.monotonic() < deadline:
+        try:
+            archive = pmc_archive_pdf(doi, min(deadline, time.monotonic() + 12))
+            if archive:
+                url, checksum = archive
+                content = download_pdf(url, deadline)
+                if hashlib.md5(content, usedforsecurity=False).hexdigest() != checksum:
+                    raise ValueError("PDF 与归档校验值不一致")
+                inspect_pdf(content)
+                return content, url
+            failures.append("PMC 未找到同一 DOI 的正式出版 PDF")
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            failures.append(f"PMC 开放归档：{error}")
     if not failures and time.monotonic() >= deadline:
         failures.append("达到全文下载时限")
     raise ValueError("；".join(dict.fromkeys(failures)) or "缺少开放 PDF")

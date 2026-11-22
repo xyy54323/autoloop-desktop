@@ -314,11 +314,14 @@ test("published literature research downloads, translates and analyzes local PDF
   assert.equal((await desk.platform.read()).revision, settings.revision);
   const moved = structuredClone(settings.workflows.find(item => item.id === research.id).draft);
   moved.nodes.find(item => item.id === "read_project").y -= 25;
+  moved.nodes.find(item => item.id === "read_project").readSharedContext = true;
+  moved.nodes.find(item => item.id === "plan_search").readSharedContext = false;
+  moved.nodes.find(item => item.id === "revise_search").contextKey = crypto.randomUUID();
   moved.edges.find(item => item.id === "prepare-read_project").lineStyle = "orthogonal";
   await publish(moved);
   const movedRevision = settings.revision;
   await upgradeInstalledPaperResearch(desk);
-  assert.equal((await desk.platform.read()).revision, movedRevision, "migration preserves the user's layout and line style");
+  assert.equal((await desk.platform.read()).revision, movedRevision, "migration preserves diagram editing and Agent context settings");
 
   const pdf = path.join(home, "sample.pdf");
   const quote = "We measure precision only on a single held-out test collection.";
@@ -634,5 +637,81 @@ state = {"reviewed_search":{"queries":[{"query": term} for term in terms]},
 result = search(state, [], rewrite)
 assert used == terms
 assert result["failed_queries"] == [terms[1]]
+`, download]);
+});
+
+test("a failed publisher download falls back to a verified published PMC PDF for the same DOI", { skip: !existsSync(python) }, async () => {
+  const download = path.join(root, "scripts/paper-download/workflow.py");
+  await exec(python, ["-B", "-c", `
+import hashlib, io, json, runpy, sys, time
+
+recipe = runpy.run_path(sys.argv[1])
+download = recipe["download_open_pdf"]
+doi, pmcid = "10.1234/paper", "PMC1234567"
+direct = "https://example.org/publisher.pdf"
+prefix = recipe["PMC_ARCHIVE"] + pmcid + ".1/"
+archived = prefix + pmcid + ".1.pdf"
+pdf = b"%PDF-1.5 test %%EOF"
+checksum = hashlib.md5(pdf, usedforsecurity=False).hexdigest()
+paper = {"id": "W123", "doi": doi, "pdf_url": direct}
+metadata_calls, pdf_calls = [], []
+mode = "fallback"
+
+def json_response(url, timeout):
+    assert 0 < timeout <= 6
+    metadata_calls.append(url)
+    if getattr(url, "full_url", "").startswith("https://api.openalex.org/"):
+        data = {"best_oa_location": {"is_oa": True, "pdf_url": direct},
+                "locations": [{"is_oa": True, "pdf_url": None, "landing_page_url": "https://pmc.ncbi.nlm.nih.gov/articles/" + pmcid}]}
+    elif url.startswith(recipe["PMC_CONVERTER"]):
+        assert "ids=10.1234%2Fpaper" in url
+        data = {"records": [{"pmcid": pmcid, "doi": doi, "versions": [
+            {"pmcid": pmcid + ".1"}, {"pmcid": pmcid + ".2", "current": True}]}]}
+    elif url == recipe["PMC_ARCHIVE"] + f"{pmcid}.2/{pmcid}.2.json":
+        data = {"pmcid": pmcid, "doi": doi, "is_manuscript": True}
+    else:
+        assert url == prefix + pmcid + ".1.json"
+        data = {"pmcid": pmcid, "doi": "10.1234/other" if mode == "wrong DOI" else doi,
+                "is_manuscript": False,
+                "pdf_url": f"s3://pmc-oa-opendata/{pmcid}.1/{pmcid}.1.pdf?md5={checksum}"}
+    return io.BytesIO(json.dumps(data).encode())
+
+def get_pdf(url, deadline):
+    assert time.monotonic() < deadline
+    pdf_calls.append(url)
+    if url == direct and mode != "direct":
+        raise ValueError("PDF 来源返回 HTTP 403。")
+    return b"bad checksum" if mode == "damaged" else pdf
+
+def inspect(content):
+    assert content == pdf
+
+def acquire():
+    return download(paper, time.monotonic() + 40, inspect)
+
+download.__globals__.update(urlopen=json_response, download_pdf=get_pdf)
+assert acquire() == (pdf, archived)
+assert pdf_calls == [direct, archived]
+assert len(metadata_calls) == 4
+
+mode = "wrong DOI"
+try:
+    acquire()
+    raise AssertionError("mismatched DOI accepted")
+except ValueError as error:
+    assert "403" in str(error) and "PMC" in str(error)
+assert pdf_calls[-1] == direct
+
+mode = "damaged"
+try:
+    acquire()
+    raise AssertionError("bad checksum accepted")
+except ValueError as error:
+    assert "403" in str(error) and "校验值不一致" in str(error)
+
+mode = "direct"
+metadata_calls.clear()
+assert acquire() == (pdf, direct)
+assert metadata_calls == []
 `, download]);
 });

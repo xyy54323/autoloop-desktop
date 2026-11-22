@@ -114,6 +114,10 @@ export function configureReviewedResearch({ download, processing, analysis, root
   for (const item of updated) {
     const previous = get(root, item.id);
     if (!reflow && previous) ({ x: item.x, y: item.y } = previous);
+    if (item.type === "agent" && previous?.type === "agent") {
+      for (const key of ["readSharedContext", "contextKey"])
+        if (Object.hasOwn(previous, key)) item[key] = previous[key];
+    }
   }
   root.nodes = [...root.nodes.filter(item => !replaced.has(item.id)), ...updated];
   if (reflow) {

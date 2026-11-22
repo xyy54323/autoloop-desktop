@@ -2035,6 +2035,35 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   if (await basicFolder.getAttribute("aria-expanded") === "false") await basicFolder.click();
   console.log("PASS workflow library rename, mixed sibling order, root and folder drops, cycle prevention, scrolling and reload");
 
+  const inputFlow = createWorkflow("dsh", "code");
+  inputFlow.name = "读取字段排序验收";
+  for (const name of ["z_existing", "b_unchecked", "search_timeout_minutes", "a_existing"])
+    inputFlow.fields.push({ name, type: "string", default: "", reducer: "replace" });
+  Object.assign(inputFlow.nodes[0], { type: "agent", agentId: "dsh", outputField: "output",
+    prompt: "读取字段", inputFields: ["z_existing", "a_existing"] });
+  delete inputFlow.nodes[0].code;
+  await page.evaluate(workflow => window.desk.call("saveWorkflow", { workflow }), inputFlow);
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator('[data-view="workflows"]').click();
+  await page.locator(`[data-flow="${inputFlow.id}"]`).click();
+  await page.locator('[data-node="process"] rect').click();
+  const fieldOrder = () => page.locator(".node-field-checks input").evaluateAll(items => items.map(item => item.dataset.nodeInput));
+  assert.deepEqual(await fieldOrder(), ["a_existing", "z_existing", "b_unchecked", "input", "output", "search_timeout_minutes"]);
+  const toggle = page.locator('[data-node-input="b_unchecked"]');
+  assert(await toggle.evaluate(input => {
+    const label = input.closest("label");
+    return getComputedStyle(label).display === "flex" && input.getBoundingClientRect().width < label.getBoundingClientRect().width / 2;
+  }));
+  await toggle.click();
+  assert.deepEqual((await fieldOrder()).slice(0, 3), ["a_existing", "b_unchecked", "z_existing"]);
+  assert(await toggle.evaluate(input => document.activeElement === input));
+  await waitForAsync(async id => {
+    const { workflows } = await window.desk.call("getPlatform");
+    const items = workflows.find(item => item.id === id)?.draft.nodes[0].inputFields;
+    return JSON.stringify(items) === JSON.stringify(["z_existing", "a_existing", "b_unchecked"]);
+  }, inputFlow.id);
+  console.log("PASS selected Agent input fields sort first, align with their checkboxes and retain stored field order");
+
   const routeFlow = createWorkflow("", "code");
   routeFlow.name = "论文分支排版验收";
   routeFlow.positions = { start: { x: 50, y: 247 }, end: { x: 900, y: 247 } };

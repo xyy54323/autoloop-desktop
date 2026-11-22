@@ -1282,6 +1282,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#flow-primary").querySelectorAll("[data-delete-field]").forEach(button => button.onclick = () => { workflow.fields.splice(Number(button.dataset.deleteField), 1); change(); renderFields(); });
   }
 
+  function nodeInputChoices(node) {
+    const selected = new Set(node.inputFields || []);
+    return workflow.fields.filter(field => field.name !== "messages")
+      .sort((a, b) => Number(selected.has(b.name)) - Number(selected.has(a.name)) || a.name.localeCompare(b.name))
+      .map(({ name }) => `<label><input type="checkbox" data-node-input="${e(name)}" ${selected.has(name) ? "checked" : ""}><span>${e(name)}</span></label>`).join("");
+  }
   function renderDrawer() {
     disposeEditor(); const panel = $("#flow-drawer"); if (!panel) return;
     panel.hidden = !drawer; if (!drawer) return;
@@ -1294,7 +1300,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         <label class="agent-context-option"><input id="node-read-shared-context" type="checkbox" ${node.readSharedContext === true ? "checked" : ""}>读取共享上下文</label>
         <label class="agent-context-option"><input id="node-retain-context" type="checkbox" ${node.contextKey ? "checked" : ""}>保留 Agent 会话</label>
       </div>`;
-      body = `<div class="drawer-tabs"><button id="node-config-tab" class="${drawer.code ? "" : "selected"}">配置</button><button id="node-code-tab" class="${drawer.code ? "selected" : ""}">代码</button></div>${drawer.code ? `<div class="code-note">${node.type === "python" ? "编辑函数体，state 是当前共享数据；返回要更新的字段。" : "以下代码由节点配置生成，与实际执行一致。"}</div><div id="node-code-editor" class="python-editor"></div>` : `<div class="form-field"><label>节点名称</label><input id="node-name" value="${e(node.name)}"></div><div class="form-field"><label>节点类型</label><select id="node-type">${Object.entries(NODE_TYPES).map(([id, label]) => `<option value="${id}" ${node.type === id ? "selected" : ""}>${label}</option>`).join("")}</select></div>${node.type === "agent" ? `<div class="form-field"><label>Agent</label><select id="node-agent"><option value="">请选择已接入的 Agent</option>${agentOptions(node.agentId)}</select></div>${contextOptions}<div class="form-field"><label>提示词</label><textarea id="node-prompt" rows="7">${e(node.prompt || "")}</textarea><div class="help">用 {{字段名}} 引用 State，例如 {{input}}。</div></div><div class="form-field"><label>读取字段</label><div class="field-checks">${workflow.fields.filter(field => field.name !== "messages").map(field => `<label><input type="checkbox" data-node-input="${e(field.name)}" ${(node.inputFields || []).includes(field.name) ? "checked" : ""}>${e(field.name)}</label>`).join("")}</div></div>` : ""}${["agent", "approval"].includes(node.type) ? `<div class="form-field"><label>结果写入</label><select id="node-output">${stateOptions(node.outputField)}</select></div>` : ""}${node.type === "python" ? '<p class="code-note">打开“代码”编辑本机执行的 Python 函数体。</p>' : ""}${node.type === "set" ? `<div class="form-field"><label>写入 State（JSON 对象）</label><textarea id="node-updates" rows="8">${e(node._updatesText ?? JSON.stringify(node.updates || {}, null, 2))}</textarea></div>` : ""}${node.type === "approval" ? `<div class="form-field"><label>确认问题</label><textarea id="node-question" rows="3">${e(node.question || "")}</textarea></div><div class="form-field"><label>选项，每行一个</label><textarea id="node-options" rows="4">${e((node.options || []).join("\n"))}</textarea></div>` : ""}${node.type === "condition" ? '<p class="code-note">点击连线设置判断条件，并保留一条“否则”连线。</p>' : ""}<button class="button danger" id="delete-node">删除节点</button>`}`;
+      body = `<div class="drawer-tabs"><button id="node-config-tab" class="${drawer.code ? "" : "selected"}">配置</button><button id="node-code-tab" class="${drawer.code ? "selected" : ""}">代码</button></div>${drawer.code ? `<div class="code-note">${node.type === "python" ? "编辑函数体，state 是当前共享数据；返回要更新的字段。" : "以下代码由节点配置生成，与实际执行一致。"}</div><div id="node-code-editor" class="python-editor"></div>` : `<div class="form-field"><label>节点名称</label><input id="node-name" value="${e(node.name)}"></div><div class="form-field"><label>节点类型</label><select id="node-type">${Object.entries(NODE_TYPES).map(([id, label]) => `<option value="${id}" ${node.type === id ? "selected" : ""}>${label}</option>`).join("")}</select></div>${node.type === "agent" ? `<div class="form-field"><label>Agent</label><select id="node-agent"><option value="">请选择已接入的 Agent</option>${agentOptions(node.agentId)}</select></div>${contextOptions}<div class="form-field"><label>提示词</label><textarea id="node-prompt" rows="7">${e(node.prompt || "")}</textarea><div class="help">用 {{字段名}} 引用 State，例如 {{input}}。</div></div><div class="form-field"><label>读取字段</label><div class="field-checks node-field-checks">${nodeInputChoices(node)}</div></div>` : ""}${["agent", "approval"].includes(node.type) ? `<div class="form-field"><label>结果写入</label><select id="node-output">${stateOptions(node.outputField)}</select></div>` : ""}${node.type === "python" ? '<p class="code-note">打开“代码”编辑本机执行的 Python 函数体。</p>' : ""}${node.type === "set" ? `<div class="form-field"><label>写入 State（JSON 对象）</label><textarea id="node-updates" rows="8">${e(node._updatesText ?? JSON.stringify(node.updates || {}, null, 2))}</textarea></div>` : ""}${node.type === "approval" ? `<div class="form-field"><label>确认问题</label><textarea id="node-question" rows="3">${e(node.question || "")}</textarea></div><div class="form-field"><label>选项，每行一个</label><textarea id="node-options" rows="4">${e((node.options || []).join("\n"))}</textarea></div>` : ""}${node.type === "condition" ? '<p class="code-note">点击连线设置判断条件，并保留一条“否则”连线。</p>' : ""}<button class="button danger" id="delete-node">删除节点</button>`}`;
     } else if (drawer.type === "edge") {
       const edge = drawer.edge; title = "连接步骤";
       const options = (current, source) => [source ? { id: "__start__", name: "开始" } : { id: "__end__", name: "结束" }, ...workflow.nodes].map(node => `<option value="${e(node.id)}" ${node.id === current ? "selected" : ""}>${e(node.name)}</option>`).join("");
@@ -1438,7 +1444,16 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       };
       if ($("#node-prompt")) $("#node-prompt").oninput = () => { node.prompt = $("#node-prompt").value; change(); };
       if ($("#node-output")) $("#node-output").oninput = () => { node.outputField = $("#node-output").value; change(); };
-      $("#flow-drawer").querySelectorAll("[data-node-input]").forEach(input => input.oninput = () => { node.inputFields = [...$("#flow-drawer").querySelectorAll("[data-node-input]:checked")].map(input => input.dataset.nodeInput); change(); });
+      const choices = $("#flow-drawer .node-field-checks");
+      if (choices) choices.oninput = ({ target: input }) => {
+        const name = input.dataset.nodeInput;
+        const selected = new Set(node.inputFields || []);
+        if (input.checked) selected.add(name); else selected.delete(name);
+        node.inputFields = [...selected];
+        change();
+        choices.innerHTML = nodeInputChoices(node);
+        choices.querySelector(`[data-node-input="${CSS.escape(name)}"]`)?.focus({ preventScroll: true });
+      };
       if ($("#node-updates")) $("#node-updates").oninput = () => { node._updatesText = $("#node-updates").value; try { node.updates = JSON.parse(node._updatesText); delete node.updateError; } catch { node.updateError = true; } change(); };
       if ($("#node-question")) $("#node-question").oninput = () => { node.question = $("#node-question").value; change(); };
       if ($("#node-options")) $("#node-options").oninput = () => { node.options = $("#node-options").value.split("\n").filter(Boolean); change(); };
