@@ -3,6 +3,16 @@ import { routeWorkflowEdges, workflowEdgeLabel } from "./workflow-edge.mjs";
 
 const start = "__start__";
 const end = "__end__";
+const viewPadding = 24;
+
+export function workflowBounds(nodes, routes) {
+  return {
+    left: Math.min(...nodes.map(node => node.x), ...routes.map(route => route.left)) - viewPadding,
+    top: Math.min(...nodes.map(node => node.y), ...routes.map(route => route.top)) - viewPadding,
+    right: Math.max(...nodes.map(node => node.x + node.width), ...routes.map(route => route.right)) + viewPadding,
+    bottom: Math.max(...nodes.map(node => node.y + node.height), ...routes.map(route => route.bottom)) + viewPadding,
+  };
+}
 
 function orderWorkflow({ nodes, edges }) {
   const ids = [start, ...nodes.map(node => node.id), end];
@@ -176,22 +186,22 @@ function fitWorkflow(workflow, children, order, { width, height }, spine, outgoi
     const tracks = (sizes, space, gaps) => {
       const total = sizes.reduce((a, b) => a + b, 0);
       const spare = space - 48 - total - gaps.reduce((a, b) => a + b, 0);
-      const extra = Math.min(30, Math.floor(spare / Math.max(1, gaps.length)));
+      const extra = Math.max(0, Math.min(24, Math.floor(spare / Math.max(1, gaps.length))));
       let cursor = 24;
-      return sizes.map((size, i) => { const middle = cursor + size / 2; cursor += size + Math.max(18, (gaps[i] || 0) + extra); return middle; });
+      return sizes.map((size, i) => { const middle = cursor + size / 2; cursor += size + (gaps[i] || 0) + extra; return middle; });
     };
-    const colGaps = Array(widths.length - 1).fill(30), rowGaps = Array(heights.length - 1).fill(30);
+    const colGaps = Array(widths.length - 1).fill(54), rowGaps = Array(heights.length - 1).fill(64);
     for (const { from, to, label } of links) {
       if (!label || rows[from] !== rows[to] || Math.abs(cols[from] - cols[to]) !== 1) continue;
       const gap = Math.min(cols[from], cols[to]);
-      const textWidth = [...label].reduce((sum, char) => sum + (char.codePointAt(0) > 127 ? 14 : 9), 20);
+      const textWidth = [...label].reduce((sum, char) => sum + (char.codePointAt(0) > 127 ? 14 : 9), 28);
       colGaps[gap] = Math.max(colGaps[gap], textWidth);
     }
     const xs = tracks(widths, width * spaceFactor, colGaps), ys = tracks(heights, height * spaceFactor, rowGaps);
     const nodes = children.map((node, i) => ({ id: node.id, width: node.width, height: node.height,
       x: xs[cols[i]] - node.width / 2, y: ys[rows[i]] - node.height / 2 }));
-    const minWidth = Math.max(...nodes.map(n => n.x + n.width)) + 8;
-    const minHeight = Math.max(...nodes.map(n => n.y + n.height)) + 8;
+    const minWidth = Math.max(...nodes.map(n => n.x + n.width)) + viewPadding;
+    const minHeight = Math.max(...nodes.map(n => n.y + n.height)) + viewPadding;
     const minOverflow = Math.max(0, minWidth * .5 - width) + Math.max(0, minHeight * .5 - height);
     shapes.push({ nodes, minOverflow, preference });
   }
@@ -239,10 +249,8 @@ function fitWorkflow(workflow, children, order, { width, height }, spine, outgoi
     const edges = links.map(e => ({ source: shape.nodes[e.from], target: shape.nodes[e.to], autoRoute: true, label: e.label }));
     const routing = routeOrthogonalWorkflow(shape.nodes, edges);
     const rendered = routeWorkflowEdges(shape.nodes, edges, routing);
-    const left = Math.min(0, ...rendered.map(r => r.left - 12)), top = Math.min(0, ...rendered.map(r => r.top - 12));
-    const right = Math.max(...rendered.map(r => r.right), ...shape.nodes.map(n => n.x + n.width));
-    const bottom = Math.max(...rendered.map(r => r.bottom), ...shape.nodes.map(n => n.y + n.height));
-    const graphWidth = right + 8 - left, graphHeight = bottom + 8 - top;
+    const { left, top, right, bottom } = workflowBounds(shape.nodes, rendered);
+    const graphWidth = right - left, graphHeight = bottom - top;
     const zoom = workflowFitZoom(graphWidth, graphHeight, width, height);
     const overflow = Math.max(0, graphWidth * zoom - width) + Math.max(0, graphHeight * zoom - height);
     const direct = side => spineLinks.length && spineLinks.every(i => {

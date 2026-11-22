@@ -785,6 +785,9 @@ try {
   assert.equal(await page.locator(".graph-node.selected").count(), 2);
   await node.click({ modifiers: ["Control"] });
   assert.equal(await page.locator(".graph-node.selected").count(), 3);
+  await page.locator("#graph-canvas").focus();
+  await page.keyboard.press("Control+a");
+  assert.deepEqual(await page.locator(".graph-node.selected").evaluateAll(nodes => nodes.map(node => node.dataset.node)), ["__start__", "process", "__end__"]);
   const groupBefore = await nodePositions(), groupBox = await node.boundingBox();
   await page.mouse.move(groupBox.x + 60, groupBox.y + 30); await page.mouse.down();
   await page.mouse.move(groupBox.x + 108, groupBox.y + 66, { steps: 10 }); await page.mouse.up();
@@ -853,6 +856,9 @@ try {
   assert.equal(await page.locator(".graph-edge").count(), 2);
   await page.locator('[data-node="process"] rect').click();
   const originalNodeName = await page.locator("#node-name").inputValue();
+  await page.locator("#node-name").focus();
+  await page.keyboard.press("Control+a");
+  assert.equal(await page.locator("#node-name").evaluate(input => input.selectionEnd - input.selectionStart), originalNodeName.length);
   await page.locator("#node-name").focus(); await page.keyboard.press("End"); await page.keyboard.type(" undo");
   await page.keyboard.press("Control+z");
   await page.waitForFunction(expected => document.querySelector("#node-name")?.value !== expected + " undo", originalNodeName);
@@ -2037,11 +2043,11 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     return [from.x, from.y, to.x, to.y];
   });
   const beforePorts = await endpoints();
-  const grab = await summaryLine.evaluate(line => {
-    const p = line.getPointAtLength(line.getTotalLength() * .28);
-    return new DOMPoint(p.x, p.y).matrixTransform(line.getScreenCTM()).toJSON();
-  });
   const pullSummaryLine = async () => {
+    const grab = await summaryLine.evaluate(line => {
+      const p = line.getPointAtLength(line.getTotalLength() * .28);
+      return new DOMPoint(p.x, p.y).matrixTransform(line.getScreenCTM()).toJSON();
+    });
     await page.mouse.move(grab.x, grab.y);
     await page.mouse.down();
     for (const [dx, dy] of [[7, 36], [19, 75]]) {
@@ -2087,10 +2093,11 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     const edge = data.workflows.find(item => item.id === id).draft.edges.find(item => item.id === "summary");
     return edge.labelOffset && edge.manualCurve;
   }, routeFlow.id);
+  const savedLine = await summaryLine.getAttribute("d");
   await page.reload();
   await page.locator('[data-view="workflows"]').click();
   await page.locator(`[data-flow="${routeFlow.id}"]`).click();
-  assert.equal(await summaryLine.getAttribute("d"), draggedLine);
+  assert.equal(await summaryLine.getAttribute("d"), savedLine);
   assert.deepEqual(await endpoints(), beforePorts);
   await page.locator("#auto-layout").click();
   await waitForAsync(async id => {
@@ -2099,7 +2106,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
     return !edge.labelOffset && !edge.bendOffset && !edge.manualCurve;
   }, routeFlow.id);
   await page.keyboard.press("Control+z");
-  assert.equal(await summaryLine.getAttribute("d"), draggedLine);
+  assert.equal(await summaryLine.getAttribute("d"), savedLine);
 
   const overLine = await summaryLine.evaluate(line => {
     const p = line.getPointAtLength(line.getTotalLength() * .62);
@@ -2113,7 +2120,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.equal(hitLabel, "summary");
   const overlayLabel = await summaryText.evaluate(text => [text.getAttribute("x"), text.getAttribute("y")]);
   await dragEdge(overLine.x, overLine.y, -16, 44);
-  assert.notEqual(await summaryLine.getAttribute("d"), draggedLine);
+  assert.notEqual(await summaryLine.getAttribute("d"), savedLine);
   assert.deepEqual(await summaryText.evaluate(text => [text.getAttribute("x"), text.getAttribute("y")]), overlayLabel);
 
   const returnLine = page.locator('[data-edge="repeat"] .edge-hit');
@@ -2244,8 +2251,9 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator(`[data-flow="${compact.id}"]`).click();
   await page.locator("#zoom-out").click();
   await page.locator("#auto-layout").click();
-  await page.waitForFunction(() => document.querySelector("#zoom-label").textContent === "100%" &&
-    !document.querySelector("#auto-layout").disabled);
+  await page.waitForFunction(() => !document.querySelector("#auto-layout").disabled);
+  for (let i = 0; i < 10 && await page.locator("#zoom-label").textContent() !== "50%"; i++) await page.locator("#zoom-out").click();
+  assert.equal(await page.locator("#zoom-label").textContent(), "50%");
   const fit = await page.locator("#graph-canvas").evaluate(canvas => {
     const corners = [...canvas.querySelectorAll(".node-handle")].map(handle => handle.getBoundingClientRect());
     const view = canvas.getBoundingClientRect();
@@ -2262,7 +2270,41 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   const portCount = compact.edges.length * 2;
   const visibleNodeCount = compact.nodes.length + 2; // The canvas adds Start and End.
   assert.deepEqual(fit, { count: visibleNodeCount, ports: portCount, unique: portCount, fits: true, scrolls: false });
-  console.log("PASS compact layout at actual 100% shows all paper nodes with distinct ports");
+  const contentCenter = await page.locator("#graph-canvas").evaluate(canvas => {
+    const view = canvas.getBoundingClientRect();
+    const rects = [...canvas.querySelectorAll(".graph-node > rect, .edge-line, .graph-edge-label text")].map(item => item.getBoundingClientRect());
+    const midpoint = (low, high) => (Math.min(...rects.map(r => r[low])) + Math.max(...rects.map(r => r[high]))) / 2;
+    return { x: Math.abs(midpoint("left", "right") - view.left - canvas.clientWidth / 2),
+      y: Math.abs(midpoint("top", "bottom") - view.top - canvas.clientHeight / 2) };
+  });
+  assert(contentCenter.x < 12 && contentCenter.y < 12, "the whole diagram should be centered when it fits");
+  for (let i = 0; i < 10; i++) await page.locator("#zoom-in").click();
+  const graphCanvas = page.locator("#graph-canvas");
+  const didScroll = await graphCanvas.evaluate(canvas => {
+    canvas.scrollBy(-65, 35);
+    return canvas.scrollWidth > canvas.clientWidth || canvas.scrollHeight > canvas.clientHeight;
+  });
+  assert(didScroll);
+  const graphCenter = () => graphCanvas.evaluate(canvas => {
+    const rect = canvas.getBoundingClientRect();
+    const { x, y } = new DOMPoint(rect.left + canvas.clientWidth / 2, rect.top + canvas.clientHeight / 2)
+      .matrixTransform(canvas.querySelector("svg").getScreenCTM().inverse());
+    return { x, y };
+  });
+  const centerBefore = await graphCenter();
+  await page.locator("#zoom-out").click();
+  const toolbarCenter = await graphCenter();
+  assert(Math.hypot(toolbarCenter.x - centerBefore.x, toolbarCenter.y - centerBefore.y) < 1.5);
+  const paperCanvas = await graphCanvas.boundingBox();
+  await page.mouse.move(paperCanvas.x + 15, paperCanvas.y + 20);
+  await page.keyboard.down("Control");
+  try {
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => document.querySelector("#zoom-label").textContent === "150%");
+  } finally { await page.keyboard.up("Control"); }
+  const wheelCenter = await graphCenter();
+  assert(Math.hypot(wheelCenter.x - centerBefore.x, wheelCenter.y - centerBefore.y) < 1.5);
+  console.log("PASS 50% shows all paper nodes with distinct ports, and toolbar and off-center wheel zoom preserve the viewport center");
 
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

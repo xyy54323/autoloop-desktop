@@ -6,10 +6,11 @@ import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { autoSaveEnabled } from "./preferences.js";
 import { setPageContent } from "./page.js";
 import { bindWheelZoom } from "./canvas-zoom.js";
+import { positionViewport, viewportCenter } from "./workflow-viewport.js";
 import { bindWorkflowSidebarDrag } from "./workflow-sidebar-drag.js";
 import { routeWorkflowEdges, workflowEdgeLabel, workflowLineCanBePlaced, workflowPort, workflowPortSides } from "../shared/workflow-edge.mjs";
 import { beginLineAdjustment, lineHit, moveWorkflowLine } from "../shared/workflow-edge-edit.mjs";
-import { planWorkflowLayout, workflowFitZoom } from "../shared/workflow-layout.mjs";
+import { planWorkflowLayout, workflowBounds, workflowFitZoom } from "../shared/workflow-layout.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { workflowFolderMoveError, workflowFolderPath, workflowGroup, workflowGroups } from "../shared/workflow-library.mjs";
 import { moduleFields, resolveWorkflowModules } from "../shared/workflow-modules.mjs";
@@ -133,7 +134,6 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       return true;
     }
     const restored = editUndo.undo(workflow.id); if (!restored) return true;
-    const canvas = $("#graph-canvas"), scroll = canvas && { left: canvas.scrollLeft, top: canvas.scrollTop };
     workflow = restored;
     const ids = new Set(["__start__", "__end__", ...workflow.nodes.map(node => node.id)]);
     selectedNodes = new Set([...selectedNodes].filter(id => ids.has(id)));
@@ -141,7 +141,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if (drawer?.type === "node" && !workflow.nodes.some(node => node.id === drawer.id)) drawer = null;
     if (drawer?.type === "edge") { const edge = workflow.edges.find(edge => edge.id === drawer.edge.id); drawer = edge ? { ...drawer, edge } : null; }
     change({ record: false }); renderWorkflow();
-    if ($("#graph-canvas")) { $("#graph-canvas").focus({ preventScroll: true }); if (scroll) { $("#graph-canvas").scrollLeft = scroll.left; $("#graph-canvas").scrollTop = scroll.top; } }
+    $("#graph-canvas")?.focus({ preventScroll: true });
     return true;
   }
   document.addEventListener("focusin", () => editUndo.breakGroup(workflow?.id));
@@ -210,7 +210,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const local = workflowDrafts[id]; if (local?.workflow) { workflow = structuredClone(local.workflow); base = structuredClone(local.base); dirty = true; }
     workflow = withApprovalComments(workflow);
     base = withApprovalComments(base);
-    fitOnOpen = !!workflow?.edges.some(edge => edge.autoRoute);
+    fitOnOpen = true;
     if (dirty) { remember(); if (autoSaveEnabled()) saveTimer = setTimeout(() => act(saveWorkflow), 650); }
     editUndo.bind(workflow);
     monitorEpoch++;
@@ -685,6 +685,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function renderWorkflow() {
     if (getView() !== "workflows") return;
+    const oldGraph = $("#workflow-graph");
+    const center = oldGraph?._graph === graphWorkflow() ? viewportCenter($("#graph-canvas")) : null;
     disposeEditor();
     if (!workflow) return renderOverview();
     $("#content").classList.add("platform-view");
@@ -703,7 +705,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#flow-source").onclick = () => { drawer = { type: "source" }; renderDrawer(); };
     $("#content").querySelectorAll("[data-flow-tab]").forEach(button => button.onclick = () => { tab = button.dataset.flowTab; drawer = null; renderWorkflow(); });
     renderIssues();
-    if (tab === "graph") renderGraph();
+    if (tab === "graph") renderGraph(center);
     if (tab === "state") { if (monitoring) updateMarkup($("#flow-primary"), `<div class="state-editor">${stateMarkup(runDetail?.state)}</div>`); else renderFields(); }
     if (tab === "runs") renderRuns();
     if (tab === "checkpoints") { renderCheckpoints(); loadCheckpoints(); }
@@ -818,7 +820,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const maxX = Math.max(300, ...graph.nodes.map(node => node.x || 300));
     return [{ id: "__start__", name: "开始", x: graph.positions?.start?.x ?? 40, y: graph.positions?.start?.y ?? 100, width: 90, height: 54, system: true }, ...graph.nodes.map(node => ({ ...node, x: node.x ?? 300, y: node.y ?? 100, width: 190, height: 86 })), { id: "__end__", name: "结束", x: graph.positions?.end?.x ?? maxX + 270, y: graph.positions?.end?.y ?? 100, width: 90, height: 54, system: true }];
   }
-  function renderGraph() {
+  function renderGraph(center) {
     drag = null; marquee = null; linking = null; connecting = null;
     $("#flow-primary").innerHTML = `<div class="run-watch" id="run-watch"></div><div class="graph-toolbar" ${monitoring ? "hidden" : ""}><select id="node-kind" aria-label="节点类型">${Object.entries(NODE_TYPES).map(([value, name]) => `<option value="${value}">${name}</option>`).join("")}</select><button class="button" id="add-node">添加节点</button><button class="button subtle" id="add-edge">添加连线</button><button class="button subtle" id="auto-layout">自动布局</button><span class="graph-zoom"><button class="icon-button" id="zoom-out" aria-label="缩小流程图">−</button><span id="zoom-label">${Math.round(zoom * 100)}%</span><button class="icon-button" id="zoom-in" aria-label="放大流程图">+</button></span></div><div class="graph-canvas" id="graph-canvas" tabindex="0" aria-label="流程画布"><svg id="workflow-graph" role="img" aria-label="工作流图"></svg></div>`;
     renderWatch();
@@ -841,9 +843,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
           delete edge.targetSide;
           edge.autoRoute = true;
         }
-        zoom = plan.zoom;
+        fitOnOpen = true;
         change();
-        canvas.scrollTo(0, 0);
+        canvas.focus({ preventScroll: true });
       } finally { autoLayout.disabled = false; }
     });
     const stepZoom = direction => {
@@ -856,7 +858,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#zoom-out").onclick = () => stepZoom(-1);
     const canvas = $("#graph-canvas");
     canvas.classList.toggle("edge-editable", !monitoring);
-    bindWheelZoom(canvas, { getZoom: () => zoom, stepZoom, isInteracting: () => drag || marquee || linking });
+    bindWheelZoom(canvas, { stepZoom, anchorToPointer: false, isInteracting: () => drag || marquee || linking });
     canvas.onpointerdown = event => {
       if (monitoring || event.button !== 0) return;
       canvas.focus({ preventScroll: true });
@@ -881,7 +883,6 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         const route = svg._edgeRoutes.get(edgeId);
         if (!route) return;
         const edge = workflow.edges.find(item => item.id === edgeId);
-        const origin = svg.viewBox.baseVal;
         const labelAnchor = !wire
           ? { x: at.x - route.labelX + route.labelAnchor.x, y: at.y - route.labelY + route.labelAnchor.y }
           : null;
@@ -890,7 +891,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         clearTimeout(saveTimer);
         drag = { edge, labelAnchor, line, sourceSide: route.sourceSide, targetSide: route.targetSide,
           clientX: event.clientX, clientY: event.clientY,
-          moved: false, before: structuredClone(workflow), left: origin.x, top: origin.y };
+          moved: false, before: structuredClone(workflow) };
         canvas.setPointerCapture(event.pointerId); event.preventDefault(); return;
       }
       const node = event.target.closest("[data-node]");
@@ -902,10 +903,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         }
         if (!selectedNodes.has(id)) selectedNodes = new Set([id]);
         const all = positions();
-        const origin = $("#workflow-graph").viewBox.baseVal;
         clearTimeout(saveTimer);
         drag = { id, start: at, clientX: event.clientX, clientY: event.clientY, moved: false, before: structuredClone(workflow), all,
-          nodes: all.filter(item => selectedNodes.has(item.id)), left: origin.x, top: origin.y };
+          nodes: all.filter(item => selectedNodes.has(item.id)) };
         drawGraph();
       } else {
         marquee = { start: at, end: at, base: event.ctrlKey ? new Set(selectedNodes) : new Set(), previous: new Set(selectedNodes) };
@@ -978,12 +978,20 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     };
     canvas.onpointercancel = cancelGraphGesture;
     canvas.onlostpointercapture = () => { if (drag || marquee || linking) cancelGraphGesture(); };
-    canvas.onkeydown = event => { if (event.key === "Escape") { event.preventDefault(); cancelGraphGesture(); } };
+    canvas.onkeydown = event => {
+      if (event.key === "Escape") { event.preventDefault(); cancelGraphGesture(); }
+      if (monitoring || drag || marquee || linking || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "a") return;
+      event.preventDefault();
+      selectedNodes = new Set(positions().map(node => node.id));
+      selected = null; connecting = null;
+      if (drawer) { drawer = null; renderDrawer(); }
+      drawGraph();
+    };
     canvas.onclick = event => {
       if (monitoring) { const node = event.target.closest("[data-node]"); if (node) selectNode(node.dataset.node); return; }
     };
     canvas.ondblclick = event => { const node = event.target.closest("[data-node]"); if (node) enterModule(node.dataset.node); };
-    drawGraph();
+    drawGraph(center);
   }
   function graphPort(element) {
     const handle = element?.closest("[data-port]");
@@ -1029,8 +1037,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function selectionBox() { const x = Math.min(marquee.start.x, marquee.end.x), y = Math.min(marquee.start.y, marquee.end.y); return { x, y, width: Math.abs(marquee.end.x - marquee.start.x), height: Math.abs(marquee.end.y - marquee.start.y) }; }
   function point(event) { const svg = $("#workflow-graph"); return new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse()); }
   function setPosition(id, x, y) { if (id.startsWith("__")) { workflow.positions ||= {}; workflow.positions[id === "__start__" ? "start" : "end"] = { x, y }; } else Object.assign(workflow.nodes.find(node => node.id === id), { x, y }); }
-  function drawGraph() {
+  function drawGraph(center = null) {
     const svg = $("#workflow-graph"), graph = graphWorkflow(); if (!svg) return; if (!graph) { svg.innerHTML = ""; svg._markup = ""; return; }
+    const canvas = $("#graph-canvas");
+    svg._graph = graph;
     const nodes = positions();
     const byId = new Map(nodes.map(node => [node.id, node]));
     const conditionalSources = new Set(graph.edges.filter(edge => edge.condition).map(edge => edge.source));
@@ -1047,19 +1057,15 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       svg._routeKey = routeKey;
     }
     const routes = svg._routes;
-    const left = drag?.left ?? Math.min(0, ...routes.map(route => route.left - 12));
-    const top = drag?.top ?? Math.min(0, ...routes.map(route => route.top - 12));
-    const compact = edges.some(edge => edge.autoRoute);
-    const width = Math.max(compact ? 1 : 900, ...nodes.map(node => node.x + node.width + (compact ? 8 : 60)), ...routes.map(route => route.right + (compact ? 8 : 40))) - left;
-    const height = Math.max(compact ? 1 : 500, ...nodes.map(node => node.y + node.height + (compact ? 8 : 80)), ...routes.map(route => route.bottom + (compact ? 8 : 50))) - top;
-    if (fitOnOpen) {
-      const canvas = $("#graph-canvas");
-      if (canvas.clientWidth && canvas.clientHeight) {
-        zoom = workflowFitZoom(width, height, canvas.clientWidth, canvas.clientHeight);
+    if (!drag && canvas.clientWidth && canvas.clientHeight) {
+      const bounds = workflowBounds(nodes, routes);
+      if (fitOnOpen || !center && !svg._zoom) {
+        zoom = workflowFitZoom(bounds.right - bounds.left, bounds.bottom - bounds.top, canvas.clientWidth, canvas.clientHeight);
+        center = { x: (bounds.left + bounds.right) / 2, y: (bounds.top + bounds.bottom) / 2 };
         fitOnOpen = false;
       }
+      positionViewport(canvas, svg, bounds, zoom, center || viewportCenter(canvas));
     }
-    svg.setAttribute("viewBox", `${left} ${top} ${width} ${height}`); svg.style.width = `${width * zoom}px`; svg.style.height = `${height * zoom}px`; svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
     const visual = monitoring ? runVisuals(runDetail) : { nodes: new Map(), edges: new Set() };
     const states = new Map(nodes.map(node => [node.id, visual.nodes.get(tracePath(node.id))?.status]));
     if (monitoring && edges.some(edge => edge.source.id === "__start__" && visual.edges.has(`${tracePath("__start__")}:${tracePath(edge.target.id)}`))) states.set("__start__", "completed");

@@ -60,7 +60,7 @@ test("approval and review sit on opposite sides of the straight default path, in
     edge("dispatch", "work", { condition: {}, feedback: true, label: "交回 Codex" }),
     edge("dispatch", "finish", { label: "完成审核" }),
   ]);
-  for (const [width, height, expectedZoom] of [[1014, 549, 1], [600, 350, .5]]) {
+  for (const [width, height, expectedZoom] of [[1014, 549, .9], [600, 350, .5]]) {
     const { positions, zoom } = await planWorkflowLayout(workflow, { width, height });
     assert.equal(zoom, expectedZoom);
     const nodes = [...positions].map(([id, point]) => ({ id, ...point, ...size(id) }));
@@ -275,12 +275,12 @@ test("a paper workflow fits a landscape or portrait canvas with separate ports a
     edge("save", "read", { feedback: true, label: "还有论文" }),
     edge("prepare", "report", { label: "无可分析论文" })]);
   for (const viewport of [{ width: 1000, height: 540 }, { width: 650, height: 780 }]) {
-    const positions = await layoutWorkflow(workflow, viewport);
+    const { positions, zoom } = await planWorkflowLayout(workflow, viewport);
     const nodes = [...positions].map(([id, point]) => ({ id, ...point, ...size(id) }));
     const byId = new Map(nodes.map(n => [n.id, n]));
     const edges = workflow.edges.map(e => ({ ...e, autoRoute: true, source: byId.get(e.source), target: byId.get(e.target) }));
     for (const node of nodes) {
-      assert(node.x >= 0 && node.y >= 0 && node.x + node.width <= viewport.width && node.y + node.height <= viewport.height);
+      assert(node.x >= 0 && node.y >= 0 && (node.x + node.width) * zoom <= viewport.width && (node.y + node.height) * zoom <= viewport.height);
       for (const other of nodes.filter(n => n !== node))
         assert(node.x + node.width <= other.x || other.x + other.width <= node.x ||
           node.y + node.height <= other.y || other.y + other.height <= node.y);
@@ -295,7 +295,7 @@ test("a paper workflow fits a landscape or portrait canvas with separate ports a
         assert(!used.has(port), "each incoming and outgoing connection has its own port");
         used.add(port);
       }
-      assert(route.left >= 0 && route.right <= viewport.width && route.top >= 0 && route.bottom <= viewport.height);
+      assert(route.left >= 0 && route.right * zoom <= viewport.width && route.top >= 0 && route.bottom * zoom <= viewport.height);
       assertClear(route, nodes, e);
     });
   }

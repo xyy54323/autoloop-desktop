@@ -10,6 +10,8 @@ import { DeskService } from "../backend/service.mjs";
 import { markdownResultPosts } from "../backend/feishu-cards.mjs";
 import { taskRunResult } from "../backend/feishu-run-results.mjs";
 import { createWorkflow, generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs";
+import { workflowBounds } from "../shared/workflow-layout.mjs";
+import { routeWorkflowEdges, workflowEdgeLabel } from "../shared/workflow-edge.mjs";
 import { installPaperAnalysis, paperAnalysisWorkflow } from "../scripts/paper-analysis/install.mjs";
 import { paperProcessingWorkflow, publishPaperProcessingReferences } from "../scripts/paper-processing/install.mjs";
 import { paperWorkflow } from "../scripts/paper-download/install.mjs";
@@ -286,12 +288,31 @@ test("published literature research downloads, translates and analyzes local PDF
   await upgradeInstalledPaperResearch(desk);
   settings = await desk.platform.read();
   const workflow = published(research.id);
+  const diagramNodes = [
+    { id: "__start__", ...workflow.positions.start, width: 90, height: 54 },
+    ...workflow.nodes.map(item => ({ ...item, width: 190, height: 86 })),
+    { id: "__end__", ...workflow.positions.end, width: 90, height: 54 },
+  ];
+  const byNode = new Map(diagramNodes.map(item => [item.id, item]));
+  const conditional = new Set(workflow.edges.filter(edge => edge.condition).map(edge => edge.source));
+  const diagramEdges = workflow.edges.map(edge => ({ ...edge, source: byNode.get(edge.source), target: byNode.get(edge.target),
+    label: workflowEdgeLabel(edge, conditional.has(edge.source)) }));
+  const bounds = workflowBounds(diagramNodes, routeWorkflowEdges(diagramNodes, diagramEdges));
+  assert((bounds.right - bounds.left) * .5 <= 1014 && (bounds.bottom - bounds.top) * .5 <= 549);
+  assert.equal(byNode.get("read_project").x, byNode.get("define_direction").x);
+  assert(byNode.get("define_direction").y - byNode.get("read_project").y - 86 >= 64);
   const publishedProcessing = workflow.modules.process_papers;
   assert(publishedProcessing.modules.download.nodes.some(n => n.name === "下载原文到工作区"));
   assert.deepEqual(publishedProcessing.modules.translate.nodes.map(n => n.id), ["resolve", "translate_queue"]);
   assert(!publishedProcessing.edges.some(e => e.feedback));
   await upgradeInstalledPaperResearch(desk);
   assert.equal((await desk.platform.read()).revision, settings.revision);
+  const moved = structuredClone(settings.workflows.find(item => item.id === research.id).draft);
+  moved.nodes.find(item => item.id === "read_project").y -= 25;
+  await publish(moved);
+  const movedRevision = settings.revision;
+  await upgradeInstalledPaperResearch(desk);
+  assert.equal((await desk.platform.read()).revision, movedRevision, "migration preserves a later manual layout");
 
   const pdf = path.join(home, "sample.pdf");
   const quote = "We measure precision only on a single held-out test collection.";

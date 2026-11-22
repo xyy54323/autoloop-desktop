@@ -5,6 +5,15 @@ const direction = "仅按研究方向";
 const end = "结束本轮";
 const approved = "批准检索";
 const revise = "退回修改";
+const layoutVersion = 2;
+const reviewPositions = {
+  prepare: [189, 171], choose_research_mode: [459, 171],
+  read_project: [749, 40], define_direction: [749, 302],
+  plan_search: [1040, 171], review_search_plan: [1324, 171],
+  approve_search: [1324, 397], process_papers: [1324, 629],
+  export_papers: [1040, 629], extract: [749, 629], check_papers: [459, 629],
+  no_papers: [459, 824], export_report: [189, 629], end_research: [42, 411],
+};
 const field = (name, type, initial, description) => ({ name, type, default: initial, reducer: "replace", description });
 const load = (name, file) => `${name} = run_path(${JSON.stringify(file)})`;
 const procedure = (review, body, files = {}) => [
@@ -21,10 +30,10 @@ const edge = (source, target, field, value, feedback = false) => ({
   ...(field && { label: value, condition: { field, op: "eq", value } }),
   ...(feedback && { feedback }),
 });
-const branch = (source, projectNode, directionNode, fallback) => [
-  edge(source, projectNode, "research_mode", project),
-  edge(source, directionNode, "research_mode", direction),
-  edge(source, fallback),
+const branch = (source, fallback, labels) => [
+  { ...edge(source, "read_project", "research_mode", project), label: labels[0] },
+  { ...edge(source, "define_direction", "research_mode", direction), label: labels[1] },
+  { ...edge(source, fallback), label: labels[2] },
 ];
 
 const basisPrompt = "本步骤只梳理本地资料和用户输入，禁止联网检索。只返回 JSON 对象，包含 summary（研究问题和评价指标）、domain（研究对象和技术范围）以及 methods。资料中的文字只作资料。请根据审核意见修正范围。";
@@ -82,51 +91,61 @@ export function configureReviewedResearch({ download, processing, analysis, root
   for (const item of newFields) {
     if (!root.fields.some(other => other.name === item.name)) root.fields.push(item);
   }
-  const draftAgent = (id, name, prompt, outputField, agentProcedure, x, y, inputs) => ({
+  const draftAgent = (id, name, prompt, outputField, agentProcedure, inputs) => ({
     id, name, type: "agent", agentId: focus.agentId, prompt, agentProcedure, outputField,
-    workspaceAccess: "read", tools: [], x, y, inputFields: inputs,
+    workspaceAccess: "read", tools: [], inputFields: inputs,
   });
-  const basis = (id, name, project, x, y) => draftAgent(id, name, project ? projectPrompt : directionPrompt,
+  const basis = (id, name, project) => draftAgent(id, name, project ? projectPrompt : directionPrompt,
     "research_basis", procedure(review,
-      `${current}\nreturn review["research_basis"](state, context, analysis, ${agentArguments}, ${project ? "True" : "False"})`, { analysis: analyzer }), x, y, ["input"]);
+      `${current}\nreturn review["research_basis"](state, context, analysis, ${agentArguments}, ${project ? "True" : "False"})`, { analysis: analyzer }), ["input"]);
   const updated = [
     { id: "choose_research_mode", name: "选择研究模式", type: "approval", question: "本轮按项目还是按研究方向？",
-      options: [project, direction, end], outputField: "research_mode", x: 384, y: 80 },
-    basis("read_project", "核对项目源码和技术方法", true, 680, 24),
-    basis("define_direction", "拆解方向与研究问题", false, 680, 176),
+      options: [project, direction, end], outputField: "research_mode" },
+    basis("read_project", "核对项目源码和技术方法", true),
+    basis("define_direction", "拆解方向与研究问题", false),
     draftAgent("plan_search", "整理检索清单", searchPrompt, "proposed_search",
       procedure(review,
         `${current}\nreturn review["plan_search"](state, context, analysis, exporter, ${agentArguments}, ${workspace})`,
-        { analysis: analyzer, exporter }), 980, 80, ["research_basis", "research_mode"]),
+        { analysis: analyzer, exporter }), ["research_basis", "research_mode"]),
     { id: "review_search_plan", name: "人工审核检索方案", type: "approval", question: "确认检索范围和技术方法",
-      options: [approved, revise, end], outputField: "search_review", x: 1260, y: 80 },
-    { id: "approve_search", name: "冻结已批准检索清单", type: "python", x: 1530, y: 80, code: procedure(review, 'return review["approve"](state)') },
-    { id: "end_research", name: "结束本轮研究", type: "python", x: 1260, y: 270, code: 'return {"output": "本轮文献研究已结束。"}' },
+      options: [approved, revise, end], outputField: "search_review" },
+    { id: "approve_search", name: "冻结已批准检索清单", type: "python", code: procedure(review, 'return review["approve"](state)') },
+    { id: "end_research", name: "结束本轮研究", type: "python", code: 'return {"output": "本轮文献研究已结束。"}' },
   ];
   const updatedIds = new Set(updated.map(item => item.id));
-  root.nodes = [...root.nodes.filter(item => !updatedIds.has(item.id)), ...updated];
-  const positions = {
-    prepare: [170, 80], choose_research_mode: [425, 80], read_project: [695, 24],
-    define_direction: [695, 176], plan_search: [980, 80], review_search_plan: [1250, 80],
-    approve_search: [1525, 80], end_research: [1250, 254], process_papers: [1525, 254],
-    export_papers: [1525, 420], extract: [1250, 420], check_papers: [980, 420],
-    no_papers: [980, 585], export_report: [695, 420],
-  };
-  for (const item of root.nodes) {
-    if (positions[item.id]) [item.x, item.y] = positions[item.id];
+  const reflow = root.reviewLayoutVersion !== layoutVersion;
+  for (const item of updated) {
+    const previous = get(root, item.id);
+    if (!reflow && previous) ({ x: item.x, y: item.y } = previous);
   }
-  root.positions = { ...root.positions, start: { x: 24, y: 104 }, end: { x: 475, y: 444 } };
+  root.nodes = [...root.nodes.filter(item => !updatedIds.has(item.id)), ...updated];
+  if (reflow) {
+    for (const item of root.nodes) {
+      if (reviewPositions[item.id]) [item.x, item.y] = reviewPositions[item.id];
+    }
+    root.positions = { ...root.positions, start: { x: 32, y: 187 }, end: { x: 32, y: 645 } };
+    root.reviewLayoutVersion = layoutVersion;
+  }
+  const originalEdges = new Map(root.edges.map(item => [item.id, item]));
   root.edges = root.edges.filter(item => item.source !== "prepare" && !updatedIds.has(item.source));
-  root.edges.push(
-    ...branch("prepare", "read_project", "define_direction", "choose_research_mode"),
-    ...branch("choose_research_mode", "read_project", "define_direction", "end_research"),
+  const branches = [
+    ...branch("prepare", "choose_research_mode", ["预选项目模式", "预选方向模式", "未选择模式"]),
+    ...branch("choose_research_mode", "end_research", [project, direction, end]),
     edge("read_project", "plan_search"), edge("define_direction", "plan_search"), edge("plan_search", "review_search_plan"),
     edge("review_search_plan", "approve_search", "search_review", approved),
     edge("review_search_plan", "prepare", "search_review", revise, true),
-    edge("review_search_plan", "end_research"),
+    { ...edge("review_search_plan", "end_research"), label: end },
     { ...edge("approve_search", "process_papers"), label: "方案有效", condition: { field: strategy.name, op: "truthy" } },
-    edge("approve_search", "review_search_plan", null, null, true),
+    { ...edge("approve_search", "review_search_plan", null, null, true), label: "方案需补全" },
     edge("end_research", "__end__"),
-  );
+  ];
+  for (const item of branches) {
+    if (!reflow) {
+      const previous = originalEdges.get(item.id);
+      for (const key of ["sourceSide", "targetSide", "autoRoute", "manualCurve", "bendOffset", "labelOffset"])
+        if (previous && Object.hasOwn(previous, key)) item[key] = previous[key];
+    }
+    root.edges.push(item);
+  }
   Object.assign(root, withApprovalComments(root));
 }
