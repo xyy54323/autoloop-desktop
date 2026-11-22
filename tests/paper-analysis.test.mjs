@@ -277,6 +277,10 @@ test("published literature research downloads, translates and analyzes local PDF
   await mkdir(workspace);
   await mkdir(neutral, { recursive: true });
   await writeFile(path.join(workspace, "prototype.txt"), "Uses isolated device sessions\n");
+  await writeFile(path.join(workspace, "camera.vue"), "<button>Open assigned camera</button>\n");
+  await writeFile(path.join(workspace, "historical.md"), "The previous implementation used a shared embedded controller.\n");
+  await writeFile(path.join(workspace, "applied-tests.md"), "Two isolated device sessions passed the hardware test.\n");
+  await writeFile(path.join(workspace, "switch.c"), "void switch_peripheral(void) { inhibit(); set_address(); enable(); }\n");
   const desk = new DeskService({ home, python });
   await writeFile(desk.platform.file, JSON.stringify({ version: 1, agents: [agent, { ...agent, id: "dsh" }], workflows: [] }));
   const download = paperWorkflow("codex", path.join(root, "scripts/paper-download/workflow.py"));
@@ -297,6 +301,9 @@ test("published literature research downloads, translates and analyzes local PDF
   const workflow = published(research.id);
   const destinations = id => workflow.edges.filter(edge => edge.source === id).map(edge => edge.target);
   assert.deepEqual(destinations("choose_research_mode"), ["read_project", "define_direction"]);
+  assert.deepEqual(destinations("read_project"), ["inspect_function_methods"]);
+  assert.deepEqual(destinations("inspect_function_methods"), ["plan_search"]);
+  assert.deepEqual(destinations("define_direction"), ["plan_search"]);
   assert.deepEqual(destinations("review_search_plan"), ["process_papers", "revise_search"]);
   assert.deepEqual(destinations("revise_search"), ["review_search_plan"]);
   assert(!workflow.nodes.some(node => ["approve_search", "end_research"].includes(node.id)));
@@ -360,6 +367,7 @@ mode = sys.argv[3]
 real = runpy.run_path
 queries_used = []
 novelty_queries = []
+reviewed_terms = {}
 agent_steps = []
 def denied(*args):
     raise AssertionError("Zotero was called")
@@ -379,7 +387,7 @@ def recipes(file):
             assert state["publication_range"] == {"start":"2023-11-22","end":"2026-11-22"}
             assert "queries" not in state
             novelty_queries.extend(row["query"] for row in state["reviewed_search"]["queries"])
-            assert novelty_queries == queries_used[1:]
+            assert novelty_queries == [term for target, term in reviewed_terms.items() if target in ("F1", "M1")]
             return {"candidates":[{"id":"Pabcdef1234567890abcdef12","title":"Nearest lab work","doi":"",
                 "link":"https://dblp.org/rec/conf/lab/nearest","pdf_url":"https://example.org/nearest.pdf"}],
                 "failed_queries":[],"search_timed_out":False,
@@ -390,6 +398,7 @@ def recipes(file):
         def live_search(state, *args):
             assert not queries_used
             queries_used.extend(row["query"] for row in state["reviewed_search"]["queries"])
+            reviewed_terms.update((row["target"], row["query"]) for row in state["reviewed_search"]["queries"])
             assert state["queries"] == "[]"
             return {"candidates":papers,"failed_queries":[],"search_timed_out":False,"search_note":"",
                     "publication_range":{"start":"2023-11-22","end":"2026-11-22"}}
@@ -419,30 +428,69 @@ class Fixture(runtime.WorkflowContext):
         step = self.current_node.get()
         agent_steps.append(step)
         source = {"path":"prototype.txt","line":1,"quote":"Uses isolated device sessions"}
+        camera = {"path":"camera.vue","line":1,"quote":"<button>Open assigned camera</button>"}
+        historical = {"path":"historical.md","line":1,"quote":"The previous implementation used a shared embedded controller."}
+        test = {"path":"applied-tests.md","line":1,"quote":"Two isolated device sessions passed the hardware test."}
+        switch = {"path":"switch.c","line":1,"quote":"inhibit(); set_address(); enable();"}
         if step in ("read_project", "define_direction"):
             assert not queries_used
             expected = request["runDirectory"] if step == "define_direction" else request["cwd"]
             assert kwargs["cwd"] == expected
             if step == "read_project":
                 assert {"path":"prototype.txt","lines":[{"line":1,"text":"Uses isolated device sessions"}]} in state["project_excerpts"]
+                assert "camera.vue" in {entry["path"] for entry in state["project_excerpts"]}
+                functions = [
+                    {"name":"连接独占实验位","actor":"学生","outcome":"进入隔离会话","source":source,
+                     "validation":"实机已验证","test_source":test},
+                    {"name":"查看分配的摄像头","actor":"学生","outcome":"观察实验画面","source":camera,
+                     "validation":"实机已验证","test_source":{**test,"quote":"Video test not in file"}},
+                    {"name":"证据缺失的功能","actor":"学生","outcome":"观察实验画面","source":{**source,"quote":"Missing source"}},
+                ]
             else:
                 assert "project_excerpts" not in state
-            methods = [{"name":"会话隔离","problem":"避免实验互相干扰","mechanism":"按设备会话隔离","source":{**source,"line":2}}]
-            return {output:json.dumps({"summary":"研究远程实验","domain":"远程设备实验","methods":methods})}
+                functions = []
+            return {output:json.dumps({"summary":"研究远程实验","domain":"远程设备实验","functions":functions})}
+        if step == "inspect_function_methods":
+            assert not queries_used and kwargs["cwd"] == request["cwd"]
+            methods = [
+                {"name":"会话隔离","problem":"避免实验互相干扰","mechanism":"按设备会话隔离",
+                 "variant":"current","source":{**source,"line":2}},
+                {"name":"共享控制器","problem":"调度实验会话","mechanism":"使用共享嵌入式控制器",
+                 "variant":"historical","source":historical},
+            ] if state["function"]["id"] == "F1" else []
+            return {output:json.dumps({"methods":methods})}
         if step in ("plan_search", "revise_search"):
             assert not queries_used
+            correction = step == "revise_search" and kwargs["cwd"] == request["cwd"]
+            if correction:
+                if "function" in state:
+                    assert state["function"]["id"] == "F3"
+                    return {output:json.dumps({"methods":[{"name":"分阶段切换","problem":"避免误接通",
+                        "mechanism":"先关断再改址后接通","variant":"current","source":switch}]})}
+                assert state["feedback"] == "revised scope"
+                return {output:json.dumps({"function_updates":[
+                    {"id":"F1","outcome":"同时保持两名学生的独立会话","source":test},
+                    {"name":"切换真实外设","actor":"学生","outcome":"切换到指定外设","source":switch},
+                ],"method_updates":[{"id":"M1","mechanism":"按独立硬件会话分配","source":test}]})}
             if mode == "direction":
                 assert not state["basis"]["methods"]
                 targets = ["方向"]
             else:
-                assert [item["id"] for item in state["basis"]["methods"]] == ["M1"]
+                revised = step == "revise_search"
+                assert [item["id"] for item in state["basis"]["methods"]] == (["M1", "M2", "M3"] if revised else ["M1", "M2"])
                 assert state["basis"]["methods"][0]["source"]["line"] == 1
-                targets = ["领域", "M1"]
+                assert [item["id"] for item in state["basis"]["functions"]] == (["F1", "F2", "F3"] if revised else ["F1", "F2"])
+                assert "validation" not in state["basis"]["functions"][1]
+                targets = ["领域", "F1", "F2", "M1", "M2"]
             if mode == "incomplete":
                 return {output:'{"queries":[]}'}
             if step == "plan_search" and mode == "supported" and "validation_errors" not in state:
                 targets = targets[:1]
             feedback = state.get("feedback", "")
+            if step == "revise_search":
+                targets.remove("F2")
+                targets.extend(["F3", "M3"])
+                assert state["basis"]["methods"][0]["mechanism"] == "按独立硬件会话分配"
             result = {"queries":[{"target":target,"query":f"public query {i} " + feedback,
                 "include":"直接对应设备实验或机制","exclude":"仅远程教学"} for i, target in enumerate(targets)]}
             if step == "revise_search":
@@ -450,6 +498,7 @@ class Fixture(runtime.WorkflowContext):
                 assert state["previous_plan"]["queries"][0]["query"] == "public query 0"
                 assert state["mode"] == state["previous_plan"]["mode"] == "结合当前项目"
                 result["summary"] = "根据意见更新研究问题"
+                result["function_ids"] = ["F1", "F3"]
             return {output:json.dumps(result)}
         if step == "screen":
             assert queries_used
@@ -541,8 +590,10 @@ assert prepared["__interrupt__"][0].value["node"] == "review_search_plan"
 assert prepared["__interrupt__"][0].value["options"] == ["批准检索", "退回修改"]
 assert not queries_used
 if mode == "supported":
-    assert agent_steps == ["read_project", "plan_search", "plan_search"]
-    assert {row["target"] for row in prepared["proposed_search"]["queries"]} == {"领域", "M1"}
+    initial_steps = ["read_project", "inspect_function_methods", "inspect_function_methods", "plan_search", "plan_search"]
+    assert agent_steps == initial_steps
+    assert {row["target"] for row in prepared["proposed_search"]["queries"]} == {"领域", "F1", "F2", "M1", "M2"}
+    assert prepared["proposed_search"]["functions"][0]["validation"] == "实机已验证"
     unchanged = graph.invoke(Command(resume={"chosen":"退回修改"}), config)
     assert unchanged["proposed_search"] == prepared["proposed_search"]
     assert "填写要修改的内容" in unchanged["output"]
@@ -551,7 +602,11 @@ if mode == "supported":
     assert prepared["__interrupt__"][0].value["node"] == "review_search_plan"
     assert "revised scope" in prepared["output"]
     assert prepared["proposed_search"]["summary"] == "根据意见更新研究问题"
-    assert agent_steps == ["read_project", "plan_search", "plan_search", "revise_search"]
+    assert agent_steps == [*initial_steps, "revise_search", "revise_search", "revise_search"]
+    assert prepared["proposed_search"]["active_functions"] == ["F1", "F3"]
+    assert prepared["proposed_search"]["functions"][0]["outcome"] == "同时保持两名学生的独立会话"
+    assert "validation" not in prepared["proposed_search"]["functions"][0]
+    assert {row["target"] for row in prepared["proposed_search"]["queries"]} == {"领域", "F1", "F3", "M1", "M2", "M3"}
     assert not queries_used
 final = graph.invoke(Command(resume={"chosen":"批准检索"}), config)
 assert "__interrupt__" not in final
@@ -577,8 +632,15 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.processing_summary, /目标 30 篇，已保存 1 篇有效原文。未达标，缺 29 篇/);
   assert.equal(state.innovations[0].status, "待核查");
   assert.deepEqual(state.innovations[0].prior_art.map(work => [work.id, work.page, work.comparison]), [["Pabcdef1234567890abcdef12", 1, "different"]]);
-  assert.equal(state.innovations[0].verification_queries.length, 1);
-  assert.match(state.output, /## 项目技术方法对照[\s\S]*M1 · 会话隔离[\s\S]*执行环境不同/);
+  assert.equal(state.innovations[0].verification_queries.length, 2);
+  assert.match(state.output, /## 项目功能、技术与文献对照[\s\S]*F1 · 连接独占实验位[\s\S]*M1 · 会话隔离[\s\S]*执行环境不同/);
+  assert.match(state.output, /M2 · 共享控制器\*\* · 历史方案/);
+  assert.match(state.output, /F2 · 查看分配的摄像头[\s\S]*本轮未纳入检索/);
+  assert.match(state.output, /F3 · 切换真实外设[\s\S]*M3 · 分阶段切换[\s\S]*本轮未取得直接对应的论文原文/);
+  assert.match(state.output, /对应功能：连接独占实验位/);
+  const reviewed = await readFile(path.join(folder, "检索方案.md"), "utf8");
+  assert.match(reviewed, /F1 连接独占实验位 · 纳入检索[\s\S]*F2 查看分配的摄像头 · 本轮未纳入检索/);
+  assert.match(reviewed, /F1 连接独占实验位[\s\S]*有实现依据，实测待核对/);
   assert.match(state.output, /对比单板会话和跨板会话任务成功率/);
   assert.match(state.output, /## 逐篇论文分析\n\n发表日期范围 .+ 至 .+。\n\n本轮共 1 篇/);
   assert.match(state.output, /\[Open embedded lab\]\(https:\/\/doi\.org\/10\.1234\/example\)/);
@@ -611,7 +673,7 @@ print(json.dumps(final,ensure_ascii=False))
   }
   const direction = await run("direction");
   assert.match(direction.output, /## 文献空白/);
-  assert.doesNotMatch(direction.output, /项目技术方法对照|我的创新点/);
+  assert.doesNotMatch(direction.output, /项目技术方法对照|项目功能、技术与文献对照|我的创新点/);
   assert.equal(direction.proposed_search.mode, "仅按研究方向");
   assert.equal((await run("incomplete")).blocked_before_review, true);
 });
