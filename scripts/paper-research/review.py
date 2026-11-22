@@ -16,7 +16,7 @@ def prepare_mode(state):
     mode = state["research_mode"]
     if mode not in ("", PROJECT, DIRECTION):
         raise ValueError("研究模式请选择「结合当前项目」或「仅按研究方向」。")
-    return {"reviewed_search": {}, "output": "请选择研究模式。工作区同时用于保存本轮资料。仅按研究方向时，请填写任务内容；也可在本卡片的审核意见里补充方向。"}
+    return {"proposed_search": {}, "output": "请选择研究模式。工作区同时用于保存本轮资料。仅按研究方向时，请填写任务内容；也可在本卡片的审核意见里补充方向。"}
 
 
 def project_material(root, topic):
@@ -108,10 +108,10 @@ def research_basis(state, context, analysis, agent, prompt, project):
     direction = state["input"].strip() or comments.get("choose_research_mode", "").strip()
     if not project and not direction:
         raise ValueError("仅按研究方向时，请在任务内容或研究模式卡片的意见里填写研究方向。")
-    scope = {"input": direction, "feedback": comments.get("review_search_plan", "")}
+    scope = {"input": direction}
     cwd = context.request["cwd"] if project else context.request["runDirectory"]
     if project:
-        scope["project_excerpts"] = project_material(cwd, direction + " " + scope["feedback"])
+        scope["project_excerpts"] = project_material(cwd, direction)
     update = context.agent(agent, prompt, "scope_draft", scope, list(scope), cwd=cwd)
     raw = analysis["decoded_object"](update["scope_draft"])
     basis = {"summary": clean(raw.get("summary")), "domain": clean(raw.get("domain")), "methods": []}
@@ -148,31 +148,60 @@ def query_rows(raw, targets):
     return rows
 
 
-def plan_search(state, context, analysis, exporter, agent, prompt, default_workspace):
-    basis = state["research_basis"]
-    feedback = state.get("approval_comments", {}).get("review_search_plan", "")
-    mode = state["research_mode"]
-    data = {"basis": basis, "mode": mode, "feedback": feedback}
-    update = context.agent(agent, prompt, "scope_draft", data, list(data), cwd=context.request["runDirectory"])
-    raw = analysis["decoded_object"](update["scope_draft"])
-    targets = {"领域", *(row["id"] for row in basis["methods"])} if mode == PROJECT else {"方向"}
+def validated_plan(raw, basis, mode, previous):
+    methods = basis["methods"]
+    problems = []
+    if mode == PROJECT and previous:
+        selected = raw.get("method_ids", [row["id"] for row in previous["methods"]])
+        known = {row["id"] for row in methods}
+        if not isinstance(selected, list) or not selected or any(not isinstance(key, str) or key not in known for key in selected):
+            problems.append("方法编号必须来自本轮已核对的项目方法，并至少保留一项。")
+        else:
+            methods = [row for row in methods if row["id"] in selected]
+    targets = {"领域", *(row["id"] for row in methods)} if mode == PROJECT else {"方向"}
     rows = query_rows(raw.get("queries"), targets)
     missing = targets - {row["target"] for row in rows}
-    problems = []
-    if mode == PROJECT and not basis["methods"]:
-        problems.append("未核对到带源码或实验依据的项目方法，请退回补充文件或核对工作区。")
     if missing:
-        problems.append("以下检索目标缺少有效检索式，请退回修改：" + "、".join(sorted(missing)))
-    plan = {"mode": mode, **basis, "queries": rows, "problems": problems}
-    text = render_plan(plan)
+        problems.append("以下检索目标缺少有效检索式、纳入条件或排除条件：" + "、".join(sorted(missing)))
+    scope = {key: (clean(raw.get(key)) or previous[key]) if previous else basis[key] for key in ("summary", "domain")}
+    return {"mode": mode, **scope, "methods": methods, "queries": rows}, problems
+
+
+def plan_search(state, context, analysis, exporter, agent, prompt, default_workspace, revision=False):
+    basis = state["research_basis"]
+    mode = state["research_mode"]
+    if mode not in (PROJECT, DIRECTION):
+        raise ValueError("请选择有效的研究模式。")
+    if mode == PROJECT and not basis["methods"]:
+        raise ValueError("未核对到带源码或实验依据的项目方法。请在任务内容注明要核查的技术方法或相关文件后重试。")
+    data = {"basis": basis, "mode": mode}
+    previous = state["proposed_search"] if revision else {}
     folder = exporter["output_folder"](context, default_workspace)
     report = folder / "检索方案.md"
+    if revision:
+        feedback = clean(state.get("approval_comments", {}).get("review_search_plan"))
+        if not feedback:
+            return {"output": "请在退回时填写要修改的内容。\n\n" + plan_card(render_plan(previous), report)}
+        data.update({"previous_plan": previous, "feedback": feedback})
+    for _ in range(2):
+        update = context.agent(agent, prompt, "scope_draft", data, list(data), cwd=context.request["runDirectory"])
+        raw = analysis["decoded_object"](update["scope_draft"])
+        plan, problems = validated_plan(raw, basis, mode, previous)
+        if not problems:
+            break
+        data.update({"validation_errors": problems, "last_attempt": plan})
+    else:
+        raise ValueError("检索方案未通过送审前校验。" + " ".join(problems))
+    text = render_plan(plan)
     exporter["write_atomic"](report, lambda dest: dest.write((text + "\n").encode("utf-8")))
-    card = text
+    return {"proposed_search": plan, "output": plan_card(text, report)}
+
+
+def plan_card(text, report):
     if len(text.encode("utf-16-le")) // 2 > 3400:
         overview = f"完整检索清单已保存到 {report}。请查看完整方案后再批准。"
-        card = overview + "\n\n" + text[:1400]
-    return {"proposed_search": plan, "output": card}
+        return overview + "\n\n" + text[:1400]
+    return text
 
 
 def render_plan(plan):
@@ -187,15 +216,7 @@ def render_plan(plan):
     lines.extend(["", "## 检索式与筛选标准"])
     for row in plan["queries"]:
         lines.extend([f"- {row['target']} · {row['query']}", f"  纳入 · {row['include']}", f"  排除 · {row['exclude']}"])
-    lines.extend(plan["problems"])
     return "\n".join(lines)
-
-
-def approve(state):
-    plan = state["proposed_search"]
-    if not plan.get("queries") or plan.get("problems"):
-        return {"reviewed_search": {}, "output": "检索方案尚不完整，请选择退回修改。\n\n" + state["output"]}
-    return {"reviewed_search": plan}
 
 
 def screen(state, context, analysis, node):

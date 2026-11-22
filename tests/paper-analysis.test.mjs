@@ -288,6 +288,11 @@ test("published literature research downloads, translates and analyzes local PDF
   await upgradeInstalledPaperResearch(desk);
   settings = await desk.platform.read();
   const workflow = published(research.id);
+  const destinations = id => workflow.edges.filter(edge => edge.source === id).map(edge => edge.target);
+  assert.deepEqual(destinations("choose_research_mode"), ["read_project", "define_direction"]);
+  assert.deepEqual(destinations("review_search_plan"), ["process_papers", "revise_search"]);
+  assert.deepEqual(destinations("revise_search"), ["review_search_plan"]);
+  assert(!workflow.nodes.some(node => ["approve_search", "end_research"].includes(node.id)));
   const diagramNodes = [
     { id: "__start__", ...workflow.positions.start, width: 90, height: 54 },
     ...workflow.nodes.map(item => ({ ...item, width: 190, height: 86 })),
@@ -342,6 +347,7 @@ raw = Path(sys.argv[2]).read_bytes()
 mode = sys.argv[3]
 real = runpy.run_path
 queries_used = []
+agent_steps = []
 def denied(*args):
     raise AssertionError("Zotero was called")
 def recipes(file):
@@ -386,6 +392,7 @@ runpy.run_path = recipes
 class Fixture(runtime.WorkflowContext):
     def agent(self, aid, prompt, output, state, inputs, **kwargs):
         step = self.current_node.get()
+        agent_steps.append(step)
         source = {"path":"prototype.txt","line":1,"quote":"Uses isolated device sessions"}
         if step in ("read_project", "define_direction"):
             assert not queries_used
@@ -397,7 +404,7 @@ class Fixture(runtime.WorkflowContext):
                 assert "project_excerpts" not in state
             methods = [{"name":"会话隔离","problem":"避免实验互相干扰","mechanism":"按设备会话隔离","source":{**source,"line":2}}]
             return {output:json.dumps({"summary":"研究远程实验","domain":"远程设备实验","methods":methods})}
-        if step == "plan_search":
+        if step in ("plan_search", "revise_search"):
             assert not queries_used
             if mode == "direction":
                 assert not state["basis"]["methods"]
@@ -406,8 +413,19 @@ class Fixture(runtime.WorkflowContext):
                 assert [item["id"] for item in state["basis"]["methods"]] == ["M1"]
                 assert state["basis"]["methods"][0]["source"]["line"] == 1
                 targets = ["领域", "M1"]
-            return {output:json.dumps({"queries":[{"target":target,"query":f"public query {i} " + state["feedback"],
-                "include":"直接对应设备实验或机制","exclude":"仅远程教学"} for i, target in enumerate(targets)]})}
+            if mode == "incomplete":
+                return {output:'{"queries":[]}'}
+            if step == "plan_search" and mode == "supported" and "validation_errors" not in state:
+                targets = targets[:1]
+            feedback = state.get("feedback", "")
+            result = {"queries":[{"target":target,"query":f"public query {i} " + feedback,
+                "include":"直接对应设备实验或机制","exclude":"仅远程教学"} for i, target in enumerate(targets)]}
+            if step == "revise_search":
+                assert feedback == "revised scope"
+                assert state["previous_plan"]["queries"][0]["query"] == "public query 0"
+                assert state["mode"] == state["previous_plan"]["mode"] == "结合当前项目"
+                result["summary"] = "根据意见更新研究问题"
+            return {output:json.dumps(result)}
         if step == "screen":
             assert queries_used
             target = "方向" if mode == "direction" else "M1"
@@ -476,21 +494,38 @@ graph = scope["build_graph"](Fixture(request),InMemorySaver())
 config = {"recursion_limit":500, "configurable":{"thread_id":mode}}
 first = graph.invoke(initial, config)
 assert first["__interrupt__"][0].value["node"] == "choose_research_mode"
+assert first["__interrupt__"][0].value["options"] == ["结合当前项目", "仅按研究方向"]
 assert not queries_used
 selection = "仅按研究方向" if mode == "direction" else "结合当前项目"
+if mode == "incomplete":
+    try:
+        graph.invoke(Command(resume={"chosen":selection}), config)
+    except ValueError as error:
+        assert "未通过送审前校验" in str(error)
+        assert agent_steps.count("plan_search") == 2 and not queries_used
+        print(json.dumps({"blocked_before_review": True}))
+        sys.exit()
+    raise AssertionError("An incomplete plan reached approval")
 prepared = graph.invoke(Command(resume={"chosen":selection}), config)
 assert prepared["__interrupt__"][0].value["node"] == "review_search_plan"
-assert not queries_used and not prepared["reviewed_search"]
+assert prepared["__interrupt__"][0].value["options"] == ["批准检索", "退回修改"]
+assert not queries_used
 if mode == "supported":
+    assert agent_steps == ["read_project", "plan_search", "plan_search"]
+    assert {row["target"] for row in prepared["proposed_search"]["queries"]} == {"领域", "M1"}
+    unchanged = graph.invoke(Command(resume={"chosen":"退回修改"}), config)
+    assert unchanged["proposed_search"] == prepared["proposed_search"]
+    assert "填写要修改的内容" in unchanged["output"]
+    assert not queries_used and "revise_search" not in agent_steps
     prepared = graph.invoke(Command(resume={"chosen":"退回修改", "text":"revised scope"}), config)
     assert prepared["__interrupt__"][0].value["node"] == "review_search_plan"
     assert "revised scope" in prepared["output"]
+    assert prepared["proposed_search"]["summary"] == "根据意见更新研究问题"
+    assert agent_steps == ["read_project", "plan_search", "plan_search", "revise_search"]
     assert not queries_used
-final = graph.invoke(Command(resume={"chosen":"结束本轮" if mode == "cancel" else "批准检索"}), config)
-if mode == "cancel":
-    assert not queries_used and "__interrupt__" not in final
-else:
-    assert queries_used == list(dict.fromkeys(row["query"] for row in prepared["proposed_search"]["queries"]))
+final = graph.invoke(Command(resume={"chosen":"批准检索"}), config)
+assert "__interrupt__" not in final
+assert queries_used == list(dict.fromkeys(row["query"] for row in prepared["proposed_search"]["queries"]))
 print(json.dumps(final,ensure_ascii=False))
 `);
   const run = async mode => {
@@ -541,8 +576,8 @@ print(json.dumps(final,ensure_ascii=False))
   const direction = await run("direction");
   assert.match(direction.output, /## 文献空白/);
   assert.doesNotMatch(direction.output, /项目技术方法对照|我的创新点/);
-  assert.equal(direction.reviewed_search.mode, "仅按研究方向");
-  assert.match((await run("cancel")).output, /已结束/);
+  assert.equal(direction.proposed_search.mode, "仅按研究方向");
+  assert.equal((await run("incomplete")).blocked_before_review, true);
 });
 
 test("the literature report retains all 30 papers and every field across Feishu replies", { skip: !existsSync(pdfPython) }, async () => {

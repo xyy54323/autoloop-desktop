@@ -196,7 +196,7 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   const empty = node(root, "no_papers");
   empty.name = "保留文献分析结论";
   empty.code = "return {}";
-  node(root, "export_report").code = code(exporter, `return recipe["export_report"](state, context, ${workspace}, include_details=bool(state.get("reviewed_search")))`);
+  node(root, "export_report").code = code(exporter, `return recipe["export_report"](state, context, ${workspace}, include_details=bool(state.get("proposed_search")))`);
   configureReviewedResearch({ download: down, processing: process, analysis: extract, root, review, analyzer, exporter, workspace });
 
   for (const workflow of [down, trans, process, extract, root]) {
