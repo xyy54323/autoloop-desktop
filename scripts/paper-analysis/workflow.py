@@ -28,12 +28,33 @@ ZOTERO_KEY = re.compile(r"[A-Z0-9]{8}")
 
 
 def decoded_object(raw):
-    plain = re.fullmatch(r"\s*\x60\x60\x60(?:json)?\s*(.*?)\s*\x60\x60\x60\s*", raw, re.I | re.S)
-    try:
-        value = json.loads(plain[1] if plain else raw)
-    except ValueError:
+    if not isinstance(raw, str):
         return {}
-    return value if isinstance(value, dict) else {}
+
+    def decode(text, depth=0):
+        if depth > 4:
+            return {}
+        plain = re.fullmatch(r"\s*\x60\x60\x60(?:json)?\s*(.*?)\s*\x60\x60\x60\s*", text, re.I | re.S)
+        candidate = plain[1] if plain else text
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            value = None
+            decoder = json.JSONDecoder()
+            for found in re.finditer(r"[\{\[]", candidate):
+                try:
+                    value, _ = decoder.raw_decode(candidate, found.start())
+                    break
+                except ValueError:
+                    continue
+        if not isinstance(value, dict):
+            return {}
+        nested = value.get("taskCompletion")
+        if isinstance(nested, str) and set(value).issubset({"action", "ph_1", "taskCompletion"}):
+            return decode(nested, depth + 1)
+        return value
+
+    return decode(raw)
 
 
 def summarize_text(value, limit=500):

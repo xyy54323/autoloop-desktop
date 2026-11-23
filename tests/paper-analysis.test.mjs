@@ -38,6 +38,50 @@ async function hasPdfModule(t) {
   catch { t.skip("pypdf is unavailable"); return false; }
 }
 
+test("paper analysis finds the JSON answer before completion metadata", { skip: !existsSync(python) }, async () => {
+  const run = `from runpy import run_path
+import json
+import sys
+
+decode = run_path(sys.argv[1])["decoded_object"]
+business = {"summary": "远程实验平台", "domain": "教学"}
+print(json.dumps({
+    "plain": decode(json.dumps(business, ensure_ascii=False)),
+    "fenced": decode(chr(96) * 3 + "json\\n" + json.dumps(business, ensure_ascii=False) + "\\n" + chr(96) * 3),
+    "trailing": decode(json.dumps(business, ensure_ascii=False) + json.dumps({"action": "completion"})),
+    "wrapped": decode(json.dumps({"action": "completion", "ph_1": "--",
+        "taskCompletion": json.dumps(business, ensure_ascii=False)}, ensure_ascii=False)),
+    "invalid": decode("这不是 JSON"),
+}, ensure_ascii=False))`;
+  const { stdout } = await exec(python, ["-B", "-c", run, script], { encoding: "utf8" });
+  const decoded = JSON.parse(stdout);
+  assert.deepEqual(decoded, {
+    plain: { summary: "远程实验平台", domain: "教学" },
+    fenced: { summary: "远程实验平台", domain: "教学" },
+    trailing: { summary: "远程实验平台", domain: "教学" },
+    wrapped: { summary: "远程实验平台", domain: "教学" },
+    invalid: {},
+  });
+});
+
+test("paper analysis rejoins a JSON answer split across two Codex messages", { skip: !existsSync(python) }, async () => {
+  const run = `from runpy import run_path
+import json
+import sys
+
+decode = run_path(sys.argv[1])["decoded_object"]
+first = '{"summary":"远程实验平台","domain":"教学",'
+last = '"functions":[{"name":"上机"}]}'
+answer = first + last + json.dumps({"action": "completion", "ph_1": "--"}, ensure_ascii=False)
+print(json.dumps(decode(answer), ensure_ascii=False))`;
+  const { stdout } = await exec(python, ["-B", "-c", run, script], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(stdout), {
+    summary: "远程实验平台",
+    domain: "教学",
+    functions: [{ name: "上机" }],
+  });
+});
+
 test("publishing the paper analysis keeps the old processing graph and exposes its reference list once", { skip: !existsSync(python) }, async t => {
   if (!await hasPdfModule(t)) return;
   const home = await temp(t);
