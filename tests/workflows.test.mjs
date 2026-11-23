@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, writeFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
@@ -502,7 +502,7 @@ class Zotero:
     assert.equal(run.status, "done");
     assert.deepEqual(run.state.existing_contributions.items, ["项目证据"]);
     const root = workspace === analysis.cwd ? f.home : projectDir;
-    assert.equal(run.state.report_path, path.join(root, "文献研究", session, "研究报告.md"));
+    assert.equal(run.state.report_path, path.join(await realpath(root), "文献研究", session, "研究报告.md"));
     assert.equal(await readFile(run.state.report_path, "utf8"), out.text + "\n");
     if (session === "empty") {
       assert.equal(out.text, "提取报告\n\n检索下载记录");

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
@@ -31,7 +31,7 @@ test("copies legacy database, keys, checkpoints and drafts and leaves the source
   const home = await prepareInstalledData(install, legacy, profile, async stage => {
     assert.deepEqual(await readdir(stage), [], "protection must happen before copying credentials");
   });
-  assert.equal(home, path.join(install, "Data"));
+  assert.equal(home, path.join(await realpath(install), "Data"));
   const database = new DatabaseSync(path.join(home, "hub.db"));
   try { assert.equal(database.prepare("SELECT seq FROM facts").get().seq, 75); }
   finally { database.close(); }

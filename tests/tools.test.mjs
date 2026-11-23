@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { invokeNodeTool, startToolService } from "../backend/tool-service.mjs";
@@ -59,7 +59,7 @@ test("node tools enforce assignment, active-node identity, global switching and 
   run.input = "截主屏";
   const { file } = await invokeNodeTool(desk, capture, photo);
   assert.equal(await readFile(file, "utf8"), "screen fixture");
-  assert.equal(path.dirname(file), path.join(home, "artifacts"));
+  assert.equal(path.dirname(file), await realpath(path.join(home, "artifacts")));
 });
 
 test("workflow Agent receives authorized tool results and rejects unassigned requests", async t => {
