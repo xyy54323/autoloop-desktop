@@ -1,0 +1,130 @@
+name: Windows installer
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13.16'
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          npm ci
+          python -m pip install -r runtime/requirements.txt
+          "AUTOLOOP_DESK_PYTHON=$((Get-Command python.exe).Source)" >> $env:GITHUB_ENV
+      - run: npm test
+
+  build:
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: '0.13.1'
+          enable-cache: false
+      - name: Set up embedded Python and Inno Setup
+        shell: pwsh
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'autoloop-python'
+          $zip = "$python.zip"
+          Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.13.16/python-3.13.16-embed-amd64.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '97dae5274cc54867065e8d5a3226e48c35017ed332a0fdb0e27d5b5821961297') { throw 'Python SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $python
+          $inno = Join-Path $env:RUNNER_TEMP 'autoloop-inno'
+          $innoSetup = "$inno.exe"
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $innoSetup
+          if ((Get-FileHash $innoSetup).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') { throw 'Inno Setup SHA-256 mismatch' }
+          $install = Start-Process -FilePath $innoSetup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$inno`"" -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$inno/ISCC.exe")) { throw 'Inno Setup installation failed' }
+          "AUTOLOOP_PACKAGE_PYTHON=$python" >> $env:GITHUB_ENV
+          "AUTOLOOP_PACKAGE_UV=$((Get-Command uv.exe).Source)" >> $env:GITHUB_ENV
+          "AUTOLOOP_PACKAGE_ISCC=$inno/ISCC.exe" >> $env:GITHUB_ENV
+      - run: npm ci
+      - name: Build Windows installer
+        run: npm run package:win
+      - name: Install and verify package
+        shell: pwsh
+        run: |
+          $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+          $installer = Get-Item -LiteralPath "artifacts/installer/Autoloop-Setup-$version-x64.exe"
+          $target = Join-Path $env:RUNNER_TEMP 'Autoloop 安装验证'
+          $log = Join-Path $env:RUNNER_TEMP 'autoloop-install.log'
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$target`" /LOG=`"$log`"" -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue
+            throw 'Autoloop installation failed'
+          }
+          $env:AUTOLOOP_EXPECTED_VERSION = $version
+          node scripts/verify-win-package.mjs "$target"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath $installer.FullName).Hash.ToLowerInvariant()
+          "$hash  $($installer.Name)" | Set-Content -LiteralPath "$($installer.FullName).sha256" -Encoding ascii
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Autoloop-Windows-x64-${{ github.sha }}
+          path: |
+            artifacts/installer/Autoloop-Setup-*-x64.exe
+            artifacts/installer/Autoloop-Setup-*-x64.exe.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -ne "v$version") { throw "标签 $tag 与版本 $version 不一致" }
+          $installer = Get-Item -LiteralPath "artifacts/installer/Autoloop-Setup-$version-x64.exe"
+          $checksum = Get-Item -LiteralPath "$($installer.FullName).sha256"
+          $releaseNotes = Get-Content -LiteralPath 'src/release-notes.json' -Raw | ConvertFrom-Json
+          $items = $releaseNotes.PSObject.Properties[$version].Value
+          if (!$items) { throw "src/release-notes.json 缺少 $version 的发布说明" }
+          $lines = @('## 更新内容', '')
+          foreach ($item in $items) { $lines += "- $item" }
+          $lines += ''
+          $lines += '## Windows x64 安装包'
+          $lines += ''
+          $lines += "- ``$($installer.Name)``"
+          $lines += "- SHA-256：``$((Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash)``"
+          $notes = Join-Path $env:RUNNER_TEMP 'autoloop-release-notes.md'
+          $lines -join "`n" | Set-Content -LiteralPath $notes -Encoding utf8
+          gh release view $tag --repo $env:GITHUB_REPOSITORY | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $installer.FullName $checksum.FullName --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title "Autoloop $version" --notes-file $notes
+          } else {
+            gh release create $tag $installer.FullName $checksum.FullName --repo $env:GITHUB_REPOSITORY --verify-tag --title "Autoloop $version" --notes-file $notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

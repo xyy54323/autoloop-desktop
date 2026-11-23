@@ -1,20 +1,23 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { cp, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dirname, "..");
 const output = path.join(root, "artifacts", "installer");
-const git = process.env.AUTOLOOP_PACKAGE_GIT || "F:/APP/Git/cmd/git.exe";
+const git = process.env.AUTOLOOP_PACKAGE_GIT || "git";
 const externalCore = process.env.AUTOLOOP_PACKAGE_CORE;
-const python = process.env.AUTOLOOP_PACKAGE_PYTHON || "F:/env/python";
-const uv = process.env.AUTOLOOP_PACKAGE_UV || "F:/tool/uv/uv.exe";
-const iscc = process.env.AUTOLOOP_PACKAGE_ISCC || "F:/tool/innosetup/app/ISCC.exe";
+const python = process.env.AUTOLOOP_PACKAGE_PYTHON;
+const uv = process.env.AUTOLOOP_PACKAGE_UV || "uv";
+const iscc = process.env.AUTOLOOP_PACKAGE_ISCC || "ISCC.exe";
 const coreCommit = "8e96e1c8faa5238f873b4ab3721c281a2d13338e";
 const { version } = JSON.parse(await readFile(path.join(root, "package.json")));
 
 if (process.platform !== "win32" || process.arch !== "x64" || Number(process.versions.node.split(".")[0]) < 24)
   throw new Error("打包需要 Windows x64 与 Node.js 24 或更新版本。");
 if (!process.env.npm_execpath) throw new Error("请通过 npm run package:win 运行打包。");
+if (!python || !existsSync(python))
+  throw new Error("请将 AUTOLOOP_PACKAGE_PYTHON 指向解压后的 Windows x64 嵌入式 Python 3.13 目录。");
 
 async function run(program, args, cwd = root, env = process.env) {
   await new Promise((resolve, reject) => {
@@ -25,6 +28,7 @@ async function run(program, args, cwd = root, env = process.env) {
 }
 
 await mkdir(output, { recursive: true });
+await run(process.execPath, [process.env.npm_execpath, "exec", "--no", "--", "install-electron"]);
 const stage = await mkdtemp(path.join(output, "build-"));
 const payload = path.join(stage, "payload");
 const electron = path.join(root, "node_modules", "electron", "dist");

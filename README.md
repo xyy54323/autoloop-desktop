@@ -53,14 +53,15 @@ Windows 用户可双击 `Autoloop-Setup-版本-x64.exe`，在安装向导中选�
 
 升级旧版或改选安装位置时，安装器会显示数据源和目标目录，请等正在执行的任务结束，并从托盘退出旧桌面。安装器复制并校验数据后再启动新版，源目录留作回退。如果曾为旧数据目录单独注册调度服务，迁移前先用原 CLI 的 `service remove` 停止服务并解除登录自启。无人值守部署可在已经确认迁移源和目标后添加 `/MIGRATE`。直接调用安装版内置 CLI 时，先将 `AGENT_AUTOLOOP_HOME` 指向对应安装目录下的 `Data`。
 
-构建 Windows 安装包用 `npm run package:win`，产物在 `artifacts/installer/`。构建需要 Node.js 24 x64、Git、嵌入式 Python 3.13 x64、uv 和 Inno Setup。默认从当前 Git 提交的 `core/` 打包调度核心，克隆桌面仓库即可取得这份源码。构建脚本中的工具路径可通过 `AUTOLOOP_PACKAGE_PYTHON`、`AUTOLOOP_PACKAGE_UV`、`AUTOLOOP_PACKAGE_ISCC`、`AUTOLOOP_PACKAGE_GIT` 指定。如需使用独立的核心检出，可以用 `AUTOLOOP_PACKAGE_CORE` 指向含固定上游提交的仓库。
+Windows 安装包由 GitHub Actions 的「Windows installer」工作流构建，本机不再承担正式打包。推送到 `main` 会生成可下载的安装包 artifact。构建使用 Windows x64、Node.js 24、嵌入式 Python 3.13、uv 和 Inno Setup，并从当前提交的 `core/` 打包调度核心。CI 会静默安装产物并核对版本、运行文件、核心提交、Node 与 Python 运行环境。
 
 `core/` 通过 Git subtree 导入上游 `KKKKhazix/agent-autoloop`。同步时先拉取需要的上游提交，再用 `git subtree merge --prefix=core --squash <上游提交>` 导入，同步更新 `scripts/package-win.mjs` 的核心版本并运行集成测试。
 
-每次发布先同步更新 `package.json` 和 `package-lock.json` 的版本，构建并验证安装包，然后在私有分发仓库上传同版本的安装包。Git 标签、Release 和安装包使用同一个版本。以下以 0.2.18 为例，`$releaseCommit` 是已推送的提交 SHA，`$releaseNotes` 是发布说明文件的路径。
+每次发布先同步更新 `package.json`、`package-lock.json` 和 `src/release-notes.json` 的版本号与说明，提交并推送到 `main`。然后创建并推送 `v版本号` 标签。Windows installer 工作流会检查标签与版本一致、构建安装包、执行安装验证、上传安装包和 SHA-256，并自动创建或更新同版本的 GitHub Release。
 
 ```powershell
-gh release create v0.2.18 artifacts/installer/Autoloop-Setup-0.2.18-x64.exe --repo xyy54323/autoloop-desktop --target $releaseCommit --title "Autoloop 0.2.18" --notes-file $releaseNotes
+git tag -a v0.2.78 -m "Autoloop 0.2.78"
+git push origin v0.2.78
 ```
 
 ## 从飞书手机端发布任务
