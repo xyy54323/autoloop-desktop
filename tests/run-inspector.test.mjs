@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { readAgentTraces } from "../backend/agent-traces.mjs";
 import { Platform } from "../backend/platform.mjs";
-import { buildTraceEntries, orderedTraceIds, traceSession } from "../src/run-inspector.js";
+import { buildTraceEntries, orderedTraceIds, traceIdsForNode, traceSession } from "../src/run-inspector.js";
 import { executeAgent } from "../runtime/agent-call.mjs";
 
 test("Agent traces group by node, ignore damage, and are returned by run details with only the newest records", async t => {
@@ -91,11 +91,23 @@ test("Codex, Claude and Harness events become CLI entries with merged tool outpu
 
   const dsh = buildTraceEntries([
     { type: "event", at: "2026-11-23T09:02:00.000Z", event: { type: "session", sessionId: "harness-session" } },
-    { type: "event", at: "2026-11-23T09:02:01.000Z", event: { type: "status", phase: "step_end", usage: { inputTokens: 2 } } },
-    { type: "event", at: "2026-11-23T09:02:02.000Z", event: { type: "future_event", value: 1 } },
+    { type: "event", at: "2026-11-23T09:02:01.000Z", event: { type: "thinking", text: "核对检索范围" } },
+    { type: "event", at: "2026-11-23T09:02:02.000Z", event: {
+      type: "tool_call", callId: "call-1", tool: "web_search", input: { queries: ["remote lab"] },
+    } },
+    { type: "event", at: "2026-11-23T09:02:03.000Z", event: {
+      type: "tool_result", callId: "call-1", status: "completed", result: "找到 3 篇",
+    } },
+    { type: "event", at: "2026-11-23T09:02:04.000Z", event: { type: "text", text: "筛选完成" } },
+    { type: "event", at: "2026-11-23T09:02:05.000Z", event: { type: "status", phase: "step_end", step: 1, usage: { inputTokens: 2, outputTokens: 3 } } },
+    { type: "event", at: "2026-11-23T09:02:06.000Z", event: { type: "future_event", value: 1 } },
   ]);
   assert(dsh.some(entry => entry.text?.includes("Harness 会话")));
-  assert(dsh.some(entry => entry.kind === "status" && entry.text.includes("完成一步")));
+  assert(dsh.some(entry => entry.kind === "message" && entry.text === "核对检索范围"));
+  assert(dsh.some(entry => entry.operation === "SEARCH" && entry.target === "remote lab"));
+  assert(dsh.some(entry => entry.operation === "SEARCH" && entry.result === "找到 3 篇" && entry.note === "完成"));
+  assert(dsh.some(entry => entry.kind === "message" && entry.text === "筛选完成"));
+  assert(dsh.some(entry => entry.kind === "status" && entry.text === "第 1 步完成 · 输入 2 / 输出 3"));
   assert(dsh.some(entry => entry.kind === "unknown"));
 });
 
@@ -108,6 +120,17 @@ test("ordered trace IDs follow node events and include only nodes with Agent rec
     nodes: { third: { status: "completed" } },
   };
   assert.deepEqual(orderedTraceIds(run, { third: {}, first: {} }), ["first", "third"]);
+});
+
+test("module trace lookup includes every Agent run nested below the selected node", () => {
+  const ids = ["prepare", "papers/download/search", "papers/download/screen", "papers/extract/contributions", "papers_other"];
+  assert.deepEqual(traceIdsForNode("papers", ids), [
+    "papers/download/search", "papers/download/screen", "papers/extract/contributions",
+  ]);
+  assert.deepEqual(traceIdsForNode("papers/download", ids), [
+    "papers/download/search", "papers/download/screen",
+  ]);
+  assert.deepEqual(traceIdsForNode("", ids), []);
 });
 
 test("Agent stdout is recorded incrementally and completed results are marked when reused", async t => {

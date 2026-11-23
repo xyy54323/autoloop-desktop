@@ -16,7 +16,7 @@ import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { workflowFolderPath, workflowLibraryChildren, workflowLibraryItem, workflowLibraryMoveError } from "../shared/workflow-library.mjs";
 import { moduleFields, resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
-import { orderedTraceIds, renderTraceEntries, traceOutcome, traceSession } from "./run-inspector.js";
+import { orderedTraceIds, renderTraceEntries, traceIdsForNode, traceOutcome, traceSession } from "./run-inspector.js";
 import { confirmAction } from "./dialog.js";
 import { renderRunRow } from "./run-row.js";
 import { EditorState } from "@codemirror/state";
@@ -807,9 +807,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function runNodeInspectorModel(id) {
     const traceId = tracePath(id);
-    const group = runDetail?.traces?.[traceId];
+    const traces = runDetail?.traces || {};
+    const orderedIds = orderedTraceIds(runDetail, traces);
+    const groups = traceIdsForNode(traceId, orderedIds).map(id => ({
+      traceId: id, group: traces[id], record: nodeTraceRecord(id),
+    }));
+    const group = traces[traceId];
     const node = nodeTraceRecord(traceId);
-    return { traceId, group, node, outcome: traceOutcome(group, node?.status) };
+    return { traceId, group, groups, node, outcome: traceOutcome(group, node?.status) };
   }
   function runAllInspectorModel() {
     const traces = runDetail?.traces || {};
@@ -823,11 +828,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function inspectorMetaMarkup() {
     if (drawer?.type === "run-node") {
-      const { traceId, group, node, outcome } = runNodeInspectorModel(drawer.id);
-      const session = traceSession(group?.records || []);
-      const eventCount = group?.eventCount ?? group?.records?.length ?? 0;
-      const agent = traceAgentName(group?.agent);
-      return `<span class="ri-status ${outcome.className}"><i></i>${e(outcome.label)}</span>${session ? `<span class="ri-session" title="${e(session)}">session ${e(session.slice(0, 12))}</span>` : ""}<span>${e(agent)} · ${e(eventCount)} 条事件</span>${group?.truncated ? '<span class="ri-warning">只显示最近的记录</span>' : ""}${node?.durationMs !== undefined ? `<span>${e(node.durationMs)} ms</span>` : ""}`;
+      const { group, groups, node, outcome } = runNodeInspectorModel(drawer.id);
+      const records = groups.flatMap(item => item.group?.records || []);
+      const session = traceSession(records);
+      const eventCount = groups.reduce((sum, item) =>
+        sum + (item.group?.eventCount ?? item.group?.records?.length ?? 0), 0);
+      const agents = [...new Set(groups.map(item => traceAgentName(item.group?.agent)).filter(Boolean))];
+      const countLabel = groups.length > 1 ? `${groups.length} 个 Agent 节点` : agents[0] || "Agent";
+      return `<span class="ri-status ${outcome.className}"><i></i>${e(outcome.label)}</span>${session ? `<span class="ri-session" title="${e(session)}">session ${e(session.slice(0, 12))}</span>` : ""}<span>${e(countLabel)} · ${e(eventCount)} 条事件</span>${groups.some(item => item.group?.truncated) ? '<span class="ri-warning">只显示最近的记录</span>' : ""}${node?.durationMs !== undefined ? `<span>${e(node.durationMs)} ms</span>` : ""}`;
     }
     const model = runAllInspectorModel();
     const total = model.ids.reduce((sum, id) => sum + (model.traces[id]?.eventCount ?? model.traces[id]?.records?.length ?? 0), 0);
@@ -842,12 +850,18 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     return `<div class="ri-io">${runDetail?.error ? `<p class="error">${e(runDetail.error)}</p>` : ""}${stateMarkup(runDetail?.state, { title: "本轮 State", key: "run-state" })}</div>`;
   }
   function nodeTraceMarkup(id) {
-    const { traceId, group, node } = runNodeInspectorModel(id);
-    if (!group?.records?.length) {
+    const { groups, node } = runNodeInspectorModel(id);
+    if (!groups.some(item => item.group?.records?.length)) {
       if (!node) return '<div class="ri-empty"><strong>尚未执行</strong><span>这个节点还没有运行记录。</span></div>';
       return '<div class="ri-empty"><strong>这次运行没有保存 Agent 过程记录</strong><span>旧版本运行只保存节点输入和输出。升级后的新运行会在这里显示模型消息、工具调用和结果。</span></div>';
     }
-    return `<div class="ri-trace">${renderTraceEntries(group.records, e)}</div>`;
+    if (groups.length === 1) return `<div class="ri-trace">${renderTraceEntries(groups[0].group.records, e)}</div>`;
+    return groups.map(({ traceId, group, record }, index) => {
+      const groupNode = record || traceNode(traceId);
+      const outcome = traceOutcome(group, groupNode?.status);
+      const time = traceClock(group.startedAt);
+      return `<section class="ri-group"><header class="ri-group-head"><span>NODE ${String(index + 1).padStart(2, "0")}</span><strong>${e(groupNode?.name || traceId)}</strong><span>${e(time)}${time ? " · " : ""}${e(outcome.label)}</span></header>${group.records?.length ? `<div class="ri-trace">${renderTraceEntries(group.records, e)}</div>` : '<div class="ri-empty">没有可显示的模型事件。</div>'}</section>`;
+    }).join("");
   }
   function allTraceMarkup() {
     const { traces, ids } = runAllInspectorModel();
@@ -861,11 +875,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function inspectorLiveMarkup() {
     if (drawer?.type === "run-node") {
-      const { group, node, outcome } = runNodeInspectorModel(drawer.id);
-      if (["running", "routing"].includes(node?.status) || group?.status === "started") return '<span class="ri-caret"></span><span>Agent 正在执行，记录会自动刷新</span>';
-      if (group?.status === "cached") return '<span>本轮复用了已完成的结果</span>';
+      const { groups, node, outcome } = runNodeInspectorModel(drawer.id);
+      if (["running", "routing"].includes(node?.status) || groups.some(item => item.group?.status === "started")) return '<span class="ri-caret"></span><span>Agent 正在执行，记录会自动刷新</span>';
+      if (groups.length && groups.every(item => item.group?.status === "cached")) return '<span>本轮复用了已完成的结果</span>';
       if (outcome.className === "failed") return `<span class="ri-live-error">${e(node?.error || "Agent 调用失败")}</span>`;
-      return group?.updatedAt ? `<span>最后记录 ${e(traceClock(group.updatedAt))}</span>` : "";
+      const updatedAt = groups.map(item => item.group?.updatedAt).filter(Boolean).sort().at(-1);
+      return updatedAt ? `<span>最后记录 ${e(traceClock(updatedAt))}</span>` : "";
     }
     if (["routing", "running"].includes(runDetail?.status)) return '<span class="ri-caret"></span><span>工作流正在执行，记录会自动刷新</span>';
     if (runDetail?.status === "waiting") return '<span>工作流正在等待人工确认</span>';

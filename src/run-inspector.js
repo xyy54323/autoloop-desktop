@@ -120,6 +120,14 @@ function providerItem(entries, byKey, at, item, completed) {
     text: `${type || "unknown"} ${textValue(item)}`, raw: item });
 }
 
+function dshToolTarget(input) {
+  if (!input || typeof input !== "object") return "";
+  if (typeof input.url === "string") return input.url;
+  if (typeof input.query === "string") return input.query;
+  if (Array.isArray(input.queries)) return input.queries.join(" · ");
+  return firstLine(input);
+}
+
 function claudeMessage(entries, byKey, at, message) {
   const content = message?.content;
   for (const item of Array.isArray(content) ? content : []) {
@@ -209,10 +217,50 @@ export function buildTraceEntries(records = []) {
     } else if (event.type === "session" && event.sessionId) {
       addEntry(entries, byKey, { key: "dsh.session", kind: "status", at, marker: "·", label: "SESSION",
         text: `Harness 会话 ${event.sessionId}` });
+    } else if (event.type === "thinking") {
+      if (!event.text?.trim()) return;
+      addEntry(entries, byKey, { key: `dsh.thinking:${index}`, kind: "message", at, marker: "›", label: "THINK",
+        text: event.text });
+    } else if (event.type === "text") {
+      if (!event.text?.trim()) return;
+      addEntry(entries, byKey, { key: `dsh.text:${index}`, kind: "message", at, marker: "›", label: "AGENT",
+        text: event.text });
+    } else if (event.type === "tool_call") {
+      const key = `dsh.tool:${event.callId || index}`;
+      const tool = event.tool || "工具";
+      addEntry(entries, byKey, toolEntry(key, at, operationFor(tool), dshToolTarget(event.input), {
+        command: textValue(event.input),
+        note: tool,
+      }));
+    } else if (event.type === "tool_result") {
+      const key = `dsh.tool:${event.callId || index}`;
+      const failed = event.status === "error" || Boolean(event.error);
+      const result = event.result ?? event.error?.message ?? event.error;
+      const previous = byKey.get(key);
+      if (previous) {
+        previous.result = textValue(result);
+        previous.note = failed ? "失败" : "完成";
+        previous.failed = failed;
+      } else {
+        addEntry(entries, byKey, toolEntry(key, at, "RESULT", event.callId || "工具结果", {
+          result: textValue(result),
+          note: failed ? "失败" : "完成",
+          failed,
+        }));
+      }
     } else if (event.type === "status") {
       const phase = event.phase || event.status || "状态更新";
+      const usage = event.usage || {};
+      const tokens = usage.inputTokens !== undefined || usage.outputTokens !== undefined
+        ? ` · 输入 ${usage.inputTokens ?? 0} / 输出 ${usage.outputTokens ?? 0}`
+        : "";
+      const text = phase === "turn_start" ? "开始处理本轮任务"
+        : phase === "step_start" ? `开始第 ${event.step ?? "?"} 步`
+        : phase === "step_end" ? `第 ${event.step ?? "?"} 步完成${tokens}`
+        : phase === "turn_end" ? "本轮任务结束"
+        : phase;
       addEntry(entries, byKey, { key: `dsh.status:${index}`, kind: "status", at, marker: "·", label: "STATUS",
-        text: phase === "step_end" ? "Harness 完成一步" : phase });
+        text });
     } else if (event.type === "final") {
       const kind = event.reason?.kind;
       addEntry(entries, byKey, { key: `final:${index}`, kind: kind === "completed" ? "status" : "error",
@@ -265,6 +313,13 @@ export function orderedTraceIds(run, traces = {}) {
   for (const id of Object.keys(run?.nodes || {})) add(id);
   for (const id of Object.keys(traces)) add(id);
   return ids;
+}
+
+export function traceIdsForNode(id, traceIds = []) {
+  const root = String(id || "");
+  if (!root) return [];
+  const prefix = `${root}/`;
+  return traceIds.filter(traceId => traceId === root || traceId.startsWith(prefix));
 }
 
 function timeLabel(at) {
