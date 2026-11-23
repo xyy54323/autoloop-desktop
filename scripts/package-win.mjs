@@ -10,7 +10,7 @@ const externalCore = process.env.AUTOLOOP_PACKAGE_CORE;
 const python = process.env.AUTOLOOP_PACKAGE_PYTHON;
 const uv = process.env.AUTOLOOP_PACKAGE_UV || "uv";
 const iscc = process.env.AUTOLOOP_PACKAGE_ISCC || "ISCC.exe";
-const coreCommit = "8e96e1c8faa5238f873b4ab3721c281a2d13338e";
+const coreCommit = "bb0940270fcae0d816cb4182d83a74b95a96b6a9";
 const { version } = JSON.parse(await readFile(path.join(root, "package.json")));
 
 if (process.platform !== "win32" || process.arch !== "x64" || Number(process.versions.node.split(".")[0]) < 24)

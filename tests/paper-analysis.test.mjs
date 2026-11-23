@@ -53,7 +53,7 @@ print(json.dumps({
         "taskCompletion": json.dumps(business, ensure_ascii=False)}, ensure_ascii=False)),
     "invalid": decode("这不是 JSON"),
 }, ensure_ascii=False))`;
-  const { stdout } = await exec(python, ["-B", "-c", run, script], { encoding: "utf8" });
+  const { stdout } = await exec(python, ["-X", "utf8", "-B", "-c", run, script], { encoding: "utf8" });
   const decoded = JSON.parse(stdout);
   assert.deepEqual(decoded, {
     plain: { summary: "远程实验平台", domain: "教学" },
@@ -74,7 +74,7 @@ first = '{"summary":"远程实验平台","domain":"教学",'
 last = '"functions":[{"name":"上机"}]}'
 answer = first + last + json.dumps({"action": "completion", "ph_1": "--"}, ensure_ascii=False)
 print(json.dumps(decode(answer), ensure_ascii=False))`;
-  const { stdout } = await exec(python, ["-B", "-c", run, script], { encoding: "utf8" });
+  const { stdout } = await exec(python, ["-X", "utf8", "-B", "-c", run, script], { encoding: "utf8" });
   assert.deepEqual(JSON.parse(stdout), {
     summary: "远程实验平台",
     domain: "教学",
