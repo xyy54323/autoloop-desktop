@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -22,7 +23,7 @@ const required = [
   "resources/core/autoloop-commit.txt",
   "resources/node/node.exe",
   "resources/python/python.exe",
-  "resources/python/Lib/site-packages/langgraph/__init__.py",
+  "resources/python/Lib/site-packages/langgraph/graph/__init__.py",
 ];
 
 for (const relative of required) {
@@ -33,5 +34,16 @@ const coreCommit = (await readFile(path.join(install, "resources", "core", "auto
 assert.match(coreCommit, /^[0-9a-f]{40}$/);
 const pythonPath = await readFile(path.join(install, "resources", "python", "python313._pth"), "utf8");
 assert.match(pythonPath, /Lib\/site-packages/);
+
+const python = spawnSync(
+  path.join(install, "resources", "python", "python.exe"),
+  ["-c", "import workflow_runtime; from langgraph.graph import StateGraph; from langgraph.checkpoint.sqlite import SqliteSaver"],
+  { cwd: install, encoding: "utf8" },
+);
+if (python.status !== 0) {
+  process.stderr.write(python.stdout ?? "");
+  process.stderr.write(python.stderr ?? "");
+  throw new Error("安装后的自带 Python 无法加载工作流运行库。");
+}
 
 console.log(`Verified Autoloop ${packageInfo.version} Windows package`);
