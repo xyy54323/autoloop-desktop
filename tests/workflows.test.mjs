@@ -609,6 +609,20 @@ test("Codex receives a long workflow prompt byte-for-byte on stdin for new and r
   await writeFile(job.cacheFile, JSON.stringify({ session: "5a8079bf-d24e-4c6a-93b8-df9667bf0955" }));
   assert.deepEqual(JSON.parse((await executeAgent(job)).text), { digest, resume: true });
 });
+test("Harness receives a long workflow prompt byte-for-byte on stdin", async t => {
+  const f = await fixture(t);
+  const fake = path.join(f.home, "fake-dsh.mjs");
+  await writeFile(fake, `import { createHash } from "node:crypto";
+    if(process.argv.at(-1) !== "-") process.exit(2);
+    const hash = createHash("sha256");
+    for await(const block of process.stdin) hash.update(block);
+    console.log(JSON.stringify({type:"session",sessionId:"long-prompt-session"}));
+    console.log(JSON.stringify({type:"final",text:hash.digest("hex"),reason:{kind:"completed"}}));`);
+  const prompt = "86 篇候选论文摘要，用于相关性筛选。\n".repeat(10000);
+  const job = { core, cwd: f.home, prompt, cacheFile: path.join(f.home, "long-harness.json"),
+    agent: { ...f.agent, launch: { executable: process.execPath, args: [fake] } } };
+  assert.equal((await executeAgent(job)).text, createHash("sha256").update(prompt).digest("hex"));
+});
 test("real LangGraph runs generated Python and checkpoints the result", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   f.settings.router.mode = "agent"; await f.save();
@@ -779,7 +793,8 @@ test("development approvals preserve full results and send revisions back to the
   const body = "## 已执行方案\n\n1. 打开应用的消息接入设置，选择飞书。\n2. 填写 App ID 和 App Secret，然后选择保存并连接。\n3. 打开工作流的设置并指定默认工作区。\n\n**验证方法**\n\n在手机上提交一条测试任务，确认任务卡片能收到完整结果。";
   const revisedBody = "已补测试。\n\n" + body + "\n\n4. 在桌面运行记录里核对任务和最终结果。";
   await writeFile(f.settings.agents[0].launch.args[0], `
-    const prompt = process.argv.at(-1);
+    let prompt = '';
+    for await (const block of process.stdin) prompt += block;
     const executing = prompt.includes('方案选择：同意');
     const refusing = prompt.includes('方案选择：拒绝');
     const revisePlan = refusing && prompt.includes('缩小改动范围');
@@ -974,7 +989,8 @@ test("workflow context is shared by opted-in nodes, persists after approval and 
   await f.save();
   const callsFile = path.join(f.home, "context-calls.jsonl");
   await writeFile(f.agent.launch.args[0], `import { appendFileSync } from 'node:fs';
-const prompt = process.argv.at(-1);
+let prompt = '';
+for await (const block of process.stdin) prompt += block;
 appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(prompt) + '\\n');
 const node = prompt.split('\\n')[0];
 console.log(JSON.stringify({ type: 'session', sessionId: 'context-test' }));

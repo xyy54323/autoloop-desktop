@@ -66,7 +66,7 @@ test("missing or malformed model configuration degrades safely without exposing 
 test("Harness selected model is applied through an isolated patch and removed after success, resume, failure and spawn error", async t => {
   const f = await fixture(t);
   await f.write("plugins/dsh/agent.ts", 'export default {command:turn=>["dsh","headless","--permission-mode",turn.access,"--approval-policy","never",...(turn.resume?["--session-id",turn.resume]:[]),turn.prompt],read:stdout=>stdout.trim()?JSON.parse(stdout):{}};');
-  const script = await f.write("fake.mjs", `import {readFileSync,writeFileSync} from 'node:fs';const args=process.argv.slice(2);const file=args[args.indexOf('--patch')+1];writeFileSync('invocation.json',JSON.stringify({args,patch:JSON.parse(readFileSync(file,'utf8')),file}));if(args.includes('fail'))process.exit(1);console.log(JSON.stringify({text:'done',session:'resumed'}));`);
+  const script = await f.write("fake.mjs", `import {readFileSync,writeFileSync} from 'node:fs';const args=process.argv.slice(2);const file=args[args.indexOf('--patch')+1];let input='';for await(const block of process.stdin)input+=block;writeFileSync('invocation.json',JSON.stringify({args,patch:JSON.parse(readFileSync(file,'utf8')),file,input}));if(input.includes('fail'))process.exit(1);console.log(JSON.stringify({text:'done',session:'resumed'}));`);
   const agent = { id: "dsh", enabled: true, installed: true, access: "read", timeout: 1, model: "gateway/group/deepseek", launch: { executable: process.execPath, args: [script] } };
   const job = { agent, core: f.home, cwd: f.home, prompt: "work", cacheFile: path.join(f.home, "cache.json") };
   for (const resume of [false, true]) {
@@ -77,6 +77,7 @@ test("Harness selected model is applied through an isolated patch and removed af
     assert.deepEqual(invocation.patch, [{ id: "agent-default-model", config: { provider: "gateway", model: "group/deepseek" } }]);
     assert(invocation.args.includes("read") && invocation.args.includes("never"));
     assert.equal(invocation.args.includes("--session-id"), resume);
+    assert.equal(invocation.input, "work");
     assert(!existsSync(path.dirname(invocation.file)), "temporary patch is removed after completion");
   }
   await assert.rejects(() => executeAgent({ ...job, cacheFile: null, prompt: "fail" }), /退出码/);

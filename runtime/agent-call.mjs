@@ -100,8 +100,8 @@ export async function executeAgent(job) {
   const baseline = previous?.baseline;
   const turn = { prompt: job.prompt, session: randomUUID(), resume: previous?.session || null, cwd: job.cwd, folder: job.cwd, contextFile: "", access: agent.access || "read", program: "__external_agent__", ...(agent.model && { model: agent.model }) };
   const native = adapter.command(turn);
-  // Codex accepts "-" in place of its final prompt argument for both exec and exec resume.
-  const stdinPrompt = agent.id === "codex" ? native.pop() : undefined;
+  // Codex and DSH accept "-" in place of the final prompt argument.
+  const stdinPrompt = ["codex", "dsh"].includes(agent.id) ? native.pop() : undefined;
   if (stdinPrompt !== undefined) native.push("-");
   const args = [...agent.launch.args, ...native.slice(1)];
   const environment = { ...process.env }; delete environment.ELECTRON_RUN_AS_NODE;
