@@ -102,7 +102,7 @@ function progressFields(item) {
     workspace: item.workspace?.name, workflow: item.cardWorkflow || item.workflow?.name,
     status: item.cardStatus || "等待派发", summary: item.cardSummary,
     resultContinues: item.cardResultContinues === true,
-    failure: item.cardFailure, stop: item.cardStop,
+    failure: item.cardFailure, stop: item.cardStop, rule: item.cardRule, paused: item.cardPaused,
     currentNode: item.currentNode, graphKey: item.graphKey, graphNote: item.graphNote, imageKeys: item.imageKeys,
   };
 }
@@ -682,9 +682,13 @@ export class FeishuConnection {
     const messageId = event.context.open_message_id;
     const ruleName = event.action?.value?.ruleName;
     const view = this.settings.progressView;
+    const statusDelivery = [...this.settings.deliveries, ...Object.values(this.settings.runResults?.cards || {})]
+      .find(item => item.cardId === messageId && item.cardRule === ruleName &&
+        item.cardStatus === "执行中" && !item.doneAt);
+    const progressCard = view?.id === messageId && view.graphs?.some(graph => graph.taskName === ruleName);
     if (event.action?.tag !== "button" || typeof ruleName !== "string" || !ruleName || ruleName.length > 200 ||
-        view?.id !== messageId || !view.graphs?.some(graph => graph.taskName === ruleName))
-      return cardToast("info", "这张进度卡已更新，请查看最新进度。");
+        (!statusDelivery && !progressCard))
+      return cardToast("info", "这张卡片已更新，请查看最新进度。");
     const state = await this.desk.request("/v1/state");
     const line = state.lines?.find(item => item.name === ruleName);
     if (!line) return cardToast("info", "任务已不存在，请刷新后重试。");
@@ -1151,16 +1155,19 @@ export class FeishuConnection {
   }
 
   async showTaskStatus(transport, item, status, summary, flow, {
-    taskId = flow?.hasWorkflow ? taskOf(flow) : item.cardTaskId, native, record: savedRecord,
+    taskId = flow?.hasWorkflow ? taskOf(flow) : item.cardTaskId, native, record: savedRecord, state,
   } = {}) {
     const record = savedRecord ?? (flow?.hasWorkflow ? await this.desk.platform.runRecord(flow.id) : null);
     const cached = this.settings.progressView?.graphs?.find(graph => graph.id === flow?.id);
     const refreshingResult = Boolean(item.doneAt && status === item.cardStatus);
+    const rule = status === "执行中" && typeof native?.rule === "string" && native.rule && native.rule.length <= 200
+      ? native.rule : undefined;
+    const paused = rule ? Boolean(state?.lines?.find(line => line.name === rule)?.paused) : undefined;
     const next = {
       cardWorkflow: record?.workflow?.name || item.workflow?.name, cardStatus: status,
       cardSummary: refreshingResult ? item.cardSummary : summary,
       cardResultContinues: refreshingResult ? item.cardResultContinues : undefined,
-      cardRunId: record ? flow.id : undefined, cardTaskId: taskId,
+      cardRunId: record ? flow.id : undefined, cardTaskId: taskId, cardRule: rule, cardPaused: paused,
       cardStop: status === "执行中" && record?.status === "running" && !record.testId &&
         native?.state === "claimed" && record.autoloopRun === native.id && Number.isSafeInteger(native.attempts)
         ? { runId: record.id, dispatchId: native.id, attempt: native.attempts } : undefined,
@@ -1355,7 +1362,7 @@ export class FeishuConnection {
           const native = ownerState?.runs?.find(run => run.id === flow?.autoloopRun);
           const status = liveTaskStatus(flow, native);
           const summary = status === "待确认" ? flow.hasWorkflow ? "等待处理工作流审核。" : "等待选择工作流。" : "";
-          const progress = await this.showTaskStatus(transport, item, status, summary, flow, { native });
+          const progress = await this.showTaskStatus(transport, item, status, summary, flow, { native, state: ownerState });
           changed = progress.changed || changed;
           if (flow?.hasWorkflow) taskCards = rememberTaskCard(taskCards, item.cardId, taskOf(flow));
           continue;
@@ -1463,7 +1470,7 @@ export class FeishuConnection {
             const status = complete ? outcomeStatus(result) : liveTaskStatus(result.flow, result.native);
             ({ following } = await this.showTaskStatus(transport, item, status,
               status === "待确认" ? "等待处理工作流审核。" : media.text, result.flow, {
-                taskId, native: result.native, record: result.record,
+                taskId, native: result.native, record: result.record, state: ownerState,
               }));
             messageId = item.cardId;
             retryRunId = item.cardFailure?.retryRunId;

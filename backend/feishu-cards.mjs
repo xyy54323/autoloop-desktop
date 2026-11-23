@@ -276,18 +276,30 @@ export function approvalCard({ id, workflow, title, text, options, resolution, r
   ]);
 }
 
-function stopTaskButton(status, stop) {
-  if (status !== "执行中" || !stop) return [];
-  return [{
-    tag: "action", actions: [{
+function statusTaskButtons(status, { rule, paused, stop }) {
+  if (status !== "执行中") return [];
+  const buttons = [];
+  if (rule) {
+    const resume = paused === true;
+    buttons.push({
+      tag: "button", type: resume ? "primary" : "default", text: plain(resume ? "继续任务" : "暂停任务"),
+      behaviors: [{ type: "callback", value: { action: resume ? "resume_task" : "pause_task", ruleName: rule } }],
+      ...(!resume && {
+        confirm: { title: plain("暂停任务？"), text: plain("当前运行会继续，之后的事件和定时任务将暂停派发。") },
+      }),
+    });
+  }
+  if (stop) {
+    buttons.push({
       tag: "button", type: "danger", text: plain("停止任务"),
       value: { action: "stop_workflow", runId: stop.runId, dispatchId: String(stop.dispatchId), attempt: String(stop.attempt) },
       confirm: { title: plain("停止任务？"), text: plain("这次运行将停止，后续节点不会继续执行。") },
-    }],
-  }];
+    });
+  }
+  return buttons.length ? [{ tag: "action", actions: buttons }] : [];
 }
 
-function statusElements({ task, taskId, runId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, imageKeys = [], resultContinues }) {
+function statusElements({ task, taskId, runId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, rule, paused, imageKeys = [], resultContinues }) {
   const details = [task, workspace && `工作区 · ${workspace}`, workflow && `工作流 · ${workflow}`].filter(Boolean);
   if (taskId) details.push(`任务编号 · #${taskId}`);
   if (runId) details.push(`运行编号 · #${runId}`);
@@ -296,7 +308,7 @@ function statusElements({ task, taskId, runId, workspace, workflow, currentNode,
     paragraph(details.join("\n")),
     ...(graphKey ? [graphImage(graphKey)] : []),
     ...(graphNote ? [paragraph(graphNote)] : []),
-    ...stopTaskButton(status, stop),
+    ...statusTaskButtons(status, { rule, paused, stop }),
     ...(failure ? [{ tag: "hr" }, ...failureElements(failure, true)] : summary ? [
       { tag: "hr" }, ...(resultContinues ? [paragraph(resultContinuesLabel)] : []), formatted(summary),
     ] : []),
@@ -306,11 +318,11 @@ function statusElements({ task, taskId, runId, workspace, workflow, currentNode,
 }
 
 export function statusCard(fields) {
-  const { status, graphKey, taskId, runId, stop } = fields;
+  const { status, graphKey, taskId, runId, stop, rule, paused } = fields;
   const config = { update_multi: true, enable_forward: false };
   if (graphKey && ["执行中", "待确认", "已派发"].includes(status)) {
     const label = [taskId && `任务编号 · #${taskId}`, runId && `运行编号 · #${runId}`].filter(Boolean).join("\n");
-    return { config, elements: [...(label ? [paragraph(label)] : []), graphImage(graphKey), ...stopTaskButton(status, stop)] };
+    return { config, elements: [...(label ? [paragraph(label)] : []), graphImage(graphKey), ...statusTaskButtons(status, { rule, paused, stop })] };
   }
   const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };
   return {

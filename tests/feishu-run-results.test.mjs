@@ -126,7 +126,6 @@ test("desktop progress keeps the same card across restart and completion", async
   assert.equal(sent.length, 1);
   assert.equal(sent[0].header.title.content, "执行中");
   assert.equal(bridge.settings.runResults.cards[15].cardStop.dispatchId, 15);
-
   bridge = await connect();
   await bridge.poll();
   assert.equal(sent.length, 1);
@@ -145,6 +144,64 @@ test("desktop progress keeps the same card across restart and completion", async
   assert.equal(bridge.settings.runResults.cursor, 15);
   assert.deepEqual(bridge.settings.runResults.pending, []);
   assert.equal(bridge.settings.runResults.delivered["15"] > 0, true);
+});
+
+test("desktop status card pauses and resumes its task", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-desktop-status-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const native = task(15, "claimed", { attempts: 0 });
+  const state = { cards: [], lines: [{ name: "天气", paused: null }], runs: [native] };
+  const flow = { id: "flow_15", state: "running", name: "跨端进度", hasWorkflow: true, autoloopRun: 15, originAutoloopRun: 15, taskId: 15 };
+  const record = { id: flow.id, status: "running", autoloopRun: 15, taskId: 15, workflow: { name: flow.name } };
+  const sent = [], updated = [], actions = [];
+  const transport = {
+    async sendCard(_chat, card) { sent.push(card); return { message_id: "om_status_controls" }; },
+    async updateCard(id, card) { updated.push({ id, card }); },
+  };
+  const desk = {
+    home,
+    async request() { return state; },
+    async taskAction(input) {
+      actions.push(input);
+      state.lines[0].paused = input.action === "pause"
+        ? { by: "ou_bound", reason: "手动暂停", since: new Date().toISOString(), until: null, skipped: null }
+        : null;
+    },
+    async configuration() { return { rules: { rules: [], agents: {} } }; },
+    platform: { async snapshot() { return { runs: [flow] }; }, async runRecord() { return record; } },
+  };
+  const bridge = new FeishuConnection({ desk });
+  await bridge.loaded;
+  bridge.transport = transport;
+  bridge.phase = "connected";
+  bridge.pollSoon = () => {};
+  await bridge.save({ ...bridge.settings, appId: "cli_test", owner: "ou_bound", chat: "oc_bound" });
+  await bridge.poll();
+  assert.equal(sent.length, 1);
+  assert.equal(bridge.settings.runResults.cards[15].cardRule, "天气");
+  assert.equal(bridge.settings.runResults.cards[15].cardPaused, false);
+
+  const buttons = card => (card.elements || []).filter(element => element.tag === "action")
+    .flatMap(element => element.actions || []);
+  const tap = button => ({
+    app_id: "cli_test",
+    operator: { open_id: "ou_bound" },
+    context: { open_chat_id: "oc_bound", open_message_id: "om_status_controls" },
+    action: { tag: "button", value: button.behaviors[0].value },
+  });
+  const pause = buttons(sent[0]).find(button => button.text?.content === "暂停任务");
+  assert(pause);
+  assert.equal((await bridge.cardAction(tap(pause), bridge.generation)).toast.type, "success");
+  assert.deepEqual(actions, [{ name: "天气", action: "pause" }]);
+
+  await bridge.poll();
+  const resume = buttons(updated.at(-1).card).find(button => button.text?.content === "继续任务");
+  assert(resume);
+  assert.equal(bridge.settings.runResults.cards[15].cardPaused, true);
+  assert.equal((await bridge.cardAction(tap(resume), bridge.generation)).toast.type, "success");
+  assert.deepEqual(actions.at(-1), { name: "天气", action: "resume" });
+  await bridge.poll();
+  assert.equal(bridge.settings.runResults.cards[15].cardPaused, false);
 });
 
 test("desktop completion retries with the same identity and is delivered once after a restart", async t => {
