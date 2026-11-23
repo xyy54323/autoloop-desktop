@@ -422,7 +422,7 @@ test("paper tool relocation preserves the pinned recipe and verifies its content
   await assert.rejects(relocatePaperTools(draft, directory), /校验/);
 });
 
-test("literature research exports project contributions even when the download list is empty", { skip: !runtimeAvailable }, async t => {
+test("literature research exports project contributions with papers and fails clearly when download is empty", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const desk = new DeskService({ home: f.home });
   const folder = { id: randomUUID(), name: "论文", group: "module", parentId: "" };
@@ -498,6 +498,13 @@ class Zotero:
       assert(!steps.some(e => e.node === "process_papers"));
       continue;
     }
+    if (session === "empty") {
+      assert.match(out.error || "", /文献下载失败，未取得任何论文原文/);
+      const run = await desk.platform.runRecord(session);
+      assert.equal(run.status, "failed");
+      assert(steps.some(e => e.node === "process_papers"));
+      continue;
+    }
     assert.ok(!out.error, out.error);
     const run = await desk.platform.runRecord(session);
     assert.equal(run.status, "done");
@@ -505,30 +512,24 @@ class Zotero:
     const root = workspace === analysis.cwd ? f.home : projectDir;
     assert.equal(run.state.report_path, path.join(await realpath(root), "文献研究", session, "研究报告.md"));
     assert.equal(await readFile(run.state.report_path, "utf8"), out.text + "\n");
-    if (session === "empty") {
-      assert.equal(out.text, "提取报告\n\n检索下载记录");
-      assert(steps.some(e => e.node === "extract"));
-      assert.deepEqual(run.state.innovations, []);
-    } else {
-      assert.match(out.text, /^提取报告\n\n## 本轮论文文件/);
-      const paper = run.state.paper_files[0];
-      assert.equal(paper.title, "嵌入式研究 [样例]");
-      assert.deepEqual(run.state.paper_file_issues, []);
-      assert(steps.findIndex(e => e.node === "export_papers") < steps.findIndex(e => e.node === "extract"));
-      for (const [index, label] of ["原文", "中文版", "中英对照版"].entries()) {
-        const file = paper.files[index];
-        assert.deepEqual(file, { label, path: `论文/PAPER001/${label}.pdf` });
-        assert.equal(await readFile(path.join(path.dirname(run.state.report_path), file.path), "utf8"), Object.values(papers)[index]);
-        assert(out.text.includes(`[${label}](${encodeURI(file.path)})`));
-      }
-      assert.deepEqual(run.state.paper_analysis, ["zotero://select/library/items/TEST1234"]);
-      assert.deepEqual(run.state.innovations, ["实验假设"]);
-      const input = steps.find(e => e.node === "process_papers/process").input;
-      assert.equal(input.project, project);
-      assert.equal(input.input, run.state.research_summary);
-      if (topic) assert.equal(input.input, topic);
-      else assert.match(input.input, /项目工作区/);
+    assert.match(out.text, /^提取报告\n\n## 本轮论文文件/);
+    const paper = run.state.paper_files[0];
+    assert.equal(paper.title, "嵌入式研究 [样例]");
+    assert.deepEqual(run.state.paper_file_issues, []);
+    assert(steps.findIndex(e => e.node === "export_papers") < steps.findIndex(e => e.node === "extract"));
+    for (const [index, label] of ["原文", "中文版", "中英对照版"].entries()) {
+      const file = paper.files[index];
+      assert.deepEqual(file, { label, path: `论文/PAPER001/${label}.pdf` });
+      assert.equal(await readFile(path.join(path.dirname(run.state.report_path), file.path), "utf8"), Object.values(papers)[index]);
+      assert(out.text.includes(`[${label}](${encodeURI(file.path)})`));
     }
+    assert.deepEqual(run.state.paper_analysis, ["zotero://select/library/items/TEST1234"]);
+    assert.deepEqual(run.state.innovations, ["实验假设"]);
+    const input = steps.find(e => e.node === "process_papers/process").input;
+    assert.equal(input.project, project);
+    assert.equal(input.input, run.state.research_summary);
+    if (topic) assert.equal(input.input, topic);
+    else assert.match(input.input, /项目工作区/);
   }
 });
 

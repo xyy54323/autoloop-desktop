@@ -60,6 +60,7 @@ export function paperWorkflow(agent, pythonFile, command = paperPackageCommand(p
     { name: "candidates", type: "list", default: [], reducer: "replace", description: "检索到的候选论文" },
     { name: "failed_queries", type: "list", default: [], reducer: "replace", description: "请求失败的检索式" },
     { name: "selected_papers", type: "string", default: "[]", reducer: "replace", description: "通过相关性筛选的来源 ID" },
+    { name: "download_recovery", type: "string", default: "", reducer: "replace", description: "模型兜底返回的候选全文地址" },
     structuredClone(referencesField),
     ...structuredClone(searchFields),
   );

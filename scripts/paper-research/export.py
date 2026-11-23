@@ -123,7 +123,61 @@ def reserve_papers(state, context, tool, command, node, rewrite_prompt, known_id
         return [], "补搜或相关性筛选未完成。"
 
 
-def download_to_workspace(state, context, default_workspace, tool, python, command, node, rewrite_prompt=""):
+def decoded_json(raw, default=None):
+    text = (raw or "").strip()
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S | re.I)
+    try:
+        return json.loads(fence[1] if fence else text)
+    except (TypeError, ValueError):
+        return default
+
+
+def pdf_first_pages(content, python, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("达到全文下载时限")
+    try:
+        result = subprocess.run(
+            [python, "-B", "-c",
+             "from pypdf import PdfReader; import io,sys; "
+             "reader=PdfReader(io.BytesIO(sys.stdin.buffer.read())); "
+             "print('\\n'.join((page.extract_text() or '') for page in reader.pages[:2]))"],
+            input=content, capture_output=True, check=True, timeout=min(12, remaining),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return result.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("PDF 无法解析、缺页或已加密") from error
+
+
+def compact_identity(value):
+    return re.sub(r"\W+", "", (value or "").casefold())
+
+
+def pdf_matches_paper(text, paper):
+    haystack = compact_identity(text)
+    title = compact_identity(paper.get("title") or "")
+    if title:
+        if title in haystack:
+            return True
+        prefix = title[:min(80, len(title))]
+        if len(prefix) >= 24 and prefix in haystack:
+            return True
+    doi = compact_identity(paper.get("doi") or "")
+    if doi and doi in haystack:
+        return True
+    words = {word for word in re.findall(r"[a-z0-9]{4,}", (paper.get("title") or "").casefold())}
+    if len(words) >= 4:
+        return sum(word in haystack for word in words) / len(words) >= 0.7
+    characters = re.sub(r"\s+", "", paper.get("title") or "")
+    if len(characters) >= 10:
+        pairs = {characters[index:index + 2] for index in range(len(characters) - 1)}
+        return sum(pair in haystack for pair in pairs) / len(pairs) >= 0.7
+    return False
+
+
+def download_to_workspace(state, context, default_workspace, tool, python, command, node,
+                          rewrite_prompt="", fallback_prompt="", fallback_agent="codex"):
     papers = tool["selected_papers"](state, limit=len(state["candidates"]))
     reviewed = state.get("reviewed_search")
     matches = state.get("research_matches", {})
@@ -131,11 +185,11 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
     note = "" if papers else (state.get("search_note") or "首轮没有筛选出符合研究方向的论文。")
     folder = output_folder(context, default_workspace)
     window = tool["workspace_publication_range"](state)
-    refs, lines = [], []
+    refs, lines, failures = [], [], []
     seen_ids, seen_dois, seen_titles, seen_files = set(), set(), set(), set()
     deadline = time.monotonic() + 8 * 60
 
-    def save(paper, local=None):
+    def save(paper, local=None, recovered_url=None):
         key = paper["id"]
         doi = tool["normalized_doi"](paper.get("doi") or "")
         title = (tool["paper_identity"](paper["title"]), tool["paper_identity"]((paper.get("authors") or [""])[0]))
@@ -144,7 +198,6 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
         if not tool["in_publication_range"](paper.get("date"), window):
             lines.append(f"- 发表日期不在本轮范围内 · {markdown_text(paper['title'])}")
             return
-        seen_ids.add(key)
         directory = folder / "论文" / key
         target = directory / "原文.pdf"
         try:
@@ -172,7 +225,15 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                     inspect(content)
                 except ValueError:
                     content = None
-            if content is None:
+            if content is None and recovered_url:
+                content = tool["download_pdf"](recovered_url, deadline)
+                inspect(content)
+                if not pdf_matches_paper(pdf_first_pages(content, python, deadline), paper):
+                    raise ValueError("PDF 内容与论文题名或 DOI 不一致")
+                url = recovered_url
+                directory.mkdir(parents=True, exist_ok=True)
+                write_atomic(target, lambda dest: dest.write(content))
+            elif content is None:
                 content, url = tool["download_open_pdf"](paper, deadline, inspect)
                 directory.mkdir(parents=True, exist_ok=True)
                 write_atomic(target, lambda dest: dest.write(content))
@@ -181,6 +242,8 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                 meta["research_matches"] = matches[key]
             if url:
                 meta["source"] = url
+            if recovered_url:
+                meta["recovery"] = "model"
             metadata = directory / "文献信息.json"
             if not url and metadata.is_file():
                 previous = paper_metadata(target, folder)
@@ -188,16 +251,87 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                     meta["source"] = previous["source"]
             write_atomic(metadata, lambda dest: dest.write(json.dumps(meta, ensure_ascii=False).encode("utf-8")))
             refs.append(str(target))
+            seen_ids.add(key)
             seen_files.add(sha256(content).digest())
             seen_titles.add(title)
             if doi:
                 seen_dois.add(doi)
-            outcome = "沿用原文" if local is not None else "已保存原文"
+            outcome = ("沿用原文" if local is not None
+                       else "模型兜底保存原文" if recovered_url else "已保存原文")
         except ValueError as error:
             outcome = str(error)
+            if local is None and recovered_url is None:
+                failures.append({
+                    "paper_id": key,
+                    "title": paper.get("title") or "",
+                    "doi": paper.get("doi") or "",
+                    "authors": (paper.get("authors") or [])[:8],
+                    "date": paper.get("date") or "",
+                    "abstract": (paper.get("abstract") or "")[:900],
+                    "landing": (tool["source_url"](paper) if "source_url" in tool else paper.get("link") or ""),
+                    "reason": outcome,
+                    "title_key": title,
+                    "paper": paper,
+                })
         except (OSError, RuntimeError):
             outcome = "无法写入工作区"
         lines.append(f"- {outcome} · {markdown_text(paper['title'])}")
+
+    def recover():
+        saved_keys = {Path(ref).parent.name for ref in refs}
+        pending = [
+            failure for failure in failures
+            if failure["paper_id"] not in saved_keys
+            and (not failure["doi"] or failure["doi"] not in seen_dois)
+            and failure["title_key"] not in seen_titles
+        ]
+        if not pending or not fallback_prompt or time.monotonic() >= deadline:
+            return 0, ""
+        payload = {
+            "input": state.get("input", ""),
+            "failures": [{
+                name: failure[name] for name in
+                ("paper_id", "title", "doi", "authors", "date", "abstract", "landing", "reason")
+            } for failure in pending],
+        }
+        minutes = max(1, min(5, int((deadline - time.monotonic()) / 60) or 1))
+        agent_id = fallback_agent or node.get("agentId") or "codex"
+        try:
+            update = context.agent(
+                agent_id, fallback_prompt, "download_recovery", payload,
+                ["input", "failures"], cwd=context.request["runDirectory"], timeout=minutes,
+            )
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+            return 0, "模型兜底未完成。"
+        items = decoded_json((update or {}).get("download_recovery", ""), [])
+        if isinstance(items, dict):
+            items = items.get("results") or items.get("items") or []
+        if not isinstance(items, list):
+            return 0, "模型兜底没有返回有效结果。"
+        recovered = 0
+        rejected = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            paper_id = str(item.get("paper_id") or item.get("id") or item.get("work_id") or "")
+            match = next((failure for failure in pending if failure["paper_id"] == paper_id), None)
+            if match is None:
+                continue
+            url = item.get("pdf_url") or item.get("url") or ""
+            if item.get("found") is False or not url:
+                rejected += 1
+                continue
+            before = len(refs)
+            save(match["paper"], recovered_url=str(url))
+            if len(refs) > before:
+                recovered += 1
+            else:
+                rejected += 1
+        if recovered:
+            return recovered, ""
+        if rejected:
+            return 0, "模型兜底返回的地址未通过 PDF 或题名校验。"
+        return 0, "模型兜底没有找到可用的开放全文。"
 
     def collect(queue):
         for paper in queue:
@@ -236,6 +370,12 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
         collect(extra)
         if issue:
             lines.append(issue)
+    if failures and len(refs) < goal and time.monotonic() < deadline:
+        recovered, issue = recover()
+        if recovered:
+            lines.append(f"- 模型兜底新增 {recovered} 篇原文。")
+        elif issue:
+            lines.append(f"- {issue}")
     if time.monotonic() >= deadline:
         lines.append("达到全文下载时限，未继续尝试余下候选。")
     if state["failed_queries"] or state.get("search_timed_out"):

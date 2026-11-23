@@ -559,6 +559,10 @@ class Fixture(runtime.WorkflowContext):
             target = "方向" if mode == "direction" else "M1"
             return {output:json.dumps({"matches":[{"id":key,"target":target,"reason":"可对照独立设备会话"}
                 for key in ("P1234567890abcdef12345678","W5678","W9999")]})}
+        if step == "save":
+            assert output == "download_recovery"
+            assert [item["paper_id"] for item in state["failures"]] == ["W5678"]
+            return {output:'[]'}
         if step == "analyze":
             assert state["paper"]["link"].endswith(".pdf")
             claim = {"page":1,"claim":"使用留出测试集","quote":"${quote}"}
@@ -714,13 +718,17 @@ print(json.dumps(final,ensure_ascii=False))
   const [message] = markdownResultPosts(summary, 1);
   assert.equal(message.post.zh_cn.content[0][0].text, state.output);
 
-  for (const mode of ["inconclusive", "empty", "reuse"]) {
+  await assert.rejects(
+    run("empty"),
+    error => /文献下载失败，未取得任何论文原文/.test(error.stderr || error.message),
+  );
+  for (const mode of ["inconclusive", "reuse"]) {
     const result = await run(mode);
-    assert.match(result.output, new RegExp(`本轮共 ${mode === "empty" ? 0 : 1} 篇`));
+    assert.match(result.output, /本轮共 1 篇/);
     assert.doesNotMatch(result.output, /模型推断的不足|跨环境对照|会话级隔离/);
     if (mode !== "reuse") assert.doesNotMatch(result.output, /缺少跨测试集验证/);
     assert.equal((await readFile(result.report_path, "utf8")).trim(), result.output);
-    assert.equal(result.downloaded_refs.length, mode === "empty" ? 0 : 1);
+    assert.equal(result.downloaded_refs.length, 1);
     if (mode === "reuse") {
       assert.equal(result.paper_analysis[0].title, "Reused original");
       assert.equal(result.paper_analysis[0].date, "2025-05-01");
@@ -839,7 +847,14 @@ def inspect(content):
 def acquire():
     return download(paper, time.monotonic() + 40, inspect)
 
-download.__globals__.update(urlopen=json_response, download_pdf=get_pdf)
+download.__globals__.update(
+    urlopen=json_response,
+    download_pdf=get_pdf,
+    unpaywall_locations=lambda *args: [],
+    semantic_open_locations=lambda *args: [],
+    arxiv_locations=lambda *args: [],
+    europepmc_locations=lambda *args: [],
+)
 assert acquire() == (pdf, archived)
 assert pdf_calls == [direct, archived]
 assert len(metadata_calls) == 4
@@ -864,4 +879,105 @@ metadata_calls.clear()
 assert acquire() == (pdf, direct)
 assert metadata_calls == []
 `, download]);
+});
+
+test("model fallback saves a verified open PDF and rejects a mismatched file", { skip: !existsSync(python) }, async t => {
+  if (!await hasPdfModule(t)) return;
+  const folder = await temp(t);
+  const download = path.join(root, "scripts/paper-research/export.py");
+  await exec(pdfPython, ["-B", "-c", `
+import json, re, runpy, sys, time
+from pathlib import Path
+from pypdf import PdfWriter
+from pypdf.generic import NameObject, DictionaryObject, DecodedStreamObject
+
+root = Path(sys.argv[1])
+exporter = runpy.run_path(sys.argv[2])
+download_to_workspace = exporter["download_to_workspace"]
+
+def make_pdf(path, statement):
+    writer = PdfWriter()
+    page = writer.add_blank_page(300, 300)
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                             NameObject("/Subtype"): NameObject("/Type1"),
+                             NameObject("/BaseFont"): NameObject("/Helvetica")})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+    stream = DecodedStreamObject()
+    stream.set_data(("BT /F1 11 Tf 20 240 Td (" + statement + ") Tj ET").encode())
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    writer.write(path)
+
+make_pdf(root / "match.pdf", "Verified fallback paper 10.1234/verified")
+make_pdf(root / "mismatch.pdf", "Completely different subject")
+paper = {"id": "P1234567890abcdef12345678", "title": "Verified fallback paper",
+         "doi": "10.1234/verified", "date": "2025-05-01", "authors": ["A"],
+         "abstract": "", "pdf_url": ""}
+
+def run(pdf_name):
+    workspace = root / ("project-" + pdf_name)
+    run_directory = root / "desk" / "runs" / ("run-" + pdf_name)
+    workspace.mkdir()
+    run_directory.mkdir(parents=True)
+    state = {"input": "test", "candidates": [paper], "selected_papers": json.dumps([paper["id"]]),
+             "failed_queries": [], "search_attempts": [], "search_note": "", "reuse_papers": [],
+             "reviewed_search": None, "research_matches": {},
+             "publication_range": {"start": "2023-01-01", "end": "2026-11-23"}, "max_papers": 1}
+    tool = {
+        "selected_papers": lambda state, limit=None: [paper],
+        "download_setting": lambda state, name, default, label: 1,
+        "workspace_publication_range": lambda state: {"start": "2023-01-01", "end": "2026-11-23"},
+        "normalized_doi": lambda value: (value or "").lower(),
+        "paper_identity": lambda value: re.sub(r"\\W+", "", (value or "").casefold()),
+        "valid_paper_id": lambda value: True,
+        "in_publication_range": lambda value, window: True,
+        "source_url": lambda row: "https://doi.org/" + row["doi"],
+        "download_open_pdf": lambda row, deadline, inspect: (_ for _ in ()).throw(ValueError("缺少开放 PDF")),
+        "download_pdf": lambda url, deadline: (root / pdf_name).read_bytes(),
+        "search_summary": lambda attempts: [],
+    }
+    class Context:
+        request = {"cwd": str(workspace), "runDirectory": str(run_directory), "session": "fallback-fixture"}
+        def agent(self, agent_id, prompt, field, state, inputs, **kwargs):
+            assert field == "download_recovery" and kwargs["timeout"] >= 1
+            return {"download_recovery": json.dumps([{
+                "paper_id": paper["id"], "found": True,
+                "pdf_url": "https://example.org/" + pdf_name,
+            }])}
+    return download_to_workspace(state, Context(), str(root / "neutral"), tool,
+                                 sys.argv[3], [], {"agentId": "codex"},
+                                 "", "fallback prompt", "codex")
+
+matched = run("match.pdf")
+assert len(matched["downloaded_refs"]) == 1
+metadata = json.loads((Path(matched["downloaded_refs"][0]).parent / "文献信息.json").read_text(encoding="utf-8"))
+assert metadata["recovery"] == "model"
+assert "模型兜底新增 1 篇原文" in matched["output"]
+
+mismatched = run("mismatch.pdf")
+assert mismatched["downloaded_refs"] == []
+assert "未通过 PDF 或题名校验" in mismatched["output"]
+print("fallback ok")
+`, folder, download, pdfPython]);
+
+  const workflow = paperResearchWorkflow(
+    { id: "processing", name: "论文处理", publishedAt: "2026-01-01" },
+    { id: "analysis", name: "论文提取", cwd: "", publishedAt: "2026-01-01" },
+    path.join(folder, "neutral"),
+  );
+  const emptyCode = workflow.nodes.find(node => node.id === "no_papers").code;
+  assert.match(emptyCode, /未取得任何论文原文/);
+  const check = path.join(folder, "check-empty.py");
+  const indented = emptyCode.split("\n").map(line => "    " + line).join("\n");
+  await writeFile(check, `def check(state):\n${indented}\n\ncheck({"processing_summary": "目标 30 篇，已保存 0 篇有效原文。", "downloaded_refs": []})\n`);
+  const { stdout } = await exec(pdfPython, ["-B", "-c", `
+import runpy, sys
+try:
+    runpy.run_path(sys.argv[1])
+except ValueError as error:
+    assert "未取得任何论文原文" in str(error)
+    print("empty ok")
+else:
+    raise AssertionError("zero papers did not fail")
+`, check]);
+  assert.match(stdout, /empty ok/);
 });

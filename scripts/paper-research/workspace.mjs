@@ -40,6 +40,14 @@ const literaturePrompts = {
   ].join("\n"),
 };
 
+const downloadRecoveryPrompt = [
+  "你是文献全文兜底检索员。下面 JSON 是首轮下载失败的论文，每篇含 paper_id、标题、DOI、作者、摘要、落地页和失败原因。",
+  "只查找公开、合法、无需登录或付费的开放全文，优先 arXiv、Unpaywall、CORE、DOAJ、Europe PMC、OpenAIRE、HAL、Zenodo、作者主页、机构仓库和会议预印本。",
+  "不得使用需要登录、付费、验证码或绕过访问控制的页面。不得把摘要页、HTML 页面或与题名不符的文件当作 PDF。",
+  "对每篇返回 {paper_id, found, pdf_url, source_page, evidence}。evidence 必须是来源页面上能证明该 PDF 对应这篇论文的标题或 DOI 原文。找不到就返回 found=false 并说明已查来源。",
+  "只返回 JSON 数组，不要下载文件，不要写工作区。",
+].join("\n");
+
 function canMigrate(entry) {
   if (!isWorkflowEnabled(entry)) return false;
   const { publishedAt, ...active } = entry.published;
@@ -140,6 +148,9 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   describe(down, "downloaded_refs", "工作区原文 PDF 路径");
   describe(down, "project", "兼容旧任务配置，论文输出使用当前工作区");
   describe(down, "max_papers", "有效原文的目标篇数");
+  if (!down.fields.some(field => field.name === "download_recovery"))
+    down.fields.push({ name: "download_recovery", type: "string", default: "", reducer: "replace",
+      description: "模型兜底返回的候选全文地址" });
   const plan = node(down, "plan");
   const searchNode = node(down, "search");
   const screen = node(down, "screen");
@@ -157,7 +168,7 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   delete save.code;
   Object.assign(save, { type: "agent", agentId: screen.agentId, workspaceAccess: "read", tools: [],
     inputFields: ["input", "candidates"], outputField: "output", prompt: screen.prompt,
-    agentProcedure: code(exporter, `node = context.nodes[context.current_node.get()]\nreturn recipe["download_to_workspace"](state, context, ${workspace}, download, ${python}, ${command}, node, ${JSON.stringify(rewritePrompt)})`, [setup(search, "download")]),
+    agentProcedure: code(exporter, `node = context.nodes[context.current_node.get()]\nreturn recipe["download_to_workspace"](state, context, ${workspace}, download, ${python}, ${command}, node, ${JSON.stringify(rewritePrompt)}, ${JSON.stringify(downloadRecoveryPrompt)}, "codex")`, [setup(search, "download")]),
   });
 
   configureWorkspaceTranslation(trans, exporter, translator, workspace);
@@ -197,8 +208,13 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   list.name = "汇总本轮论文文件";
   list.code = code(exporter, `return recipe["list_local_papers"](state, context, ${workspace})`);
   const empty = node(root, "no_papers");
-  empty.name = "保留文献分析结论";
-  empty.code = "return {}";
+  empty.name = "返回下载失败";
+  empty.code = [
+    'summary = state["processing_summary"] or "本轮没有可分析的论文。"',
+    'if not state.get("downloaded_refs"):',
+    '    raise ValueError("文献下载失败，未取得任何论文原文。\\n" + summary)',
+    'return {"output": summary}',
+  ].join("\n");
   node(root, "export_report").code = code(exporter, `return recipe["export_report"](state, context, ${workspace}, include_details=bool(state.get("proposed_search")))`);
   configureReviewedResearch({ download: down, processing: process, analysis: extract, root, review, analyzer, exporter, workspace });
 

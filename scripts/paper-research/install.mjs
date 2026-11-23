@@ -47,7 +47,12 @@ export function paperResearchWorkflow(processing, analysis, defaultWorkspace) {
       x: 904, y: 48, inputs: { input: "input", zotero_refs: "zotero_refs", downloaded_refs: "downloaded_refs" },
       outputs: { output: "output", research_summary: "research_summary", paper_analysis: "paper_analysis", innovations: "innovations" } },
     { id: "no_papers", name: "返回检索和下载结果", type: "python", x: 644, y: 216,
-      code: 'return {"output": state["processing_summary"] or "本轮没有可分析的论文。"}' },
+      code: [
+        'summary = state["processing_summary"] or "本轮没有可分析的论文。"',
+        'if not state.get("downloaded_refs"):',
+        '    raise ValueError("文献下载失败，未取得任何论文原文。\\n" + summary)',
+        'return {"output": summary}',
+      ].join("\n") },
   ];
   flow.edges = [
     ["__start__", "prepare"], ["prepare", "process_papers"], ["process_papers", "check_papers"],
@@ -81,7 +86,12 @@ function withContributionOutput(workflow, analysisId) {
   [extract.y, gate.y] = [gate.y, extract.y];
   empty.x = gate.x;
   empty.name = "附上检索和下载结果";
-  empty.code = 'return {"output": "\\n\\n".join(filter(None, [state["output"], state["processing_summary"]]))}';
+  empty.code = [
+    'summary = "\\n\\n".join(filter(None, [state["output"], state["processing_summary"]]))',
+    'if not state.get("downloaded_refs"):',
+    '    raise ValueError("文献下载失败，未取得任何论文原文。\\n" + summary)',
+    'return {"output": summary}',
+  ].join("\n");
   flow.fields.push(contributionField());
   extract.outputs.existing_contributions = "existing_contributions";
   return flow;

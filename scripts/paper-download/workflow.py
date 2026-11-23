@@ -8,6 +8,8 @@ import os
 import re
 import subprocess
 import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from calendar import monthrange
 from datetime import date
@@ -25,7 +27,10 @@ PMC_ARCHIVE = f"https://{PMC_BUCKET}.s3.amazonaws.com/"
 SEARCH_SOURCES = {
     "semantic_scholar": "Semantic Scholar", "dblp": "DBLP", "openalex": "OpenAlex",
     "openalex_zh": "OpenAlex 中文", "crossref": "Crossref", "aminer": "AMiner",
+    "arxiv": "arXiv", "doaj": "DOAJ", "europepmc": "Europe PMC",
+    "hal": "HAL", "zenodo": "Zenodo", "core": "CORE",
 }
+SOURCE_COOLDOWN = {}
 
 
 def download_setting(state, name, default, label):
@@ -131,6 +136,19 @@ def search_json(url, params, remaining, headers=None):
         raise RuntimeError(f"HTTP {error.code}") from None
 
 
+def search_bytes(url, params, remaining, headers=None):
+    request = Request(url + "?" + urlencode(params), headers={"User-Agent": "Autoloop literature research"})
+    for name, value in (headers or {}).items():
+        request.add_unredirected_header(name, value)
+    try:
+        with urlopen(request, timeout=min(12, remaining)) as response:
+            return response.read(8_000_000)
+    except HTTPError as error:
+        if error.code in {400, 413, 414, 422}:
+            raise QueryRejected(f"HTTP {error.code}：检索式或请求参数无效。") from None
+        raise RuntimeError(f"HTTP {error.code}") from None
+
+
 def result_list(value):
     if not isinstance(value, list):
         raise ValueError("Invalid search results")
@@ -201,6 +219,182 @@ def semantic_scholar_papers(query, limit, remaining, window):
                                 (row.get("externalIds") or {}).get("DOI"),
                                 row.get("publicationDate") or str(row.get("year") or ""), abstract=row.get("abstract"),
                                 pdf_url=(row.get("openAccessPdf") or {}).get("url"), link=link))
+    return papers
+
+
+def arxiv_papers(query, limit, remaining, window):
+    params = {
+        "search_query": f"all:({query})",
+        "start": 0,
+        "max_results": min(limit, 100),
+        "sortBy": "relevance",
+        "sortOrder": "descending",
+    }
+    try:
+        root = ET.fromstring(search_bytes("https://export.arxiv.org/api/query", params, remaining))
+    except ET.ParseError as error:
+        raise RuntimeError("arXiv 返回格式无效") from error
+    namespace = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+    papers = []
+    for entry in root.findall("atom:entry", namespace):
+        title = " ".join((entry.findtext("atom:title", "", namespace) or "").split())
+        link = (entry.findtext("atom:id", "", namespace) or "").strip()
+        published = (entry.findtext("atom:published", "", namespace) or "")[:10]
+        authors = [author.findtext("atom:name", "", namespace) for author in entry.findall("atom:author", namespace)]
+        abstract = (entry.findtext("atom:summary", "", namespace) or "").strip()
+        doi = (entry.findtext("arxiv:doi", "", namespace) or "").strip()
+        pdf_url = next((
+            node.get("href") for node in entry.findall("atom:link", namespace)
+            if node.get("title") == "pdf" or node.get("type") == "application/pdf"
+        ), "")
+        arxiv_id = link.rsplit("/", 1)[-1] if link else ""
+        if title and arxiv_id:
+            papers.append(candidate(
+                "arxiv", arxiv_id, title, authors, doi, published,
+                abstract=abstract, pdf_url=pdf_url, link=link,
+            ))
+    return papers
+
+
+def doaj_papers(query, limit, remaining, window):
+    params = {"pageSize": min(limit, 100), "page": 1}
+    data = search_json("https://doaj.org/api/search/articles/" + quote(query, safe=""), params, remaining)
+    papers = []
+    for item in result_list(data.get("results") or []):
+        bib = item.get("bibjson") or {}
+        title = " ".join(str(bib.get("title") or "").split())
+        authors = [
+            author.get("name") for author in bib.get("author") or []
+            if isinstance(author, dict) and author.get("name")
+        ]
+        doi = next((
+            identifier.get("id") for identifier in bib.get("identifier") or []
+            if isinstance(identifier, dict) and str(identifier.get("type", "")).lower() == "doi"
+        ), "")
+        year = str(bib.get("year") or "")
+        month = str(bib.get("month") or "")
+        published = f"{year}-{int(month):02}-01" if year.isdigit() and month.isdigit() else year
+        links = [link for link in bib.get("link") or [] if isinstance(link, dict)]
+        pdf_url = next((link.get("url") for link in links
+                        if str(link.get("url", "")).lower().endswith(".pdf")), "")
+        landing = next((link.get("url") for link in links
+                        if str(link.get("type", "")).lower() == "fulltext"), "")
+        if title:
+            papers.append(candidate(
+                "doaj", str(item.get("id") or ""), title, authors, doi, published,
+                abstract=str(bib.get("abstract") or ""), pdf_url=pdf_url, link=landing,
+            ))
+    return papers
+
+
+def europepmc_papers(query, limit, remaining, window):
+    params = {"query": query, "format": "json", "pageSize": min(limit, 100), "resultType": "core"}
+    data = search_json("https://www.ebi.ac.uk/europepmc/webservices/rest/search", params, remaining)
+    papers = []
+    for item in result_list((data.get("resultList") or {}).get("result") or []):
+        title = " ".join(str(item.get("title") or "").split())
+        authors = [name.strip() for name in str(item.get("authorString") or "").split(",") if name.strip()]
+        doi = item.get("doi") or ""
+        published = item.get("firstPublicationDate") or str(item.get("pubYear") or "")
+        urls = (item.get("fullTextUrlList") or {}).get("fullTextUrl") or []
+        if isinstance(urls, dict):
+            urls = [urls]
+        pdf_url = next((url.get("url") for url in urls
+                        if isinstance(url, dict) and url.get("documentStyle") == "pdf"), "")
+        landing = next((url.get("url") for url in urls
+                        if isinstance(url, dict) and url.get("documentStyle") == "html"), "")
+        if title:
+            papers.append(candidate(
+                "europepmc", str(item.get("id") or ""), title, authors, doi, published,
+                abstract=str(item.get("abstractText") or ""), pdf_url=pdf_url, link=landing,
+            ))
+    return papers
+
+
+def hal_papers(query, limit, remaining, window):
+    params = {
+        "q": query,
+        "rows": min(limit, 100),
+        "wt": "json",
+        "fl": "halId_s,title_s,authFullName_s,abstract_s,doiId_s,publicationDateY_i,uri_s,fileMain_s",
+    }
+    data = search_json("https://api.archives-ouvertes.fr/search/", params, remaining)
+    papers = []
+    for doc in result_list((data.get("response") or {}).get("docs") or []):
+        titles = doc.get("title_s") or []
+        title = " ".join(str(titles[0] if isinstance(titles, list) and titles else titles).split())
+        authors = doc.get("authFullName_s") or []
+        if isinstance(authors, str):
+            authors = [authors]
+        doi = doc.get("doiId_s") or ""
+        if isinstance(doi, list):
+            doi = doi[0] if doi else ""
+        pdf_url = doc.get("fileMain_s") or ""
+        if isinstance(pdf_url, list):
+            pdf_url = pdf_url[0] if pdf_url else ""
+        if pdf_url and not str(pdf_url).startswith("http"):
+            pdf_url = "https://hal.science/" + str(pdf_url).lstrip("/")
+        if title:
+            papers.append(candidate(
+                "hal", str(doc.get("halId_s") or ""), title, authors, doi,
+                str(doc.get("publicationDateY_i") or ""), abstract=str(doc.get("abstract_s") or ""),
+                pdf_url=str(pdf_url or ""), link=str(doc.get("uri_s") or ""),
+            ))
+    return papers
+
+
+def zenodo_papers(query, limit, remaining, window):
+    params = {"q": query, "size": min(limit, 100), "sort": "mostrecent"}
+    data = search_json("https://zenodo.org/api/records", params, remaining)
+    papers = []
+    for hit in result_list((data.get("hits") or {}).get("hits") or []):
+        metadata = hit.get("metadata") or {}
+        title = " ".join(str(metadata.get("title") or "").split())
+        authors = [
+            creator.get("name") for creator in metadata.get("creators") or []
+            if isinstance(creator, dict) and creator.get("name")
+        ]
+        pdf_url = next((
+            (file.get("links") or {}).get("self")
+            for file in hit.get("files") or []
+            if isinstance(file, dict) and str(file.get("key", "")).lower().endswith(".pdf")
+        ), "")
+        links = hit.get("links") or {}
+        if title:
+            papers.append(candidate(
+                "zenodo", str(hit.get("id") or ""), title, authors, metadata.get("doi") or "",
+                str(metadata.get("publication_date") or ""), abstract=str(metadata.get("description") or ""),
+                pdf_url=str(pdf_url or ""), link=str(links.get("self_html") or links.get("self") or ""),
+            ))
+    return papers
+
+
+def core_papers(query, limit, remaining, window):
+    api_key = os.environ.get("CORE_API_KEY")
+    if not api_key:
+        return []
+    params = {"q": query, "limit": min(limit, 100), "offset": 0}
+    data = search_json(
+        "https://api.core.ac.uk/v3/search/works", params, remaining,
+        {"Authorization": f"Bearer {api_key}"},
+    )
+    papers = []
+    for item in result_list(data.get("results") or []):
+        title = " ".join(str(item.get("title") or "").split())
+        authors = [
+            author.get("name") for author in item.get("authors") or []
+            if isinstance(author, dict) and author.get("name")
+        ]
+        pdf_url = item.get("downloadUrl") or ""
+        if not pdf_url:
+            pdf_url = next((url for url in item.get("fullTextUrls") or []
+                            if str(url).lower().endswith(".pdf")), "")
+        if title:
+            papers.append(candidate(
+                "core", str(item.get("id") or ""), title, authors, item.get("doi") or "",
+                str(item.get("publishedDate") or "")[:10], abstract=str(item.get("abstract") or ""),
+                pdf_url=str(pdf_url or ""), link=str(item.get("url") or ""),
+            ))
     return papers
 
 
@@ -283,6 +477,18 @@ def chinese_title_rank(terms, title):
     return chinese(title), overlap, overlap / max(1, len(terms | title_tokens))
 
 
+def paper_rank(terms, paper):
+    text = " ".join((paper.get("title") or "", paper.get("abstract") or ""))
+    tokens = title_terms(text)
+    overlap = len(terms & tokens) / max(1, len(terms))
+    return overlap + (0.15 if paper.get("pdf_url") else 0) + (0.05 if paper.get("doi") else 0)
+
+
+def chinese_paper_rank(terms, paper):
+    return (*chinese_title_rank(terms, paper.get("title") or ""),
+            bool(paper.get("pdf_url")), bool(paper.get("doi")))
+
+
 def merge_papers(existing, incoming, prefer_chinese=False):
     def title_author(paper):
         return paper_identity(paper["title"]), paper_identity(next(iter(paper["authors"]), ""))
@@ -310,44 +516,81 @@ def merge_papers(existing, incoming, prefer_chinese=False):
 def search_sources(query, limit, deadline, window, attempts):
     rejections = []
 
-    def fetch(source, provider, count):
-        remaining = deadline - time.monotonic()
+    def fetch(source, provider):
+        now = time.monotonic()
+        if SOURCE_COOLDOWN.get(source, 0) > now:
+            return source, [], {"source": SEARCH_SOURCES[source], "status": "skipped",
+                                "reason": "本轮已触发限流，稍后重试"}
+        remaining = min(8, deadline - now)
         if remaining <= 0:
-            return []
-        attempt = {"source": SEARCH_SOURCES[source]}
+            return source, [], {"source": SEARCH_SOURCES[source], "status": "error", "reason": "达到检索时限"}
         try:
-            papers = [paper for paper in provider(query, count, remaining, window)
+            papers = [paper for paper in provider(query, limit, remaining, window)
                       if paper["title"] and valid_paper_id(paper["id"])
                       and (not window or in_publication_range(paper["date"], window))]
-            attempts.append({**attempt, "status": "ok" if papers else "empty", "count": len(papers)})
-            return papers
+            return source, papers, {"source": SEARCH_SOURCES[source],
+                                    "status": "ok" if papers else "empty", "count": len(papers)}
         except QueryRejected as error:
             rejections.append(str(error))
-            attempts.append({**attempt, "status": "error", "reason": str(error)})
+            return source, [], {"source": SEARCH_SOURCES[source], "status": "error", "reason": str(error)}
         except RuntimeError as error:
-            attempts.append({**attempt, "status": "error", "reason": str(error)})
+            reason = str(error)
+            if "HTTP 429" in reason or "HTTP 202" in reason:
+                SOURCE_COOLDOWN[source] = time.monotonic() + 600
+            return source, [], {"source": SEARCH_SOURCES[source], "status": "error", "reason": reason}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            attempts.append({**attempt, "status": "error", "reason": "请求失败、超时或返回格式无效"})
-        return []
+            if source in {"arxiv", "semantic_scholar", "dblp"}:
+                SOURCE_COOLDOWN[source] = time.monotonic() + 600
+            return source, [], {"source": SEARCH_SOURCES[source], "status": "error",
+                                "reason": "请求失败、超时或返回格式无效"}
 
     papers = []
     if chinese(query):
+        providers = [
+            ("openalex_zh", lambda *args: openalex_papers(*args, language="zh")),
+            ("crossref", crossref_papers),
+            ("doaj", doaj_papers),
+            ("semantic_scholar", semantic_scholar_papers),
+            ("openalex", openalex_papers),
+        ]
         if os.environ.get("AMINER_API_KEY"):
-            merge_papers(papers, fetch("aminer", aminer_papers, limit), prefer_chinese=True)
-        merge_papers(papers, fetch("openalex_zh", lambda *args: openalex_papers(*args, language="zh"), max(10, limit * 2)), prefer_chinese=True)
-        merge_papers(papers, fetch("crossref", crossref_papers, max(10, limit * 2)), prefer_chinese=True)
-        if len(papers) < limit:
-            merge_papers(papers, fetch("semantic_scholar", semantic_scholar_papers, limit - len(papers)), prefer_chinese=True)
-        if not papers:
-            merge_papers(papers, fetch("openalex", openalex_papers, limit))
+            providers.insert(0, ("aminer", aminer_papers))
+        with ThreadPoolExecutor(max_workers=min(6, len(providers))) as pool:
+            futures = [(source, pool.submit(fetch, source, provider)) for source, provider in providers]
+            source_rows = []
+            for source, future in futures:
+                _, rows, attempt = future.result()
+                attempts.append(attempt)
+                source_rows.append(rows)
+            for rows in source_rows:
+                merge_papers(papers, rows, prefer_chinese=True)
         terms = title_terms(query)
-        papers.sort(key=lambda paper: chinese_title_rank(terms, paper["title"]), reverse=True)
+        papers.sort(key=lambda paper: chinese_paper_rank(terms, paper), reverse=True)
     else:
-        for source, provider in (("semantic_scholar", semantic_scholar_papers), ("dblp", dblp_papers),
-                                 ("openalex", openalex_papers), ("crossref", crossref_papers)):
-            merge_papers(papers, fetch(source, provider, limit))
-            if papers:
-                break
+        providers = [
+            ("openalex", openalex_papers),
+            ("arxiv", arxiv_papers),
+            ("semantic_scholar", semantic_scholar_papers),
+            ("crossref", crossref_papers),
+            ("doaj", doaj_papers),
+            ("europepmc", europepmc_papers),
+            ("hal", hal_papers),
+            ("zenodo", zenodo_papers),
+            ("dblp", dblp_papers),
+        ]
+        if os.environ.get("CORE_API_KEY"):
+            providers.append(("core", core_papers))
+        with ThreadPoolExecutor(max_workers=min(8, len(providers))) as pool:
+            futures = [(source, pool.submit(fetch, source, provider)) for source, provider in providers]
+            source_rows = []
+            for source, future in futures:
+                _, rows, attempt = future.result()
+                attempts.append(attempt)
+                source_rows.append(rows)
+            for rows in source_rows:
+                merge_papers(papers, rows)
+        terms = title_terms(query)
+        papers.sort(key=lambda paper: paper_rank(terms, paper), reverse=True)
     if not papers and rejections and time.monotonic() < deadline:
         raise QueryRejected("；".join(dict.fromkeys(rejections)))
     return papers[:limit]
@@ -460,7 +703,7 @@ def selected_papers(state, limit=None):
 
 
 def search_summary(attempts):
-    labels = {"ok": "候选", "empty": "无符合条件的结果", "error": "请求失败"}
+    labels = {"ok": "候选", "empty": "无符合条件的结果", "error": "请求失败", "skipped": "本轮限流跳过"}
     lines = []
     for attempt in attempts:
         for record in (attempt, attempt.get("retry")):
@@ -548,6 +791,96 @@ def public_pdf_locations(identifier, deadline):
         return []
 
 
+def unpaywall_locations(identifier, deadline):
+    doi = normalized_doi(identifier)
+    email = os.environ.get("UNPAYWALL_EMAIL") or os.environ.get("AUTOLOOP_UNPAYWALL_EMAIL")
+    if not doi or not email:
+        return []
+    remaining = min(8, deadline - time.monotonic())
+    if remaining <= 0:
+        return []
+    try:
+        data = search_json(
+            "https://api.unpaywall.org/v2/" + quote(doi, safe=""),
+            {"email": email},
+            remaining,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return []
+    locations = [data.get("best_oa_location"), *(data.get("oa_locations") or [])]
+    return list(dict.fromkeys(
+        location.get("url_for_pdf") or location.get("url")
+        for location in locations
+        if isinstance(location, dict) and location.get("is_oa", True)
+        and (location.get("url_for_pdf") or location.get("url"))
+    ))
+
+
+def semantic_open_locations(paper, deadline):
+    doi = normalized_doi(paper.get("doi") or "")
+    if not doi:
+        return []
+    remaining = min(8, deadline - time.monotonic())
+    if remaining <= 0:
+        return []
+    try:
+        data = search_json(
+            "https://api.semanticscholar.org/graph/v1/paper/DOI:" + quote(doi, safe=""),
+            {"fields": "openAccessPdf"},
+            remaining,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return []
+    url = (data.get("openAccessPdf") or {}).get("url")
+    return [url] if url else []
+
+
+def arxiv_locations(paper, deadline):
+    doi = normalized_doi(paper.get("doi") or "")
+    urls = []
+    if doi.startswith("10.48550/arxiv."):
+        arxiv_id = doi.split("arxiv.", 1)[-1]
+        if re.fullmatch(r"[0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?", arxiv_id):
+            urls.append(f"https://arxiv.org/pdf/{arxiv_id}.pdf")
+    title = " ".join((paper.get("title") or "").split())
+    remaining = min(8, deadline - time.monotonic())
+    if title and remaining > 0:
+        try:
+            rows = arxiv_papers(f'ti:"{title.replace(chr(34), "")}"', 3, remaining, None)
+        except (OSError, RuntimeError, ValueError, QueryRejected):
+            rows = []
+        for row in rows:
+            if paper_identity(row["title"]) == paper_identity(title):
+                urls.append(row.get("pdf_url") or "")
+    return list(dict.fromkeys(url for url in urls if url))
+
+
+def europepmc_locations(identifier, deadline):
+    doi = normalized_doi(identifier)
+    if not doi:
+        return []
+    remaining = min(8, deadline - time.monotonic())
+    if remaining <= 0:
+        return []
+    try:
+        data = search_json(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            {"query": f'DOI:"{doi}"', "format": "json", "resultType": "core", "pageSize": 5},
+            remaining,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return []
+    urls = []
+    for item in (data.get("resultList") or {}).get("result") or []:
+        full_text = (item.get("fullTextUrlList") or {}).get("fullTextUrl") or []
+        if isinstance(full_text, dict):
+            full_text = [full_text]
+        for row in full_text:
+            if isinstance(row, dict) and row.get("documentStyle") == "pdf" and row.get("url"):
+                urls.append(row["url"])
+    return list(dict.fromkeys(urls))
+
+
 def pmc_json(url, deadline):
     remaining = min(6, deadline - time.monotonic())
     if remaining <= 0:
@@ -596,7 +929,7 @@ def download_open_pdf(paper, deadline, inspect_pdf):
     identifier = paper.get("openalex_id") or (paper["id"] if paper["id"].startswith("W") else doi)
     for sources in (lambda: [initial], lambda: public_pdf_locations(identifier, deadline)):
         for url in dict.fromkeys(filter(None, sources())):
-            if url in tried or len(tried) >= 4 or time.monotonic() >= deadline:
+            if url in tried or len(tried) >= 8 or time.monotonic() >= deadline:
                 continue
             tried.add(url)
             try:
@@ -618,6 +951,32 @@ def download_open_pdf(paper, deadline, inspect_pdf):
             failures.append("PMC 未找到同一 DOI 的正式出版 PDF")
         except (OSError, ValueError, TypeError, AttributeError) as error:
             failures.append(f"PMC 开放归档：{error}")
+    resolvers = (
+        ("Unpaywall", lambda: unpaywall_locations(doi, deadline) if doi else []),
+        ("Semantic Scholar", lambda: semantic_open_locations(paper, deadline)),
+        ("arXiv", lambda: arxiv_locations(paper, deadline)),
+        ("Europe PMC", lambda: europepmc_locations(doi, deadline) if doi else []),
+    )
+    for label, finder in resolvers:
+        if time.monotonic() >= deadline or len(tried) >= 8:
+            break
+        try:
+            urls = finder()
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+            urls = []
+        if not urls:
+            failures.append(f"{label} 未找到开放全文")
+            continue
+        for url in dict.fromkeys(urls):
+            if url in tried or len(tried) >= 8 or time.monotonic() >= deadline:
+                continue
+            tried.add(url)
+            try:
+                content = download_pdf(url, deadline)
+                inspect_pdf(content)
+                return content, url
+            except ValueError as error:
+                failures.append(str(error))
     if not failures and time.monotonic() >= deadline:
         failures.append("达到全文下载时限")
     raise ValueError("；".join(dict.fromkeys(failures)) or "缺少开放 PDF")
