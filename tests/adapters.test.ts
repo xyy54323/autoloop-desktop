@@ -338,6 +338,25 @@ test("Codex: only a finished turn's last message is its answer", () => {
   assert.equal(codex.link!("t"), "codex://threads/t");
 });
 
+test("Codex: a JSON answer split across messages is joined", () => {
+  const lines = (...events: object[]) => events.map((event) => JSON.stringify(event)).join("\n");
+  const started = { type: "thread.started", thread_id: "t" };
+  const began = { type: "turn.started" };
+  const said = (text: string) => ({ type: "item.completed", item: { type: "agent_message", text } });
+  const ended = { type: "turn.completed", usage: { input_tokens: 9, cached_input_tokens: 3, output_tokens: 1 } };
+  const first = '{"summary":"远程实验平台","domain":"教学",';
+  const last = '"functions":[{"name":"上机"}]}';
+  assert.equal(
+    codex.read(lines(started, began, said("我先盘点项目。"), said(first), said(last), ended), 0, "").text,
+    first + last,
+  );
+  const fenced = "```json\n" + first;
+  assert.equal(
+    codex.read(lines(started, began, said(fenced), said(last + "\n```"), ended), 0, "").text,
+    fenced + last + "\n```",
+  );
+});
+
 test("Codex: a turn that got going says so, however it ended; one that never did doesn't", () => {
   const lines = (...events: object[]) => events.map((event) => JSON.stringify(event)).join("\n");
   const thread = { type: "thread.started", thread_id: "t" };

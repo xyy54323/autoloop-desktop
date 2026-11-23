@@ -45,6 +45,7 @@ export default {
     ];
   },
   read(stdout, code, stderr) {
+    let messages: string[] = [];
     const seen: {
       text?: string;
       session?: string;
@@ -64,8 +65,11 @@ export default {
       // A login shell's profile prints here too, and `null` is valid JSON.
       if (!event) continue;
       if (event.type === "thread.started") seen.session = event.thread_id;
-      else if (event.type === "turn.started") seen.started = true;
-      else if (event.type === "item.completed" && event.item?.type === "agent_message") seen.text = event.item.text;
+      else if (event.type === "turn.started") {
+        seen.started = true;
+        messages = [];
+      } else if (event.type === "item.completed" && event.item?.type === "agent_message")
+        messages.push(event.item.text);
       else if (event.type === "turn.completed") {
         seen.completed = seen.finished = true;
         // A reconnect is announced as an error event and then got over — it fell back to another transport and carried
@@ -78,6 +82,13 @@ export default {
         seen.error = event.error?.message || "Codex 没跑完这一轮";
       } else if (event.type === "error") seen.error = event.message;
     }
+    const startsJson = (text: string) => {
+      const body = text.trimStart().replace(/^```(?:json)?\s*/i, "");
+      return body.startsWith("{") || body.startsWith("[");
+    };
+    let start = messages.length - 1;
+    while (start >= 0 && !startsJson(messages[start])) start--;
+    seen.text = messages.slice(start >= 0 ? start : -1).join("");
     const { completed, ...reading } = seen;
     // Only a finished turn's last message is its answer; before that it's only as far as it had got.
     if (!completed) delete reading.text;
