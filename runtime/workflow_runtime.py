@@ -217,7 +217,10 @@ class WorkflowContext:
         else:
             step = get_config()["metadata"]["langgraph_step"]
             signature = digest([step, trace_id, agent_id, prompt])
-        job = {"agent": agent, "core": self.request["core"], "cwd": cwd, "prompt": prompt, "cacheFile": str(directory / "agent-cache" / f"{signature}.json")}
+        trace_file = directory / "agent-traces" / f"{hashlib.sha256(trace_id.encode()).hexdigest()}.jsonl"
+        job = {"agent": agent, "core": self.request["core"], "cwd": cwd, "prompt": prompt,
+               "cacheFile": str(directory / "agent-cache" / f"{signature}.json"), "traceId": trace_id,
+               "traceFile": str(trace_file)}
         if run_session:
             real_cwd = os.path.normcase(os.path.realpath(cwd))
             session_key = digest([self.workflow["id"], self.prefix, run_session, real_cwd, agent_scope(agent)])

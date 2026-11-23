@@ -26,6 +26,7 @@ import { paperAnalysisId } from "../scripts/paper-analysis/install.mjs";
 import { installPaperResearch } from "../scripts/paper-research/install.mjs";
 import { relocatePaperTools } from "../scripts/paper-research/relocate-tools.mjs";
 import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
+import { readAgentTraces } from "../backend/agent-traces.mjs";
 import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
@@ -889,6 +890,11 @@ test("actual graph Agent node invokes registered CLI and appends messages", { sk
   const record = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")));
   assert.equal(record.state.review, "测试处理结果"); assert.equal(record.state.messages.length, 2);
   assert.equal(result.usage.input, 18); assert.equal(result.usage.output, 6);
+  const traces = await readAgentTraces(path.join(f.home, "desk/runs/flow-test"));
+  const trace = Object.values(traces)[0];
+  assert(trace, "the workflow run must persist the Agent event trace");
+  assert.equal(trace.status, "completed");
+  assert(trace.records.some(record => record.event?.type === "final"));
 });
 test("formal tasks in the same workflow and directory have isolated conversations", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t, "single");

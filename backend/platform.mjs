@@ -19,6 +19,7 @@ import { validateWorkflow, generateWorkflowCode, withApprovalComments } from "..
 import { migrateWorkflowLibrary, workflowGroup, workflowGroups, workflowLibraryChildren, workflowLibraryItem, workflowLibraryMoveError } from "../shared/workflow-library.mjs";
 import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { backupConfiguration } from "./config-backups.mjs";
+import { readAgentTraces } from "./agent-traces.mjs";
 const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -481,7 +482,7 @@ export class Platform {
     const handle = await open(path.join(dir, "events.jsonl"), "r").catch(() => null);
     if (handle) { try { const { size } = await handle.stat(); const buffer = Buffer.alloc(Math.min(size, 1000000)); const { bytesRead } = await handle.read(buffer, 0, buffer.length, Math.max(0, size - buffer.length)); source = buffer.subarray(0, bytesRead).toString("utf8"); } finally { await handle.close(); } }
     const events = source.trim().split("\n").filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean).slice(-300);
-    return { ...run, events };
+    return { ...run, events, traces: await readAgentTraces(dir) };
   }
   async checkpoints(input) {
     if (!validId(input.id) || (input.before !== undefined && !validId(input.before))) throw new Error("检查点编号无效");

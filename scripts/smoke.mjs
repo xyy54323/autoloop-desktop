@@ -64,7 +64,25 @@ await mkdir(path.join(home, "desk/runs", flowRunId), { recursive: true });
 await writeFile(path.join(home, "desk/runs", flowRunId, "run.json"), JSON.stringify({
   workflowId: initialFlow.id, workflow: initialFlow, status: "done", createdAt: now, updatedAt: now,
   summary: "工作流长摘要。".repeat(100), autoloopRun: 99, state: { output: "完整工作流结果" },
+  nodes: { process: { status: "completed", durationMs: 320, input: { input: "整理本机记录" },
+    output: { output: "完整工作流结果" } } },
 }));
+await mkdir(path.join(home, "desk/runs", flowRunId, "agent-traces"), { recursive: true });
+await writeFile(path.join(home, "desk/runs", flowRunId, "agent-traces", "process.jsonl"), [
+  { type: "agent_status", at: now, agent: "codex", trace: "process", status: "started", message: "启动 Codex" },
+  { type: "agent_event", at: now, agent: "codex", trace: "process", event: { type: "thread.started", thread_id: "smoke-session" } },
+  { type: "agent_event", at: now, agent: "codex", trace: "process", event: {
+    type: "item.started", item: { id: "command-1", type: "command_execution", command: "rg -n output", status: "in_progress" },
+  } },
+  { type: "agent_event", at: now, agent: "codex", trace: "process", event: {
+    type: "item.completed", item: { id: "command-1", type: "command_execution", command: "rg -n output", aggregated_output: "3 matches", exit_code: 0 },
+  } },
+  { type: "agent_event", at: now, agent: "codex", trace: "process", event: {
+    type: "item.completed", item: { id: "message-1", type: "agent_message", text: "已核对项目输出入口。" },
+  } },
+  { type: "agent_event", at: now, agent: "codex", trace: "process", event: { type: "turn.completed", usage: { input_tokens: 12, output_tokens: 4 } } },
+  { type: "agent_status", at: now, agent: "codex", trace: "process", status: "completed", message: "Agent 调用完成" },
+].map(JSON.stringify).join("\n") + "\n");
 let seq = 1;
 let paused = false;
 const pausedWorkflowTasks = new Map();
@@ -641,7 +659,7 @@ try {
   await page.evaluate(() => localStorage.setItem("autoloop.settings-draft.v1", JSON.stringify({ kind: "router", input: { mode: "agent", agentId: "", instruction: "迁移的未完成设置" } })));
   await page.reload();
   await page.locator('[data-view="agents"]').click();
-  await page.waitForSelector(".external-item");
+  await page.waitForSelector('[data-expand-agent="codex"]');
   assert.equal(await page.locator("[data-agent-id]").first().getAttribute("data-agent-id"), "dsh");
   assert.equal(await page.evaluate(() => localStorage.getItem("autoloop.settings-draft.v1")), null);
   await page.screenshot({ path: "artifacts/agents-compact.png" });
@@ -1063,6 +1081,26 @@ try {
   assert.equal(await page.locator(".history-row").evaluate(element => element.getBoundingClientRect().height), density.height);
   assert((await page.locator(".history-card-meta").innerText()).includes("LangGraph"));
   await page.screenshot({ path: "artifacts/workflow-history-compact.png" });
+  await page.locator(`[data-flow-run="${flowRunId}"]`).click();
+  await page.waitForSelector("#flow-run-detail");
+  await page.locator("#close-flow-drawer").click();
+  await page.locator('[data-flow-tab="graph"]').click();
+  await page.waitForSelector("#workflow-graph");
+  await page.locator('[data-node="process"] rect').click();
+  await page.waitForSelector("#run-inspector-scroll");
+  assert((await page.locator("#run-inspector-scroll").innerText()).includes("已核对项目输出入口"));
+  await page.locator("#run-inspector-scroll .ri-tool summary").first().click();
+  assert((await page.locator("#run-inspector-scroll").innerText()).includes("3 matches"));
+  assert.equal(await page.locator("[data-run-inspector-tab]").count(), 2);
+  await page.locator('[data-run-inspector-tab="io"]').click();
+  assert((await page.locator("#run-inspector-scroll").innerText()).includes("输入"));
+  await page.locator('#watch-trace').click();
+  await page.waitForSelector(".ri-group");
+  assert((await page.locator("#run-inspector-scroll").innerText()).includes("NODE 01"));
+  await page.locator("#run-inspector-expand").click();
+  assert(await page.locator("#flow-drawer").evaluate(element => element.classList.contains("run-inspector-wide")));
+  await page.screenshot({ path: "artifacts/run-inspector.png" });
+  await page.locator("#close-flow-drawer").click();
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");
   await page.locator("#create-from-preset").click();
@@ -1669,13 +1707,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.equal(await page.locator('[data-node="later"] rect').evaluate(element => getComputedStyle(element).animationName), "node-live");
   assert.equal(await page.locator('[data-edge="watch-next"] .edge-line').evaluate(element => getComputedStyle(element).animationName), "edge-live");
   await page.locator('[data-node="later"] rect').click();
-  await page.waitForSelector("#live-node-detail");
-  assert((await page.locator("#live-node-detail").innerText()).includes("第一步"));
+  await page.waitForSelector("#live-run-inspector");
+  await page.locator('[data-run-inspector-tab="io"]').click();
+  assert((await page.locator("#run-inspector-scroll").innerText()).includes("第一步"));
   await page.screenshot({ path: "artifacts/live-workflow.png" });
   liveRecord.status = "done"; liveRecord.summary = "第二步"; liveRecord.state.output = "第二步"; liveRecord.nodes.later = { ...liveRecord.nodes.later, status: "completed", output: { output: "第二步" }, durationMs: 10 }; liveRecord.edges.push({ source: "later", target: "__end__" });
   await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
   await page.waitForSelector('[data-node="later"].completed');
-  await page.waitForFunction(() => document.querySelector("#live-node-detail")?.textContent.includes("第二步"));
+  await page.waitForFunction(() => document.querySelector("#run-inspector-scroll")?.textContent.includes("第二步"));
   await page.locator('[data-flow-tab="checkpoints"]').click();
   await page.waitForSelector("[data-checkpoint]");
   assert.equal(await page.locator("[data-checkpoint]").count(), 2);
