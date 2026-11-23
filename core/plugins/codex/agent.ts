@@ -18,6 +18,7 @@ export default {
       try { $sid = ([Security.Principal.NTAccount]::new($env:COMPUTERNAME, 'CodexSandboxUsers')).Translate([Security.Principal.SecurityIdentifier]) }
       catch [Security.Principal.IdentityNotMappedException] { return }
       $file = ${psQuote(turn.contextFile)}
+      if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return }
       $acl = [IO.File]::GetAccessControl($file)
       $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'Read', 'Allow'))
       [IO.File]::SetAccessControl($file, $acl)
