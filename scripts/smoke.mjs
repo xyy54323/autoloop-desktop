@@ -1709,7 +1709,7 @@ try {
   executedWorkflow.edges = [{ id: "watch-start", source: "__start__", target: "process" }, { id: "watch-next", source: "process", target: "later" }, { id: "watch-end", source: "later", target: "__end__" }];
   const liveRecord = { dispatch: { mode: "agent", agentId: "codex", agentName: "Codex 调度快照" }, id: liveId, workflowId: initialFlow.id, workflow: executedWorkflow, status: "running", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: { input: "测试", output: "第一步" }, activeNodes: ["later"], nodes: { process: { status: "completed", input: { input: "测试" }, output: { output: "第一步" }, durationMs: 5 }, later: { status: "running", input: { output: "第一步" } } }, edges: [{ source: "__start__", target: "process" }, { source: "process", target: "later" }] };
   await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
-  execFileSync("F:/env/agent-autoloop/Scripts/python.exe", ["-c", `import sqlite3,json,sys
+  execFileSync(process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe", ["-c", `import sqlite3,json,sys
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 c=sqlite3.connect(sys.argv[1])
 c.execute('CREATE TABLE checkpoints (thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, parent_checkpoint_id TEXT, type TEXT, checkpoint BLOB, metadata TEXT)')
