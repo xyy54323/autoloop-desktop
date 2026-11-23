@@ -320,11 +320,65 @@ export function statusCard(fields) {
   };
 }
 
+function progressTaskButtons(graph) {
+  const buttons = [];
+  if (graph.taskName) {
+    const resume = graph.paused === true;
+    buttons.push({
+      tag: "button",
+      type: resume ? "primary" : "default",
+      text: plain(resume ? "继续任务" : "暂停任务"),
+      behaviors: [{
+        type: "callback",
+        value: { action: resume ? "resume_task" : "pause_task", ruleName: graph.taskName },
+      }],
+      ...(!resume && {
+        confirm: {
+          title: plain("暂停任务？"),
+          text: plain("当前运行会继续，之后的事件和定时任务将暂停派发。"),
+        },
+      }),
+    });
+  }
+  if (graph.stop) {
+    buttons.push({
+      tag: "button",
+      type: "danger",
+      text: plain("终止本次运行"),
+      behaviors: [{
+        type: "callback",
+        value: {
+          action: "stop_workflow",
+          runId: graph.stop.runId,
+          dispatchId: String(graph.stop.dispatchId),
+          attempt: String(graph.stop.attempt),
+        },
+      }],
+      confirm: {
+        title: plain("终止本次运行？"),
+        text: plain("这次运行将停止，后续节点不会继续执行。"),
+      },
+    });
+  }
+  return buttons;
+}
+
 export function taskProgressCard(graphs, empty = "当前没有运行中的工作流。") {
-  const images = graphs.filter(graph => graph.graphKey).map(graph => graphImage(graph.graphKey));
+  const elements = graphs.flatMap((graph, index) => [
+    ...(index ? [{ tag: "hr" }] : []),
+    ...(graph.taskTitle || graph.taskName || graph.status ? [paragraph([
+      graph.taskTitle || graph.taskName || "工作流任务",
+      `${graph.status || "状态待确认"}${graph.paused ? " · 已暂停" : ""}`,
+    ].join("\n"))] : []),
+    ...(graph.graphKey ? [graphImage(graph.graphKey)] : []),
+    ...(graph.graphNote ? [paragraph(graph.graphNote)] : []),
+    ...(graph.id ? [paragraph(`运行编号 · #${graph.id}`)] : []),
+    ...progressTaskButtons(graph),
+  ]);
   return {
     schema: "2.0",
     config: { enable_forward: false },
-    body: { elements: images.length ? images : [paragraph(graphs.find(graph => graph.graphNote)?.graphNote || empty)] },
+    header: { title: plain("任务进度"), template: "blue" },
+    body: { elements: elements.length ? elements : [paragraph(empty)] },
   };
 }

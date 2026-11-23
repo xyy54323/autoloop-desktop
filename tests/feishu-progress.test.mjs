@@ -278,9 +278,9 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   assert.equal(sent.length, 1);
   await bridge.receiveBotMenu({ ...menu, operator: { operator_id: { open_id: owner } } }, bridge.generation);
   assert.equal(sent[1].id, chat);
-  assert.equal(sent[1].card.header, undefined);
-  assert.deepEqual(sent[1].card.body.elements.map(element => element.tag), ["img", "img"]);
-  assert.deepEqual(sent[1].card.body.elements.map(element => element.img_key), ["img_v3_3", "img_v3_2"]);
+  assert.equal(sent[1].card.header.title.content, "任务进度");
+  assert.deepEqual(sent[1].card.body.elements.filter(element => element.tag === "img").map(element => element.img_key),
+    ["img_v3_3", "img_v3_2"]);
   assert.equal(uploaded.length, 3);
   const oldListAction = {
     operator: { open_id: owner }, context: { open_chat_id: chat, open_message_id: "om_card_2" },
@@ -295,7 +295,8 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   runs.get(2).record = { ...waiting, status: "running", nodes: { ...waiting.nodes, review: { status: "running" } } };
   await bridge.poll();
   assert.equal(sent.length, 2);
-  assert.deepEqual(updated.findLast(item => item.id === "om_card_2").card.body.elements.map(element => element.img_key), ["img_v3_3", "img_v3_4"]);
+  assert.deepEqual(updated.findLast(item => item.id === "om_card_2").card.body.elements
+    .filter(element => element.tag === "img").map(element => element.img_key), ["img_v3_3", "img_v3_4"]);
   assert.equal(uploaded.length, 4, "reuse each upload between the live view and the task card");
 
   runs.get(1).record = { ...completed, summary: "**已修复**" };
@@ -306,7 +307,8 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   assert.match(final.elements[0].text.content, /任务编号 · #1/);
   assert.equal(final.elements.find(element => element.tag === "markdown").content, "**已修复**");
   assert.ok(bridge.settings.deliveries[0].doneAt);
-  assert.deepEqual(updated.findLast(item => item.id === "om_card_2").card.body.elements.map(element => element.img_key), ["img_v3_4"]);
+  assert.deepEqual(updated.findLast(item => item.id === "om_card_2").card.body.elements
+    .filter(element => element.tag === "img").map(element => element.img_key), ["img_v3_4"]);
 
   // A card outside Feishu's update window gets a replacement when its state changes.
   bridge.settings.deliveries[1].cardSentAt = Date.now() - 15 * day;
@@ -327,8 +329,105 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   runs.set(3, { id: "desktop", record: executing, native: "running" });
   await bridge.poll();
   assert.equal(updated.at(-1).id, "om_card_4");
-  assert.deepEqual(updated.at(-1).card.body.elements.map(element => element.tag), ["img"]);
+  const desktopImages = updated.at(-1).card.body.elements.filter(element => element.tag === "img").map(element => element.img_key);
+  assert.equal(desktopImages.length, 1);
+  assert.match(desktopImages[0], /^img_v3_\d+$/);
   assert.equal(sent.length, 4);
+});
+
+test("task progress card pauses and resumes a task and stops its current run", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-progress-controls-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const owner = "ou_owner", chat = "oc_chat", appId = "cli_controls";
+  const state = {
+    cards: [],
+    lines: [{ id: "飞书 · 控制", name: "飞书 · 控制", paused: null }],
+    runs: [{ id: 12, rule: "飞书 · 控制", state: "claimed", attempts: 2, stopping: false }],
+  };
+  const record = { ...executing, id: "run_12", autoloopRun: 12, workflow: { name: "基础开发" } };
+  const sent = [], updated = [], actions = [], stops = [];
+  const transport = {
+    async sendCard(id, card) {
+      assert.equal(id, chat);
+      sent.push(card);
+      return { message_id: "om_progress_controls" };
+    },
+    async updateCard(id, card) { updated.push({ id, card }); },
+    async uploadImage() { return "img_controls"; },
+  };
+  const desk = {
+    home,
+    async request(route) {
+      if (route === "/v1/state") return structuredClone(state);
+      throw new Error(`Unexpected request ${route}`);
+    },
+    async taskAction(input) {
+      actions.push(input);
+      state.lines[0].paused = input.action === "pause"
+        ? { by: owner, reason: "飞书暂停", since: new Date().toISOString(), until: null, skipped: null }
+        : null;
+    },
+    async stop(input) { stops.push(input); },
+    platform: {
+      async snapshot() {
+        return { runs: [{
+          id: record.id, autoloopRun: 12, originAutoloopRun: 12, name: "基础开发",
+          state: record.status, hasWorkflow: true, test: false,
+        }] };
+      },
+      async runRecord() { return record; },
+    },
+  };
+  const bridge = new FeishuConnection({ desk, renderGraph: async graph => Buffer.from(workflowGraphSvg(graph).svg) });
+  await bridge.loaded;
+  bridge.transport = transport;
+  bridge.phase = "connected";
+  bridge.pollSoon = () => {};
+  await bridge.save({
+    ...bridge.settings, owner, chat, appId,
+    deliveries: [{ id: "om_request", at: Date.now(), task: "核对驱动切换", cardRunId: record.id,
+      workspace: { ruleName: "飞书 · 控制" }, workflow: { name: "基础开发" } }],
+  });
+  await bridge.openProgressView({ menuEventId: "menu_controls" });
+  const button = (card, label) => card.body.elements.find(element =>
+    element.tag === "button" && element.text?.content === label);
+  const tap = (value, overrides = {}) => ({
+    app_id: appId,
+    operator: { open_id: owner },
+    context: { open_chat_id: chat, open_message_id: "om_progress_controls" },
+    action: { tag: "button", value },
+    ...overrides,
+  });
+
+  let current = await bridge.settings.progressView;
+  assert.equal(current.id, "om_progress_controls");
+  assert.equal(current.graphs[0].taskName, "飞书 · 控制");
+  assert.equal(current.graphs[0].paused, false);
+  assert.deepEqual(current.graphs[0].stop, { runId: record.id, dispatchId: 12, attempt: 2 });
+  let currentCard = sent.at(-1);
+  const pause = button(currentCard, "暂停任务");
+  assert(pause);
+  assert(button(currentCard, "终止本次运行"));
+
+  assert.equal((await bridge.cardAction(tap(pause.behaviors[0].value), bridge.generation)).toast.type, "success");
+  assert.deepEqual(actions, [{ name: "飞书 · 控制", action: "pause" }]);
+  assert.equal(state.lines[0].paused.reason, "飞书暂停");
+
+  await bridge.syncProgressView(transport, (await desk.platform.snapshot()).runs, state);
+  current = bridge.settings.progressView;
+  currentCard = updated.at(-1).card;
+  const resume = button(currentCard, "继续任务");
+  assert(resume);
+  assert.equal((await bridge.cardAction(tap(resume.behaviors[0].value), bridge.generation)).toast.type, "success");
+  assert.deepEqual(actions.at(-1), { name: "飞书 · 控制", action: "resume" });
+  assert.equal(state.lines[0].paused, null);
+
+  const stop = button(currentCard, "终止本次运行");
+  assert.equal((await bridge.cardAction(tap(stop.behaviors[0].value), bridge.generation)).toast.type, "success");
+  assert.deepEqual(stops, [{ id: 12 }]);
+  assert.equal((await bridge.cardAction(tap(pause.behaviors[0].value, {
+    context: { open_chat_id: "oc_other", open_message_id: "om_progress_controls" },
+  }), bridge.generation)).toast.type, "error");
 });
 
 test("Feishu continuation recognizes task numbers and keeps attachments on the selected task", async t => {
