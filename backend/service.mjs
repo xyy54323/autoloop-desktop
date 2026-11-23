@@ -370,8 +370,8 @@ export class DeskService {
     return this.taskFollowups.enqueue({ id: hash(`desktop:${requestId}`).slice(0, 40), taskId, text });
   }
 
-  retryWorkflow({ id }) {
-    return this.taskFollowups.enqueueRetry({ runId: id });
+  retryWorkflow({ id, checkpointId, latest }) {
+    return this.taskFollowups.enqueueRetry({ runId: id, checkpointId, latest });
   }
 
   createFeishuSourceKey() {

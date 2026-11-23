@@ -1098,24 +1098,26 @@ try {
   });
   await page.locator("#run-inspector-scroll").hover();
   await page.mouse.wheel(0, 900);
+  await page.waitForTimeout(120);
   const inspectorLayout = await page.evaluate(() => {
     const scroll = document.querySelector("#run-inspector-scroll");
     const content = document.querySelector("#run-inspector-content");
-    const footer = document.querySelector(".ri-footer");
-    const drawer = document.querySelector("#flow-drawer");
-    const footerBox = footer.getBoundingClientRect();
-    const drawerBox = drawer.getBoundingClientRect();
     return {
       contentDisplay: getComputedStyle(content).display,
       contentOverflow: getComputedStyle(content).overflow,
+      scrollHeight: scroll.scrollHeight,
+      clientHeight: scroll.clientHeight,
       scrollTop: scroll.scrollTop,
-      footerInsideDrawer: footerBox.top >= drawerBox.top && footerBox.bottom <= drawerBox.bottom + 1,
+      hasFooterControls: Boolean(document.querySelector("#run-inspector-copy, #run-inspector-expand, #run-inspector-follow, .ri-footer")),
+      scrollbarGutter: getComputedStyle(scroll).scrollbarGutter,
     };
   });
   assert.equal(inspectorLayout.contentDisplay, "flex");
   assert.equal(inspectorLayout.contentOverflow, "hidden");
+  assert(inspectorLayout.scrollHeight > inspectorLayout.clientHeight);
   assert(inspectorLayout.scrollTop > 0, "run inspector should scroll with the mouse wheel");
-  assert(inspectorLayout.footerInsideDrawer, "run inspector footer should remain visible");
+  assert.equal(inspectorLayout.hasFooterControls, false, "run inspector should not show copy, expand, or follow controls");
+  assert.equal(inspectorLayout.scrollbarGutter, "stable", "run inspector should reserve space for its scrollbar");
   await page.locator('[data-scroll-probe="true"]').evaluate(element => element.remove());
   await page.locator("#run-inspector-scroll").evaluate(scroll => { scroll.scrollTop = 0; });
   await page.locator("#run-inspector-scroll .ri-tool summary").first().click();
@@ -1126,8 +1128,6 @@ try {
   await page.locator('#watch-trace').click();
   await page.waitForSelector(".ri-group");
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("NODE 01"));
-  await page.locator("#run-inspector-expand").click();
-  assert(await page.locator("#flow-drawer").evaluate(element => element.classList.contains("run-inspector-wide")));
   await page.screenshot({ path: "artifacts/run-inspector.png" });
   await page.locator("#close-flow-drawer").click();
   await page.locator("#back-workflows").click();

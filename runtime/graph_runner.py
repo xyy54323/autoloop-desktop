@@ -21,10 +21,14 @@ def import_checkpoint(database, retry, build_graph, context, config):
         with closing(sqlite3.connect(source, timeout=5, uri=True)) as original:
             with closing(sqlite3.connect(temporary, check_same_thread=False)) as copy:
                 original.backup(copy)
+                if retry.get("trimLatest"):
+                    copy.execute("DELETE FROM writes WHERE thread_id=? AND checkpoint_id>=?", (retry["thread"], retry["id"]))
+                    copy.execute("DELETE FROM checkpoints WHERE thread_id=? AND checkpoint_id>?", (retry["thread"], retry["id"]))
+                    copy.commit()
                 graph = build_graph(context, SqliteSaver(copy))
                 saved = graph.get_state(config)
                 if saved.config["configurable"].get("checkpoint_id") != retry["id"] or not set(retry["nodes"]).issubset(saved.next):
-                    raise ValueError("检查点已变化，无法从失败步骤重试。")
+                    raise ValueError("检查点已变化，无法继续运行。")
         temporary.replace(database)
     finally:
         temporary.unlink(missing_ok=True)

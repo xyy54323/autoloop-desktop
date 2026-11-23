@@ -14,6 +14,12 @@ export function retryCheckpoint(run) {
   return workflowRunId.test(thread || "") ? { id: run.checkpointId, thread, nodes: nodes.map(node => node.id) } : null;
 }
 
+export function checkpointResume(run, checkpointId) {
+  if (!run || run.testId || !taskNumber(taskOf(run)) || !workflowRunId.test(checkpointId || "")) return null;
+  const thread = run.checkpointThread || run.id;
+  return workflowRunId.test(thread || "") ? { id: checkpointId, thread, nodes: [], trimLatest: true } : null;
+}
+
 export function workflowFailure(run, canRetry = false) {
   if (run?.status !== "failed") return undefined;
   const failed = Object.entries(run.nodes || {}).filter(([id, state]) => state.status === "failed" && workflowNodeAtPath(run.workflow, id));

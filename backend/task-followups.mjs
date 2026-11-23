@@ -112,27 +112,32 @@ export class TaskFollowups {
     return Boolean((await stat(file).catch(() => null))?.isFile());
   }
 
-  enqueueRetry({ runId, replyTo }) {
+  enqueueRetry({ runId, checkpointId, latest = false, replyTo }) {
     return this.queue(async () => {
       if (!workflowRunId.test(runId || "")) throw new Error("运行编号无效");
-      const id = createHash("sha256").update(`retry:${runId}`).digest("hex").slice(0, 40);
+      if (checkpointId !== undefined && !workflowRunId.test(checkpointId || "")) throw new Error("检查点编号无效");
+      if (typeof latest !== "boolean") throw new Error("续跑版本选项无效");
+      const id = createHash("sha256").update(`retry:${runId}:${checkpointId || ""}`).digest("hex").slice(0, 40);
       const existing = await this.read(id).catch(error => {
         if (error.code !== "ENOENT") throw error;
         return null;
       });
       if (existing) return { duplicate: true };
       const { runs } = await this.desk.platform.snapshot({ all: true });
-      const failed = runs.find(run => run.id === runId && run.state === "failed" && !run.test && run.hasWorkflow);
-      const taskId = taskOf(failed);
-      if (!failed || runs.find(run => taskOf(run) === taskId)?.id !== runId)
+      const source = runs.find(run => run.id === runId && !run.test && run.hasWorkflow &&
+        (checkpointId !== undefined ? ["done", "failed"].includes(run.state) : run.state === "failed"));
+      const taskId = taskOf(source);
+      if (!source || runs.find(run => taskOf(run) === taskId)?.id !== runId)
         return { error: "这条失败记录已过期，请查看最新运行结果。" };
       const record = await this.desk.platform.runRecord(runId);
-      if (!await this.canRetry(record)) return { error: "没有可用的失败步骤检查点，请在 Autoloop 查看运行记录。" };
+      if (checkpointId === undefined && !await this.canRetry(record))
+        return { error: "没有可用的失败步骤检查点，请在 Autoloop 查看运行记录。" };
       const draft = await this.describe(taskId, runs);
       await mkdir(this.root, { recursive: true });
       this.lastQueuedAt = Math.max(Date.now(), this.lastQueuedAt + 1);
       await this.save({ id, taskId, text: "重试失败步骤", ...draft,
-        retryOf: runId, retryCheckpointId: record.checkpointId, replyTo, at: this.lastQueuedAt });
+        retryOf: runId, retryCheckpointId: checkpointId || record.checkpointId,
+        ...(checkpointId !== undefined && { retryLatest: latest }), replyTo, at: this.lastQueuedAt });
       return { queued: true };
     });
   }

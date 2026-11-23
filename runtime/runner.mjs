@@ -15,7 +15,7 @@ import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { workflowFollowup, workspaceIdentity } from "./task-followup.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { taskOf } from "../shared/task-identity.mjs";
-import { retryCheckpoint } from "../shared/workflow-retry.mjs";
+import { checkpointResume, retryCheckpoint } from "../shared/workflow-retry.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -80,19 +80,30 @@ export async function runFlow(options, hooks = {}) {
         run.retryOf = followup.retryOf;
         const previousDir = path.join(options.home, "desk", "runs", followup.retryOf);
         const previous = JSON.parse(await readFile(path.join(previousDir, "run.json"), "utf8"));
-        const checkpoint = retryCheckpoint(previous);
+        const checkpoint = followup.retryLatest
+          ? checkpointResume(previous, followup.retryCheckpointId)
+          : retryCheckpoint(previous);
         if (previous.id !== followup.retryOf || checkpoint?.id !== followup.retryCheckpointId ||
             taskOf(previous) !== followup.taskId || await workspaceIdentity(previous.cwd) !== followup.workspaceId)
           throw new Error("原失败运行或检查点已变化。");
+        const latest = followup.retryLatest
+          ? settings.workflows.find(entry => entry.id === previous.workflowId && isWorkflowEnabled(entry))
+          : null;
+        if (followup.retryLatest && !latest?.published) throw new Error("工作流不存在或未启用，无法从检查点继续。");
+        const workflow = latest?.published || previous.workflow;
         await cp(path.join(previousDir, "agent-cache"), path.join(directory, "agent-cache"), { recursive: true })
           .catch(error => { if (error.code !== "ENOENT") throw error; });
+        const resumed = new Set(previous.next || []);
         const priorNodes = Object.entries(previous.nodes || {});
         const nodes = Object.fromEntries(priorNodes.map(([id, node]) =>
-          [id, node.status === "failed" ? { status: "pending" } : node]));
+          [id, node.status === "failed" || [...resumed].some(next => id === next || id.startsWith(`${next}/`))
+            ? { status: "pending" } : node]));
         Object.assign(run, {
           retryCheckpoint: checkpoint, checkpointThread: checkpoint.thread,
           checkpointId: checkpoint.id, next: previous.next,
-          workflow: previous.workflow, source: previous.source, agents: previous.agents,
+          workflow, source: latest ? generateWorkflowCode(workflow) : previous.source,
+          agents: latest ? settings.agents : previous.agents,
+          ...(followup.retryLatest && { resumedWithLatest: true }),
           filterAgentContext: previous.filterAgentContext, input: previous.input, initialState: previous.initialState,
           state: previous.state, nodes, edges: previous.edges, dispatch: previous.dispatch,
         });

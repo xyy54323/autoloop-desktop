@@ -721,6 +721,66 @@ return {"output": state["output"] + "，重试成功"}` },
   assert((await desk.platform.checkpoints({ id: retry.id })).checkpoints.some(item => item.id === failed.checkpointId));
 });
 
+test("checkpoint resume can use the latest workflow without repeating completed nodes", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const previousRun = process.env.AGENT_AUTOLOOP_RUN;
+  t.after(() => {
+    if (previousRun === undefined) delete process.env.AGENT_AUTOLOOP_RUN;
+    else process.env.AGENT_AUTOLOOP_RUN = previousRun;
+  });
+  const count = file => `from pathlib import Path
+counter = Path("${file}")
+counter.write_text((counter.read_text() if counter.exists() else "") + "x")`;
+  f.workflow.nodes[0].code = `${count("resume-prepared.txt")}
+return {"output": "第一阶段"}`;
+  f.workflow.nodes.push({
+    id: "finish",
+    name: "完成阶段",
+    type: "python",
+    code: `${count("resume-finish-old.txt")}
+return {"output": "旧版完成"}`,
+  });
+  f.workflow.edges = [
+    { id: "start", source: "__start__", target: "process" },
+    { id: "next", source: "process", target: "finish" },
+    { id: "end", source: "finish", target: "__end__" },
+  ];
+  await f.save();
+  const desk = new DeskService({ home: f.home, root: core, node: process.execPath });
+  process.env.AGENT_AUTOLOOP_RUN = "172";
+  const first = await f.invoke({ session: "checkpoint-source" });
+  assert.equal(first.text, "旧版完成", first.error);
+  const source = await desk.platform.runRecord("checkpoint-source");
+  const beforeFinish = (await desk.workflowCheckpoints({ id: source.id })).checkpoints
+    .find(item => item.next.includes("finish"));
+  assert(beforeFinish, "the workflow should expose the checkpoint before the final node");
+
+  f.workflow.nodes.at(-1).code = `${count("resume-finish-new.txt")}
+return {"output": "新版完成"}`;
+  await f.save();
+  assert.deepEqual(await desk.taskFollowups.enqueueRetry({
+    runId: source.id, checkpointId: beforeFinish.id, latest: true,
+  }), { queued: true });
+  const [request] = await readdir(path.join(f.home, "desk", "task-followups"));
+  const entry = await desk.taskFollowups.read(request.slice(0, -5));
+  assert.equal(entry.retryLatest, true);
+  const context = path.join(f.home, "checkpoint-resume-context.json");
+  await writeFile(context, JSON.stringify({
+    events: [{ source: followupSource, type: followupType(entry.workspaceId), subject: entry.id, detail: entry.id }],
+  }));
+  process.env.AGENT_AUTOLOOP_RUN = "173";
+  const result = await f.invoke({ session: "checkpoint-latest", context });
+  const resumed = await desk.platform.runRecord("checkpoint-latest");
+  assert.equal(result.text, "新版完成", resumed.error || result.error);
+  assert.equal(resumed.retryOf, source.id);
+  assert.equal(resumed.resumedWithLatest, true);
+  assert.match(resumed.workflow.nodes.at(-1).code, /新版完成/);
+  assert.equal(await readFile(path.join(f.home, "resume-prepared.txt"), "utf8"), "x");
+  assert.equal(await readFile(path.join(f.home, "resume-finish-old.txt"), "utf8"), "x");
+  assert.equal(await readFile(path.join(f.home, "resume-finish-new.txt"), "utf8"), "x");
+  assert.equal((await desk.platform.runRecord(source.id)).status, "done");
+});
+
 test("checkpoint lookup before graph startup creates no database and executes no workflow code", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const directory = path.join(f.home, "desk/runs/queued");
