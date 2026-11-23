@@ -1505,8 +1505,16 @@ try {
   const sidebarDeleteId = (await page.evaluate(() => window.desk.call("getPlatform"))).workflows.find(flow => flow.draft.name === sidebarDeleteName).id;
   await page.locator(`[data-flow="${initialFlow.id}"]`).click();
   await page.waitForSelector(`[data-flow="${initialFlow.id}"].selected`);
-  await page.locator(`[data-flow-menu="${sidebarDeleteId}"]`).click();
-  await page.locator('[data-menu-action="delete"]').click();
+  const deleteMenuItem = page.locator('[data-menu-action="delete"]');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await page.locator(`[data-flow-menu="${sidebarDeleteId}"]`).click();
+    try {
+      await deleteMenuItem.click({ timeout: 4000 });
+      break;
+    } catch (error) {
+      if (attempt === 2) throw error;
+    }
+  }
   await page.locator("[data-confirm-cancel]").click();
   assert(await page.locator(`[data-flow="${sidebarDeleteId}"]`).isVisible());
   await page.locator(`[data-flow-menu="${sidebarDeleteId}"]`).click();

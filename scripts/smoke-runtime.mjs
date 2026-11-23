@@ -360,7 +360,15 @@ return {"output": Path.cwd().name + "｜" + state["events"][0]["detail"], "image
   const newPath = path.join(home, "新工作区 目录");
   await mkdir(newPath);
   await writeFile(routerFixture, `
-const prompt = process.argv.at(-1);
+const inputArg = process.argv.at(-1);
+const prompt = inputArg === "-"
+  ? await new Promise(resolve => {
+    let input = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", chunk => { input += chunk; });
+    process.stdin.on("end", () => resolve(input));
+  })
+  : inputArg;
 const toolResults = prompt.split("\\n").find(line => line.startsWith("已返回的工具结果："));
 if (toolResults) {
   const results = JSON.parse(toolResults.slice("已返回的工具结果：".length));
