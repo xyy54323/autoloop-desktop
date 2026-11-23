@@ -142,7 +142,9 @@ test("desktop progress keeps the same card across restart and completion", async
   assert.match(updated[0].card.elements[0].text.content, /任务编号 · #15\n运行编号 · #15/);
   assert(updated[0].card.elements.some(element => element.name === "task_followup_form"));
   assert.equal(bridge.settings.taskCards.om_live_result, 15);
-  assert.deepEqual(bridge.settings.runResults, { cursor: 15, pending: [] });
+  assert.equal(bridge.settings.runResults.cursor, 15);
+  assert.deepEqual(bridge.settings.runResults.pending, []);
+  assert.equal(bridge.settings.runResults.delivered["15"] > 0, true);
 });
 
 test("desktop completion retries with the same identity and is delivered once after a restart", async t => {
@@ -176,23 +178,152 @@ test("desktop completion retries with the same identity and is delivered once af
   let bridge = await connect();
   await bridge.save({ ...bridge.settings, appId: "cli_test", owner: "ou_bound", chat: "oc_bound" });
   await bridge.poll();
-  assert.deepEqual(bridge.settings.runResults, { cursor: 1, pending: [] });
+  assert.equal(bridge.settings.runResults.cursor, 1);
+  assert.deepEqual(bridge.settings.runResults.pending, []);
+  assert.equal(bridge.settings.runResults.delivered["1"] > 0, true);
   assert.equal(attempts.length, 0, "first connection does not send historical results");
 
   const summary = "**多云** " + "晴".repeat(4300) + "。正文末尾";
   state.runs.unshift(task(2, "done", { summary }));
   await bridge.poll();
-  assert.deepEqual(bridge.settings.runResults, { cursor: 2, pending: [2] });
+  assert.equal(bridge.settings.runResults.cursor, 2);
+  assert.deepEqual(bridge.settings.runResults.pending, [2]);
+  assert.equal(bridge.settings.runResults.delivered["1"] > 0, true);
   bridge = await connect();
   await bridge.poll();
   assert.equal(attempts.length, 2);
   assert.equal(attempts[0], attempts[1]);
-  assert.deepEqual(bridge.settings.runResults, { cursor: 2, pending: [] });
+  assert.equal(bridge.settings.runResults.cursor, 2);
+  assert.deepEqual(bridge.settings.runResults.pending, []);
+  assert.equal(bridge.settings.runResults.delivered["2"] > 0, true);
   bridge = await connect();
   await bridge.poll();
   assert.equal(receipts.length, 1);
   assert.equal(receipts[0].body.elements.find(element => element.tag === "markdown").content, summary);
   assert.match(receipts[0].body.elements[0].text.content, /运行编号 · #2/);
+});
+
+test("a failed run missed while Feishu was offline is delivered once after rebinding", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-result-reconcile-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const finished = new Date().toISOString();
+  const previousSuccess = task(14, "done", {
+    summary: "此前已完成。", finished_at: finished,
+  });
+  const failed = task(15, "failed", {
+    summary: "工作流执行失败，等待手动重试。", finished_at: finished,
+  });
+  const state = { cards: [], runs: [failed, previousSuccess] };
+  const flow = {
+    id: "flow_15", state: "failed", name: "文献研究", hasWorkflow: true,
+    autoloopRun: 15, originAutoloopRun: 15, taskId: 15,
+  };
+  const record = {
+    id: flow.id, status: "failed", autoloopRun: 15, taskId: 15,
+    workflow: { name: flow.name, nodes: [] }, nodes: {},
+    error: "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 27th, 2026 5:00 PM.",
+  };
+  const sent = [];
+  const transport = {
+    async sendCard(_chat, card) { sent.push(card); return { message_id: "om_recovered" }; },
+  };
+  const desk = {
+    home,
+    taskFollowups: { async canRetry() { return false; } },
+    async request() { return state; },
+    async configuration() { return { rules: { rules: [{ name: "天气", to: "weather" }], agents: {} } }; },
+    platform: {
+      async snapshot() { return { runs: [flow] }; },
+      async runRecord() { return record; },
+    },
+  };
+  const connect = async () => {
+    const bridge = new FeishuConnection({ desk });
+    await bridge.loaded;
+    Object.assign(bridge, { phase: "connected", transport });
+    return bridge;
+  };
+  let bridge = await connect();
+  await bridge.save({ ...bridge.settings, appId: "cli_test", owner: "ou_bound", chat: "oc_bound" });
+  await bridge.poll();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].header.title.content, "失败");
+  assert.match(JSON.stringify(sent[0]), /模型额度已用完/);
+  assert.match(JSON.stringify(sent[0]), /usage limit/i);
+  assert.equal(bridge.settings.runResults.delivered["14"] > 0, true);
+  assert.equal(bridge.settings.runResults.delivered["15"] > 0, true);
+
+  bridge = await connect();
+  await bridge.poll();
+  assert.equal(sent.length, 1, "the recovered result is not sent twice");
+});
+
+test("already reported and Feishu-originated failures are not re-sent", async () => {
+  const finished = new Date().toISOString();
+  const state = { runs: [
+    task(16, "failed", { finished_at: finished }),
+    task(17, "failed", { finished_at: finished, events: [{ source: feishuSource, type: "message.received" }] }),
+  ] };
+  const desk = {
+    async request() { return state; },
+    async configuration() { return { rules: { rules: [{ name: "天气", to: "weather" }], agents: {} } }; },
+    platform: { async snapshot() { return { runs: [] }; } },
+  };
+  const scan = await scanDesktopResults({
+    desk, state, previous: { cursor: 20, pending: [], delivered: { 16: Date.now() } },
+  });
+  assert.deepEqual(scan.ready, []);
+  assert.deepEqual(scan.pending, []);
+  assert.equal(scan.delivered["17"] > 0, true);
+});
+
+test("migrating an old result cursor records old successes while recovering recent failures", async () => {
+  const finished = new Date().toISOString();
+  const state = { runs: [
+    task(18, "failed", { finished_at: finished }),
+    task(17, "done", { finished_at: finished }),
+  ] };
+  const desk = {
+    async request() { return state; },
+    async configuration() { return { rules: { rules: [{ name: "天气", to: "weather" }], agents: {} } }; },
+    platform: { async snapshot() { return { runs: [] }; } },
+  };
+  const scan = await scanDesktopResults({
+    desk, state, previous: { cursor: 18, pending: [] },
+  });
+  assert.deepEqual(scan.pending, [18]);
+  assert.deepEqual(scan.ready.map(run => run.id), [18]);
+  assert.equal(scan.delivered["17"] > 0, true);
+  assert.equal(scan.delivered["18"], undefined);
+});
+
+test("an orphaned approval continuation still reports its terminal failure", async () => {
+  const finished = new Date().toISOString();
+  const state = { runs: [task(15, "done", { finished_at: finished })] };
+  const flow = {
+    id: "flow_15", state: "failed", name: "文献研究", hasWorkflow: true,
+    autoloopRun: 15, originAutoloopRun: 14, taskId: 14,
+  };
+  const record = {
+    id: flow.id, status: "failed", autoloopRun: 15, taskId: 14,
+    workflow: { name: flow.name, nodes: [] }, nodes: {},
+    error: "Agent 执行超时",
+  };
+  const desk = {
+    async request() { return state; },
+    async configuration() { return { rules: { rules: [{ name: "天气", to: "weather" }], agents: {} } }; },
+    platform: {
+      async snapshot() { return { runs: [flow] }; },
+      async runRecord() { return record; },
+    },
+  };
+  const scan = await scanDesktopResults({
+    desk, state, previous: { cursor: 15, pending: [] },
+  });
+  assert.deepEqual(scan.pending, [15]);
+  assert.equal(scan.ready.length, 1);
+  assert.equal(scan.ready[0].id, 15);
+  assert.equal(scan.ready[0].record.error, "Agent 执行超时");
 });
 
 for (const origin of ["Feishu", "desktop", "desktop Markdown"]) {

@@ -5,6 +5,13 @@ import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 
 const terminal = new Set(["done", "nothing", "failed", "cancelled"]);
 const active = new Set(["routing", "running", "waiting"]);
+const reconcileWindow = 24 * 60 * 60 * 1000;
+
+function recentRun(run, now) {
+  const stamp = Date.parse(run.finished_at || run.finishedAt || run.updated_at || run.updatedAt ||
+    run.created_at || run.createdAt || "");
+  return Number.isFinite(stamp) && now >= stamp && now - stamp <= reconcileWindow;
+}
 
 export function taskRunResult(run, flow) {
   if (!terminal.has(run?.state)) return null;
@@ -36,6 +43,7 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
   const byId = new Map((state.runs || []).map(run => [run.id, run]));
   const cursor = Math.max(0, ...byId.keys());
   const pending = new Set(previous?.pending || []);
+  const delivered = { ...(previous?.delivered || {}) };
   const live = [];
   const ready = [];
 
@@ -49,18 +57,41 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     for (const run of byId.values()) if (!terminal.has(run.state)) pending.add(run.id);
   }
 
-  if (previous && !pending.size) return { cursor: Math.max(cursor, previous.cursor), pending: [], live, ready };
-  const workflows = flows ?? (await desk.platform.snapshot({ all: true, state })).runs;
-  const byRun = new Map();
-  for (const flow of workflows) {
-    const origin = flow.originAutoloopRun ?? flow.autoloopRun;
-    if (!origin) continue;
-    byRun.set(origin, flow);
-    if (flow.autoloopRun) byRun.set(flow.autoloopRun, flow);
-    if (!previous && !terminal.has(flow.state)) pending.add(origin);
+  const now = Date.now();
+  const firstBaseline = !previous || !Object.hasOwn(previous, "delivered");
+  // Establish a notification baseline on first use or migration, then reconcile only recent failures below.
+  if (firstBaseline) {
+    for (const run of byId.values()) {
+      if (terminal.has(run.state)) delivered[String(run.id)] = now;
+    }
+  }
+  const recentTerminal = [...byId.values()]
+    .filter(run => terminal.has(run.state) && !pending.has(run.id) && recentRun(run, now));
+  let byRun = new Map();
+  if (pending.size || recentTerminal.length) {
+    const workflows = flows ?? (await desk.platform.snapshot({ all: true, state })).runs;
+    for (const flow of workflows) {
+      const origin = flow.originAutoloopRun ?? flow.autoloopRun;
+      if (!origin) continue;
+      byRun.set(origin, flow);
+      if (flow.autoloopRun) byRun.set(flow.autoloopRun, flow);
+      if (firstBaseline && !terminal.has(flow.state)) pending.add(origin);
+    }
+  }
+  // Runs that ended while Feishu was offline or after the bot was rebound never entered pending.
+  const missed = recentTerminal
+    .filter(run => firstBaseline
+      ? run.state === "failed" || byRun.get(run.id)?.state === "failed"
+      : !delivered[String(run.id)])
+    .sort((left, right) => right.id - left.id)
+    .slice(0, firstBaseline ? 3 : 10);
+  for (const run of missed) {
+    pending.add(run.id);
+    delete delivered[String(run.id)];
   }
 
-  if (!pending.size) return { cursor, pending: [], live, ready };
+  if (!pending.size) return { cursor: Math.max(cursor, previous?.cursor || 0), pending: [], live, ready, delivered };
+
   const { rules } = await desk.configuration();
   const byRule = new Map(rules.rules.map(rule => [rule.name, rule]));
   const directoryKey = cwd => process.platform === "win32" ? path.normalize(cwd).toLowerCase() : path.normalize(cwd);
@@ -72,16 +103,21 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     return byId.get(id);
   }
 
-  for (const id of pending) {
+  const handledOrigins = new Set();
+  for (const id of [...pending].sort((left, right) => left - right)) {
     const flow = byRun.get(id);
     // Approval resumes can get a new scheduler number. Their result belongs to the original run.
-    if (flow?.originAutoloopRun && flow.originAutoloopRun !== id) {
+    if (flow?.originAutoloopRun && flow.originAutoloopRun !== id &&
+        (pending.has(flow.originAutoloopRun) || handledOrigins.has(flow.originAutoloopRun))) {
       pending.delete(id);
+      delivered[String(id)] = now;
       continue;
     }
+    handledOrigins.add(id);
     const original = await getRun(id);
     if (!original) {
       pending.delete(id);
+      delivered[String(id)] = now;
       continue;
     }
     const rule = byRule.get(original.rule);
@@ -91,6 +127,7 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     const testEvent = events.some(event => event.source === "local" && event.subject?.startsWith("test:") && event.summary === "本机测试事件");
     if (!original.rule || fromFeishu || testEvent || (agent?.use === "desk-flow" && agent.command?.includes("--test-id"))) {
       pending.delete(id);
+      delivered[String(id)] = now;
       continue;
     }
     const current = flow?.autoloopRun && flow.autoloopRun !== id ? await getRun(flow.autoloopRun) : original;
@@ -100,11 +137,13 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     if (flow && !record) continue;
     if (record?.testId || record?.events?.some(event => event.source === feishuSource && event.type !== "run.manual")) {
       pending.delete(id);
+      delivered[String(id)] = now;
       continue;
     }
     // A queued or failed resume may not yet have updated the saved workflow's scheduler number.
     if (!flow && agent?.use === "desk-flow" && events.some(event => event.type === "card.answered")) {
       pending.delete(id);
+      delivered[String(id)] = now;
       continue;
     }
     const followup = events.find(event => event.source === followupSource && followupId.test(event.subject || ""));
@@ -118,5 +157,7 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     if (result) ready.push({ ...run, ...result });
     else live.push(run);
   }
-  return { cursor: Math.max(cursor, previous?.cursor || 0), pending: [...pending].sort((a, b) => a - b), live, ready };
+  return {
+    cursor: Math.max(cursor, previous?.cursor || 0), pending: [...pending].sort((a, b) => a - b), live, ready, delivered,
+  };
 }

@@ -13,6 +13,7 @@ import { recognizeFeishuImages } from "./feishu-vision.mjs";
 import { isFeishuMessageId, sameApproval, syncFeishuApprovals } from "./feishu-approvals.mjs";
 import { routerTools, toolEnabled } from "../shared/tools.mjs";
 import { approvalCommentLimit } from "../shared/approval-card.mjs";
+import { agentFailureText } from "../shared/agent-failure.mjs";
 import { progressCommand } from "./tool-progress.mjs";
 import { renderWorkflowGraph, workflowProgressGraph } from "./workflow-progress-graph.mjs";
 import { scanDesktopResults, taskRunResult } from "./feishu-run-results.mjs";
@@ -946,7 +947,7 @@ export class FeishuConnection {
     const conversation = this.settings.conversation || [];
     this.planning = true;
     void this.prepareMessage(item, conversation, this.transport)
-      .catch(() => ({ response: "调度 Agent 暂时无法回复，请稍后重试或查看本机 Agent 设置。" }))
+      .catch(error => ({ response: agentFailureText(error?.message, "调度 Agent 调用失败") }))
       .then(plan => this.queue(async () => {
         if (generation !== this.generation) return;
         const deliveries = structuredClone(this.settings.deliveries);
@@ -979,7 +980,16 @@ export class FeishuConnection {
           ...conversation, { role: "user", messageId: item.id, text: item.text }, { role: "assistant", text: response },
         ].slice(-12), ...(Object.hasOwn(plan, "windowChoices") && { windowChoices: plan.windowChoices }) });
       }))
-      .catch(() => { this.problem = "飞书对话暂时无法处理，稍后重试。"; })
+      .catch(error => this.queue(async () => {
+        this.problem = "飞书对话暂时无法处理，稍后重试。";
+        const deliveries = structuredClone(this.settings.deliveries);
+        const current = deliveries.find(message => message.id === item.id);
+        if (!current || current.planned || current.doneAt) return;
+        current.planned = true;
+        current.plannedAt = Date.now();
+        current.response = agentFailureText(error?.message, "飞书对话处理失败");
+        await this.save({ ...this.settings, deliveries });
+      }))
       .finally(() => {
         this.planning = false;
         if (this.settings.deliveries.some(message => message.id === item.id && message.planned)) this.pollSoon();
@@ -1346,11 +1356,19 @@ export class FeishuConnection {
     if (transport !== this.transport) return;
     try {
       const previous = this.settings.runResults;
-      const { cursor, pending, live, ready } = await scanDesktopResults({ desk: this.desk, state: ownerState, previous, flows });
+      const { cursor, pending, live, ready, delivered: skipped = {} } =
+        await scanDesktopResults({ desk: this.desk, state: ownerState, previous, flows });
+      const delivered = { ...(previous?.delivered || {}), ...skipped };
       const pendingIds = new Set(pending.map(String));
       const cards = Object.fromEntries(Object.entries(previous?.cards || {}).filter(([id]) => pendingIds.has(id)));
-      const snapshot = (ids, tracked) => ({ cursor, pending: ids, ...(Object.keys(tracked).length && { cards: tracked }) });
-      let runResults = snapshot(pending, cards);
+      const snapshot = (ids, tracked, reported) => ({
+        cursor, pending: ids,
+        ...(Object.keys(tracked).length && { cards: tracked }),
+        ...(Object.keys(reported).length && {
+          delivered: Object.fromEntries(Object.entries(reported).sort((left, right) => right[1] - left[1]).slice(0, 300)),
+        }),
+      });
+      let runResults = snapshot(pending, cards, delivered);
       if (JSON.stringify(runResults) !== JSON.stringify(previous)) await this.save({ ...this.settings, runResults });
       const round = [...ready.map(result => ({ result, complete: true })), ...live.map(result => ({ result, complete: false }))];
       const offset = round.length ? (this.resultOffset || 0) % round.length : 0;
@@ -1365,7 +1383,8 @@ export class FeishuConnection {
           const remaining = runResults.pending.filter(id => id !== result.id);
           if (replyTo && (replyTo.appId !== this.settings.appId || replyTo.chat !== this.settings.chat)) {
             delete tracked[result.id];
-            runResults = snapshot(remaining, tracked);
+            delivered[String(result.id)] = Date.now();
+            runResults = snapshot(remaining, tracked, delivered);
             await this.save({ ...this.settings, runResults });
             continue;
           }
@@ -1390,7 +1409,10 @@ export class FeishuConnection {
               }));
             messageId = item.cardId;
             retryRunId = item.cardFailure?.retryRunId;
-            if (complete) delete tracked[result.id];
+            if (complete) {
+              delete tracked[result.id];
+              delivered[String(result.id)] = Date.now();
+            }
             else tracked[result.id] = item;
           } else {
             const publication = renderResult(media.text, { ...result, task, taskId, imageKeys: media.keys, runs: [result.id] });
@@ -1400,7 +1422,8 @@ export class FeishuConnection {
             if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务结果卡片编号");
             messageId = sent.message_id;
           }
-          const next = snapshot(complete ? remaining : runResults.pending, tracked);
+          if (complete && !result.flow?.hasWorkflow) delivered[String(result.id)] = Date.now();
+          const next = snapshot(complete ? remaining : runResults.pending, tracked, delivered);
           const taskCards = rememberTaskCard(this.settings.taskCards, messageId, taskId);
           const retryCards = rememberCard(this.settings.retryCards, messageId, retryRunId);
           const resultPages = queueResultPages(this.settings.resultPages, messageId, following);

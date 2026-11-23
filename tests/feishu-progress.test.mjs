@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { FeishuConnection } from "../backend/feishu.mjs";
+import { agentFailureText } from "../shared/agent-failure.mjs";
 import { feishuDispatchPrefix } from "../shared/feishu.mjs";
 import { renderWorkflowGraph, workflowGraphSvg, workflowProgressGraph } from "../backend/workflow-progress-graph.mjs";
 
@@ -128,6 +129,46 @@ test("a chat task waits for its permission card and dispatches once after a boun
   assert.equal(events.length, 2);
   assert.equal(JSON.parse(events[1].detail.slice(feishuDispatchPrefix.length)).workspaceAccess, "edit");
   assert(!sent.some(item => item.id === "om_explicit" && item.card?.header.title.content === "选择工作区权限"));
+});
+
+test("a scheduler Agent quota failure replies immediately instead of remaining planned forever", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-planner-failure-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const replies = [];
+  const bridge = new FeishuConnection({ desk: { home } });
+  await bridge.loaded;
+  bridge.phase = "connected";
+  bridge.transport = {
+    async reply(id, text) {
+      replies.push({ id, text });
+      return { message_id: "om_failure_reply" };
+    },
+  };
+  await bridge.save({
+    enabled: true, deliveries: [{
+      id: "om_quota", text: "继续处理", uuid: "quota-message", at: Date.now(), direct: true,
+    }],
+  });
+  bridge.prepareMessage = async () => {
+    throw new Error("You’ve hit your usage limit. Try again after the quota resets.");
+  };
+
+  bridge.planNextMessage();
+  for (let count = 0; bridge.planning && count < 100; count++)
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(bridge.planning, false);
+  assert.equal(bridge.settings.deliveries[0].planned, true);
+  assert.match(bridge.settings.deliveries[0].response, /模型额度已用完/);
+  await bridge.queue(() => bridge.poll());
+  assert.deepEqual(replies, [{ id: "om_quota", text: bridge.settings.deliveries[0].response }]);
+  assert.equal(bridge.settings.deliveries[0].doneAt > 0, true);
+});
+
+test("Agent failures distinguish quota exhaustion, temporary throttling and authentication", () => {
+  assert.match(agentFailureText("You’ve hit your usage limit. Try again later."), /模型额度已用完/);
+  assert.match(agentFailureText("HTTP 429: too many requests"), /请求频率达到上限/);
+  assert.match(agentFailureText("HTTP 401: not logged in"), /未登录或凭据失效/);
 });
 
 test("workflow preview renders a PNG highlighting the live node and the branch actually taken", async () => {

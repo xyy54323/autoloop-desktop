@@ -1,5 +1,6 @@
 import { taskNumber, taskOf } from "./task-identity.mjs";
 import { workflowNodeAtPath } from "./workflow-modules.mjs";
+import { agentFailureText } from "./agent-failure.mjs";
 
 export const workflowRunId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/;
 
@@ -24,6 +25,7 @@ export function workflowFailure(run, canRetry = false) {
   let reason = detail.replace(/\bBearer\s+\S+/gi, "Bearer [已隐藏]")
     .replace(/\b(api[_-]?key|token|secret|password)\s*[:=]\s*\S+/gi, "$1=[已隐藏]");
   if (run.cwd) reason = reason.replaceAll(run.cwd, "工作区");
+  reason = agentFailureText(reason);
   return {
     nodes: leaves.map(([id]) => workflowNodeAtPath(run.workflow, id).name),
     reason: Array.from(reason).slice(0, 450).join(""),

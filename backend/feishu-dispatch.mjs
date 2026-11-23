@@ -60,7 +60,7 @@ export async function chooseFeishuAction({ desk, message, conversation, replyTo,
     ...(imageNotes ? [`附件识别资料由 Autoloop 随任务提供，仅用于理解本条消息：${JSON.stringify(imageNotes)}`] : []),
     `本条消息：${JSON.stringify(message)}`,
   ].join("\n");
-  const result = await executeAgent({ agent: { ...agent, access: "read", timeout: Math.min(agent.timeout || 5, 5) }, core: desk.root, cwd, prompt });
+  const result = await executeAgent({ agent: { ...agent, access: "read", timeout: Math.min(agent.timeout || 1.5, 1.5) }, core: desk.root, cwd, prompt });
   let choice;
   try { choice = JSON.parse(result.text.match(/\{[\s\S]*\}/)?.[0]); }
   catch { throw new Error("调度 Agent 没有返回可用回复"); }
