@@ -1089,6 +1089,35 @@ try {
   await page.locator('[data-node="process"] rect').click();
   await page.waitForSelector("#run-inspector-scroll");
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("已核对项目输出入口"));
+  await page.locator("#run-inspector-scroll").evaluate(scroll => {
+    const probe = document.createElement("div");
+    probe.dataset.scrollProbe = "true";
+    probe.style.height = "1800px";
+    scroll.append(probe);
+    scroll.scrollTop = 0;
+  });
+  await page.locator("#run-inspector-scroll").hover();
+  await page.mouse.wheel(0, 900);
+  const inspectorLayout = await page.evaluate(() => {
+    const scroll = document.querySelector("#run-inspector-scroll");
+    const content = document.querySelector("#run-inspector-content");
+    const footer = document.querySelector(".ri-footer");
+    const drawer = document.querySelector("#flow-drawer");
+    const footerBox = footer.getBoundingClientRect();
+    const drawerBox = drawer.getBoundingClientRect();
+    return {
+      contentDisplay: getComputedStyle(content).display,
+      contentOverflow: getComputedStyle(content).overflow,
+      scrollTop: scroll.scrollTop,
+      footerInsideDrawer: footerBox.top >= drawerBox.top && footerBox.bottom <= drawerBox.bottom + 1,
+    };
+  });
+  assert.equal(inspectorLayout.contentDisplay, "flex");
+  assert.equal(inspectorLayout.contentOverflow, "hidden");
+  assert(inspectorLayout.scrollTop > 0, "run inspector should scroll with the mouse wheel");
+  assert(inspectorLayout.footerInsideDrawer, "run inspector footer should remain visible");
+  await page.locator('[data-scroll-probe="true"]').evaluate(element => element.remove());
+  await page.locator("#run-inspector-scroll").evaluate(scroll => { scroll.scrollTop = 0; });
   await page.locator("#run-inspector-scroll .ri-tool summary").first().click();
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("3 matches"));
   assert.equal(await page.locator("[data-run-inspector-tab]").count(), 2);
