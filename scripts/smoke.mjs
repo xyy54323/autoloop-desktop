@@ -1747,6 +1747,8 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="output"]').click();
   await page.waitForFunction(() => document.querySelector("#overview-output-body")?.textContent.includes("第一步"));
   await page.screenshot({ path: "artifacts/overview-live-output.png" });
+  await page.locator("#close-overview-output").click();
+  await page.waitForFunction(() => document.querySelector(".overview-output")?.hidden);
   await liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="workflow"]').click();
   await page.waitForSelector('[data-node="later"].running');
   const liveCanvas = await page.locator("#graph-canvas").boundingBox();
