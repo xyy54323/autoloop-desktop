@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from calendar import monthrange
 from datetime import date
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from socket import getaddrinfo
 from tempfile import NamedTemporaryFile
@@ -31,6 +31,21 @@ SEARCH_SOURCES = {
     "hal": "HAL", "zenodo": "Zenodo", "core": "CORE",
 }
 SOURCE_COOLDOWN = {}
+FAKE_IP_NETWORK = ip_network("198.18.0.0/15")
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/142.0.0.0 Safari/537.36"
+)
+MDPI_JOURNAL_SLUGS = {
+    "1996-1073": "energies",
+    "2071-1050": "sustainability",
+    "2073-8994": "symmetry",
+    "2076-3417": "applsci",
+    "2077-1312": "jmse",
+    "2078-2489": "information",
+    "2079-9292": "electronics",
+}
 
 
 def download_setting(state, name, default, label):
@@ -718,6 +733,41 @@ def search_summary(attempts):
     return lines
 
 
+def no_proxy_matches(hostname):
+    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    hostname = hostname.rstrip(".").casefold()
+    for item in re.split(r"[\s,]+", raw):
+        item = item.strip().lstrip(".").casefold()
+        if not item:
+            continue
+        if item == "*":
+            return True
+        if item.startswith("*."):
+            item = item[2:]
+        if hostname == item or hostname.endswith("." + item):
+            return True
+    return False
+
+
+def loopback_https_proxy_for(hostname):
+    if no_proxy_matches(hostname):
+        return False
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            continue
+        parts = urlsplit(raw if "://" in raw else "http://" + raw)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            continue
+        try:
+            loopback = ip_address(parts.hostname).is_loopback
+        except ValueError:
+            loopback = parts.hostname.casefold() == "localhost"
+        if loopback:
+            return True
+    return False
+
+
 def check_pdf_url(url):
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.port not in (None, 443):
@@ -726,8 +776,51 @@ def check_pdf_url(url):
         addresses = getaddrinfo(parts.hostname, 443)
     except OSError as error:
         raise ValueError("无法解析 PDF 来源的域名。") from error
-    if not addresses or not all(ip_address(result[4][0]).is_global for result in addresses):
+    allow_fake_ip = loopback_https_proxy_for(parts.hostname)
+    if not addresses:
         raise ValueError("PDF 链接需要使用公开 HTTPS 地址。")
+    for result in addresses:
+        address = ip_address(result[4][0].split("%", 1)[0])
+        if address.is_global:
+            continue
+        if allow_fake_ip and address in FAKE_IP_NETWORK:
+            continue
+        if address in FAKE_IP_NETWORK:
+            raise ValueError("PDF 来源使用 Fake-IP，但未检测到本机 HTTPS 代理。")
+        raise ValueError("PDF 链接需要使用公开 HTTPS 地址。")
+
+
+def pdf_url_variants(url):
+    value = str(url or "").strip()
+    if not value:
+        return []
+    candidates = []
+    parts = urlsplit(value)
+    hostname = (parts.hostname or "").casefold()
+    if hostname in ("mdpi.com", "www.mdpi.com"):
+        match = re.fullmatch(r"/([^/]+)/([0-9]+)/([0-9]+)/([0-9]+)(?:/pdf)?/?", parts.path)
+        if match:
+            journal, volume, issue, article = match.groups()
+            slug = MDPI_JOURNAL_SLUGS.get(journal, journal if re.fullmatch(r"[a-z0-9-]+", journal) else "")
+            if slug:
+                stem = f"{slug}-{volume}-{int(article):05d}"
+                candidates.append(
+                    f"https://mdpi-res.com/d_attachment/{slug}/{stem}/article_deploy/{stem}.pdf"
+                )
+    candidates.append(value)
+    return list(dict.fromkeys(candidates))
+
+
+def pdf_content_error(content, content_type=""):
+    if content.startswith(b"%PDF-") and b"%%EOF" in content[-2048:]:
+        return ""
+    mime = (content_type or "").split(";", 1)[0].strip().casefold()
+    prefix = content[:512].lstrip().lower()
+    if mime in ("text/html", "application/xhtml+xml") or prefix.startswith((b"<!doctype html", b"<html", b"<")):
+        return "PDF 来源返回网页或浏览器校验页。"
+    if mime in ("application/json", "text/json") or prefix.startswith((b"{", b"[")):
+        return "PDF 来源返回了接口数据而不是 PDF。"
+    return "来源返回的内容无法识别为完整 PDF。"
 
 
 def download_pdf(url, deadline=None):
@@ -744,22 +837,29 @@ def download_pdf(url, deadline=None):
             try:
                 result = subprocess.run(
                     [str(curl), "-q", "--silent", "--show-error", "--proto", "=https",
+                     "--proto-redir", "=https", "--compressed",
+                     "--user-agent", USER_AGENT,
+                     "--header", "Accept: application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
+                     "--header", "Accept-Language: en-US,en;q=0.8",
                      "--max-time", str(remaining), "--max-filesize", str(limit), "--output", str(target),
-                     "--write-out", "%{http_code}\n%{redirect_url}", "--", url],
+                     "--write-out", "%{http_code}\n%{redirect_url}\n%{content_type}", "--", url],
                     capture_output=True, timeout=remaining + 2, check=True, encoding="utf-8", errors="replace",
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except (OSError, subprocess.SubprocessError) as error:
                 raise ValueError("PDF 下载失败，请检查来源、网络或文件大小（上限 50 MB）。") from error
-            status, _, redirect = result.stdout.partition("\n")
+            status, _, metadata = result.stdout.partition("\n")
+            redirect, _, content_type = metadata.partition("\n")
+            status = status.strip()
             if status.startswith("3") and redirect:
                 url = redirect
                 continue
             if status != "200":
                 raise ValueError(f"PDF 来源返回 HTTP {status}。")
             content = target.read_bytes()
-            if not content.startswith(b"%PDF-") or b"%%EOF" not in content[-2048:]:
-                raise ValueError("来源返回的内容无法识别为完整 PDF。")
+            error = pdf_content_error(content, content_type)
+            if error:
+                raise ValueError(error)
             return content
         raise ValueError("PDF 链接重定向次数过多。")
     finally:
@@ -928,16 +1028,17 @@ def download_open_pdf(paper, deadline, inspect_pdf):
     doi = normalized_doi(paper.get("doi") or "")
     identifier = paper.get("openalex_id") or (paper["id"] if paper["id"].startswith("W") else doi)
     for sources in (lambda: [initial], lambda: public_pdf_locations(identifier, deadline)):
-        for url in dict.fromkeys(filter(None, sources())):
-            if url in tried or len(tried) >= 8 or time.monotonic() >= deadline:
-                continue
-            tried.add(url)
-            try:
-                content = download_pdf(url, deadline)
-                inspect_pdf(content)
-                return content, url
-            except ValueError as error:
-                failures.append(str(error))
+        for original in dict.fromkeys(filter(None, sources())):
+            for url in pdf_url_variants(original):
+                if url in tried or len(tried) >= 8 or time.monotonic() >= deadline:
+                    continue
+                tried.add(url)
+                try:
+                    content = download_pdf(url, deadline)
+                    inspect_pdf(content)
+                    return content, url
+                except ValueError as error:
+                    failures.append(str(error))
     if doi and time.monotonic() < deadline:
         try:
             archive = pmc_archive_pdf(doi, min(deadline, time.monotonic() + 12))
@@ -967,16 +1068,17 @@ def download_open_pdf(paper, deadline, inspect_pdf):
         if not urls:
             failures.append(f"{label} 未找到开放全文")
             continue
-        for url in dict.fromkeys(urls):
-            if url in tried or len(tried) >= 8 or time.monotonic() >= deadline:
-                continue
-            tried.add(url)
-            try:
-                content = download_pdf(url, deadline)
-                inspect_pdf(content)
-                return content, url
-            except ValueError as error:
-                failures.append(str(error))
+        for original in dict.fromkeys(urls):
+            for url in pdf_url_variants(original):
+                if url in tried or len(tried) >= 8 or time.monotonic() >= deadline:
+                    continue
+                tried.add(url)
+                try:
+                    content = download_pdf(url, deadline)
+                    inspect_pdf(content)
+                    return content, url
+                except ValueError as error:
+                    failures.append(str(error))
     if not failures and time.monotonic() >= deadline:
         failures.append("达到全文下载时限")
     raise ValueError("；".join(dict.fromkeys(failures)) or "缺少开放 PDF")

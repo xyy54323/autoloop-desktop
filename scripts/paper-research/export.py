@@ -322,7 +322,11 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                 rejected += 1
                 continue
             before = len(refs)
-            save(match["paper"], recovered_url=str(url))
+            variants = tool.get("pdf_url_variants", lambda value: [value])
+            for candidate_url in variants(str(url)):
+                save(match["paper"], recovered_url=candidate_url)
+                if len(refs) > before:
+                    break
             if len(refs) > before:
                 recovered += 1
             else:

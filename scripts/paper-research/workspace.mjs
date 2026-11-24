@@ -44,6 +44,7 @@ const downloadRecoveryPrompt = [
   "你是文献全文兜底检索员。下面 JSON 是首轮下载失败的论文，每篇含 paper_id、标题、DOI、作者、摘要、落地页和失败原因。",
   "只查找公开、合法、无需登录或付费的开放全文，优先 arXiv、Unpaywall、CORE、DOAJ、Europe PMC、OpenAIRE、HAL、Zenodo、作者主页、机构仓库和会议预印本。",
   "不得使用需要登录、付费、验证码或绕过访问控制的页面。不得把摘要页、HTML 页面或与题名不符的文件当作 PDF。",
+  "优先返回可直接下载 PDF 的公开 CDN、机构仓储文件接口或预印本文件地址，不要返回带 /pdf 后缀但实际是网页的发布商地址。",
   "对每篇返回 {paper_id, found, pdf_url, source_page, evidence}。evidence 必须是来源页面上能证明该 PDF 对应这篇论文的标题或 DOI 原文。找不到就返回 found=false 并说明已查来源。",
   "只返回 JSON 数组，不要下载文件，不要写工作区。",
 ].join("\n");

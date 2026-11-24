@@ -343,6 +343,22 @@ test("published literature research downloads, translates and analyzes local PDF
   await upgradeInstalledPaperResearch(desk);
   settings = await desk.platform.read();
   const workflow = published(research.id);
+  const toolDirectory = path.join(home, "desk", "workflow-tools");
+  const toolReferences = [...new Set(JSON.stringify(workflow).match(
+    /paper_(?:download|research_export)_[0-9a-f]{16}\.py/g,
+  ) || [])];
+  assert(toolReferences.some(name => name.startsWith("paper_download_")));
+  assert(toolReferences.some(name => name.startsWith("paper_research_export_")));
+  for (const name of toolReferences) {
+    const source = name.startsWith("paper_download_")
+      ? path.join(root, "scripts", "paper-download", "workflow.py")
+      : path.join(root, "scripts", "paper-research", "export.py");
+    assert.deepEqual(
+      await readFile(path.join(toolDirectory, name)),
+      await readFile(source),
+      "published workflows must reference the current installer tool",
+    );
+  }
   const destinations = id => workflow.edges.filter(edge => edge.source === id).map(edge => edge.target);
   assert.deepEqual(destinations("choose_research_mode"), ["read_project", "define_direction"]);
   assert.deepEqual(destinations("read_project"), ["inspect_function_methods"]);
@@ -795,6 +811,75 @@ state = {"reviewed_search":{"queries":[{"query": term} for term in terms]},
 result = search(state, [], rewrite)
 assert used == terms
 assert result["failed_queries"] == [terms[1]]
+`, download]);
+});
+
+test("paper downloads accept proxied Fake-IP DNS and derive public MDPI CDN PDFs", { skip: !existsSync(python) }, async () => {
+  const download = path.join(root, "scripts/paper-download/workflow.py");
+  await exec(python, ["-B", "-c", `
+import os, runpy, sys, time
+
+recipe = runpy.run_path(sys.argv[1])
+check = recipe["check_pdf_url"]
+variants = recipe["pdf_url_variants"]
+content_error = recipe["pdf_content_error"]
+download_open = recipe["download_open_pdf"]
+getaddrinfo = check.__globals__["getaddrinfo"]
+
+def addresses(ip):
+    return [(2, 1, 6, "", (ip, 443))]
+
+check.__globals__["getaddrinfo"] = lambda host, port: addresses("198.18.0.99")
+os.environ["NO_PROXY"] = ""
+os.environ["HTTPS_PROXY"] = "http://127.0.0.1:7892"
+check("https://www.mdpi.com/2078-2489/15/4/209/pdf")
+
+check.__globals__["getaddrinfo"] = lambda host, port: addresses("10.0.0.7")
+try:
+    check("https://www.mdpi.com/2078-2489/15/4/209/pdf")
+    raise AssertionError("private DNS address accepted")
+except ValueError as error:
+    assert "公开 HTTPS" in str(error)
+
+check.__globals__["getaddrinfo"] = lambda host, port: addresses("198.18.0.99")
+for name in ("HTTPS_PROXY", "ALL_PROXY"):
+    os.environ.pop(name, None)
+try:
+    check("https://www.mdpi.com/2078-2489/15/4/209/pdf")
+    raise AssertionError("Fake-IP accepted without a loopback proxy")
+except ValueError as error:
+    assert "Fake-IP" in str(error)
+
+os.environ["HTTPS_PROXY"] = "http://127.0.0.1:7892"
+os.environ["NO_PROXY"] = ".mdpi.com"
+try:
+    check("https://www.mdpi.com/2078-2489/15/4/209/pdf")
+    raise AssertionError("excluded host accepted through proxy")
+except ValueError as error:
+    assert "Fake-IP" in str(error)
+
+assert variants("https://www.mdpi.com/2078-2489/15/4/209/pdf")[0] == (
+    "https://mdpi-res.com/d_attachment/information/"
+    "information-15-00209/article_deploy/information-15-00209.pdf")
+assert variants("https://www.mdpi.com/2076-3417/14/22/10115/pdf")[0] == (
+    "https://mdpi-res.com/d_attachment/applsci/"
+    "applsci-14-10115/article_deploy/applsci-14-10115.pdf")
+assert "浏览器校验页" in content_error(b"<!DOCTYPE html><html>challenge</html>", "text/html")
+assert "接口数据" in content_error(b'{"status":"blocked"}', "application/json")
+assert content_error(b"%PDF-1.7\\nbody\\n%%EOF\\n", "application/pdf") == ""
+
+download_open.__globals__["check_pdf_url"] = lambda url: None
+download_open.__globals__["public_pdf_locations"] = lambda identifier, deadline: []
+download_open.__globals__["download_pdf"] = lambda url, deadline: b"%PDF-1.7\\nbody\\n%%EOF\\n"
+paper = {"id": "W123", "doi": "", "pdf_url": "https://www.mdpi.com/2078-2489/15/4/209/pdf"}
+pdf, origin = download_open(paper, time.monotonic() + 30, lambda content: None)
+assert pdf.startswith(b"%PDF-")
+assert origin == (
+    "https://mdpi-res.com/d_attachment/information/"
+    "information-15-00209/article_deploy/information-15-00209.pdf")
+
+check.__globals__["getaddrinfo"] = getaddrinfo
+print("proxy PDF validation ok")
 `, download]);
 });
 
