@@ -1180,6 +1180,8 @@ try {
   await page.locator(".confirm-close").click();
   await page.waitForSelector(".app-confirm", { state: "detached" });
   await deleteDraft.click();
+  await page.waitForSelector(".app-confirm[open]");
+  await page.waitForFunction(() => document.activeElement?.matches("[data-confirm-cancel]"));
   await page.keyboard.press("Tab");
   assert(await page.locator("[data-confirm-accept]").evaluate(element => element === document.activeElement));
   await page.keyboard.press("Enter");
