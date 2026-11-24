@@ -1093,8 +1093,8 @@ try {
   await page.locator("#close-flow-drawer").click();
   await page.locator('[data-flow-tab="graph"]').click();
   await page.waitForSelector("#workflow-graph");
-  await page.locator('[data-node="process"] rect').click();
-  await page.waitForSelector("#run-inspector-scroll");
+  await page.locator('[data-node="process"] rect').dispatchEvent("click");
+  await page.waitForSelector("#run-inspector-scroll", { state: "visible" });
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("已核对项目输出入口"));
   await page.locator("#run-inspector-scroll").evaluate(scroll => {
     scroll.scrollTop = 0;
