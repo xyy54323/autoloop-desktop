@@ -363,8 +363,18 @@ try {
   } finally { await page.keyboard.up("Control"); }
   for (let attempt = 0; attempt < 8 && !await page.locator("#overview-traces").evaluate(element => element.scrollWidth > element.clientWidth + 100); attempt++) await page.locator("#overview-zoom-in").click();
   const panCanvas = await page.locator("#overview-traces").boundingBox();
-  await page.mouse.move(panCanvas.x + 300, panCanvas.y + 50); await page.mouse.down();
-  await page.mouse.move(panCanvas.x + 120, panCanvas.y + 50, { steps: 8 }); await page.mouse.up();
+  const panStart = await page.evaluate(box => {
+    for (let y = box.y + 12; y < box.y + box.height - 12; y += 20) {
+      for (let x = box.x + 12; x < box.x + box.width - 12; x += 20) {
+        const target = document.elementFromPoint(x, y);
+        if (target && !target.closest("[data-overview-node], button, select, input")) return { x, y };
+      }
+    }
+    return null;
+  }, panCanvas);
+  assert(panStart, "overview pan test needs a blank canvas point");
+  await page.mouse.move(panStart.x, panStart.y); await page.mouse.down();
+  await page.mouse.move(panStart.x - 180, panStart.y, { steps: 8 }); await page.mouse.up();
   assert(await page.locator("#overview-traces").evaluate(element => element.scrollLeft > 0));
   await page.locator("#overview-fit").click();
   assert.equal(await page.locator("#overview-traces").evaluate(element => element.scrollLeft), 0);
@@ -1095,6 +1105,12 @@ try {
   await page.waitForSelector("#workflow-graph");
   await page.locator('[data-node="process"] rect').dispatchEvent("click");
   await page.waitForSelector("#run-inspector-scroll", { state: "visible" });
+  await page.evaluate(() => {
+    globalThis.__runInspectorScroll = document.querySelector("#run-inspector-scroll");
+  });
+  await page.waitForTimeout(2100);
+  assert(await page.evaluate(() => globalThis.__runInspectorScroll === document.querySelector("#run-inspector-scroll")),
+    "polling an unchanged trace must not replace the inspector DOM");
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("已核对项目输出入口"));
   await page.locator("#run-inspector-scroll").evaluate(scroll => {
     scroll.scrollTop = 0;

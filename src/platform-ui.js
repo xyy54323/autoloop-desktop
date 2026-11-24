@@ -886,12 +886,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if (runDetail?.status === "waiting") return '<span>工作流正在等待人工确认</span>';
     return runDetail?.updatedAt ? `<span>最后更新 ${e(traceClock(runDetail.updatedAt))}</span>` : "";
   }
-  function inspectorContentMarkup() {
+  function inspectorRowsMarkup() {
     const trace = runInspectorTab === "trace";
-    const content = trace
+    return trace
       ? (drawer?.type === "run-node" ? nodeTraceMarkup(drawer.id) : allTraceMarkup())
       : (drawer?.type === "run-node" ? nodeIOMarkup(drawer.id) : runAllIOMarkup());
-    return `<div class="ri-panel"><div class="ri-scroll" id="run-inspector-scroll" tabindex="0">${content}</div><div class="ri-live">${inspectorLiveMarkup()}</div></div>`;
+  }
+  function inspectorContentMarkup() {
+    return `<div class="ri-panel"><div class="ri-scroll" id="run-inspector-scroll" tabindex="0"><div id="run-inspector-rows">${inspectorRowsMarkup()}</div></div><div class="ri-live" id="run-inspector-live">${inspectorLiveMarkup()}</div></div>`;
   }
   function runInspectorMarkup() {
     return `<div class="run-inspector" data-run-inspector-scope="${drawer?.type === "run-node" ? "node" : "run"}">
@@ -911,7 +913,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       atBottom: currentScroll.scrollHeight - currentScroll.scrollTop - currentScroll.clientHeight < 24,
     } : null;
     updateMarkup(panel, inspectorMetaMarkup());
-    updateMarkup($("#run-inspector-content"), inspectorContentMarkup());
+    updateMarkup($("#run-inspector-rows"), inspectorRowsMarkup());
+    updateMarkup($("#run-inspector-live"), inspectorLiveMarkup());
     $("#flow-drawer").querySelectorAll("[data-run-inspector-tab]").forEach(button => {
       const selected = button.dataset.runInspectorTab === runInspectorTab;
       button.classList.toggle("selected", selected);
@@ -1482,6 +1485,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     else if (drawer.type === "run-detail") { title = "执行详情"; body = `<div id="flow-run-detail">${runDetailMarkup()}</div>`; }
     else { title = "流程设置"; body = `<div class="form-field"><label>流程说明</label><textarea id="workflow-description" rows="5" placeholder="调度 Agent 会根据这段说明选择流程">${e(workflow.description || "")}</textarea></div><div class="form-field"><label>默认工作目录</label><div class="input-action"><input id="workflow-cwd" value="${e(workflow.cwd || "")}"><button class="button" id="workflow-folder">浏览</button></div></div><div class="form-field"><label>最大执行步数</label><input id="workflow-limit" type="number" min="1" max="500" value="${workflow.recursionLimit}"><div class="help">限制循环次数，避免流程无限运行。</div></div>`; }
     panel.innerHTML = `<div class="drawer-resizer" role="separator" aria-label="调整侧栏宽度"></div><div class="drawer-heading"><strong>${e(title)}</strong><button class="icon-button" id="close-flow-drawer" aria-label="关闭设置">×</button></div><div class="drawer-body ${inspector ? "run-inspector-body" : ""}">${body}</div>`;
+    if (inspector) {
+      $("#run-inspector-meta")._markup = inspectorMetaMarkup();
+      $("#run-inspector-rows")._markup = inspectorRowsMarkup();
+      $("#run-inspector-live")._markup = inspectorLiveMarkup();
+    }
     $("#close-flow-drawer").onclick = () => { if (inspector) panel.style.width = ""; drawer = null; selected = null; renderDrawer(); drawGraph(); };
     const resizer = panel.querySelector(".drawer-resizer"); resizer.onpointerdown = event => { resizer.setPointerCapture(event.pointerId); const start = event.clientX, width = panel.getBoundingClientRect().width; resizer.onpointermove = move => { const limit = .75; panel.style.width = `${Math.max(300, Math.min($("#content").clientWidth * limit, width + start - move.clientX))}px`; }; resizer.onpointerup = () => { resizer.onpointermove = null; }; };
     if (inspector) bindRunInspector();
@@ -1669,9 +1677,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     } else if (drawer.type === "run") {
       $("#flow-run-folder").onclick = () => act(async () => { const folder = await call("pickFolder"); if (folder) $("#flow-run-cwd").value = folder; });
       $("#start-flow-run").onclick = () => act(async () => {
+        const requestedId = selectedId, epoch = monitorEpoch;
         const initialState = {}; for (const input of $("#flow-drawer").querySelectorAll("[data-run-field]")) { const field = workflow.fields.find(field => field.name === input.dataset.runField); initialState[field.name] = field.type === "string" ? input.value : JSON.parse(input.value); }
         const cwd = $("#flow-run-cwd").value; await flush({ force: true });
+        if (getView() !== "workflows" || selectedId !== requestedId || epoch !== monitorEpoch) return;
         const result = await call("runWorkflow", { id: selectedId, test: true, cwd, input: typeof initialState.input === "string" && initialState.input || "运行此工作流", initialState });
+        if (getView() !== "workflows" || selectedId !== requestedId || epoch !== monitorEpoch) return;
         monitorEpoch++; drawer = null; activeRun = null; runDetail = null; runModulePath = []; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = ""; awaitedNative = result.run; autoFollow = true; monitoring = true; tab = "graph"; renderWorkflow(); await nativeRefresh(); await syncRun(); toast(`测试已排队，第 ${result.run} 轮`);
       });
     }
