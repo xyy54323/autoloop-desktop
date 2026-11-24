@@ -1957,6 +1957,9 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   console.log("PASS tools list has only global switches and both node settings list tools in separate rows");
 
   await page.locator('[data-view="tasks"]').click();
+  await page.waitForSelector("#new-task");
+  const closeTaskPanel = page.locator("#close-task-panel");
+  if (await closeTaskPanel.isVisible()) await closeTaskPanel.click();
   await page.locator("#new-task").click();
   await page.locator("#task-name").fill("待删除的草稿");
   const draftDelete = page.getByRole("button", { name: "删除任务 待删除的草稿", exact: true });
