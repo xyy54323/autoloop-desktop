@@ -25,7 +25,7 @@ export function confirmAction({ title = "确认操作", message, confirmLabel = 
       activeDialog = null;
       resolve(value);
       setTimeout(() => {
-        if (previousFocus?.isConnected && !previousFocus.disabled) previousFocus.focus();
+        if (!activeDialog && previousFocus?.isConnected && !previousFocus.disabled) previousFocus.focus();
       }, 0);
     };
     dialog.querySelector("[data-confirm-cancel]").onclick = () => finish(false);
