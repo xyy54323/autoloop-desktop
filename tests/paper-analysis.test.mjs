@@ -343,6 +343,12 @@ test("published literature research downloads, translates and analyzes local PDF
   await upgradeInstalledPaperResearch(desk);
   settings = await desk.platform.read();
   const workflow = published(research.id);
+  const processingId = workflow.nodes.find(item => item.id === "process_papers").moduleId;
+  const upgradedProcessing = settings.workflows.find(item => item.id === processingId).published;
+  const downloadId = upgradedProcessing.nodes.find(item => item.id === "download").moduleId;
+  const upgradedDownload = settings.workflows.find(item => item.id === downloadId).published;
+  assert.equal(upgradedDownload.nodes.find(item => item.id === "screen").agentId, "codex");
+  assert.equal(upgradedDownload.nodes.find(item => item.id === "save").agentId, "codex");
   const toolDirectory = path.join(home, "desk", "workflow-tools");
   const toolReferences = [...new Set(JSON.stringify(workflow).match(
     /paper_(?:download|research_export)_[0-9a-f]{16}\.py/g,
@@ -1065,4 +1071,68 @@ else:
     raise AssertionError("zero papers did not fail")
 `, check]);
   assert.match(stdout, /empty ok/);
+});
+
+test("paper downloads reserve separate time for model fallback after direct sources", { skip: !existsSync(python) }, async t => {
+  const folder = await temp(t);
+  const exportScript = path.join(root, "scripts/paper-research/export.py");
+  await exec(python, ["-B", "-c", `
+import runpy, sys
+from pathlib import Path
+
+recipe = runpy.run_path(sys.argv[1])
+download = recipe["download_to_workspace"]
+
+class Clock:
+    now = 1000.0
+    def monotonic(self):
+        return self.now
+
+clock = Clock()
+download.__globals__["time"] = clock
+root = Path(sys.argv[2])
+paper = {"id": "W123456789", "title": "Fallback timing paper", "doi": "10.1234/timing",
+         "date": "2025-01-01", "authors": ["A"], "abstract": "", "pdf_url": ""}
+state = {"input": "test", "candidates": [paper], "selected_papers": '["W123456789"]',
+         "failed_queries": [], "search_attempts": [], "search_note": "", "reuse_papers": [],
+         "reviewed_search": {"approved": True}, "research_matches": {},
+         "publication_range": {"start": "2023-01-01", "end": "2026-12-31"}, "max_papers": 1}
+direct_deadlines, agent_calls = [], []
+
+def direct(item, deadline, inspect):
+    direct_deadlines.append(deadline)
+    clock.now += 430
+    raise ValueError("no direct PDF")
+
+tool = {
+    "selected_papers": lambda value, limit=None: [paper],
+    "download_setting": lambda value, name, default, label: 1,
+    "workspace_publication_range": lambda value: {"start": "2023-01-01", "end": "2026-12-31"},
+    "normalized_doi": lambda value: (value or "").lower(),
+    "paper_identity": lambda value: "".join(ch for ch in (value or "").casefold() if ch.isalnum()),
+    "valid_paper_id": lambda value: True,
+    "in_publication_range": lambda value, window: True,
+    "source_url": lambda row: "https://doi.org/" + row["doi"],
+    "download_open_pdf": direct,
+    "download_pdf": lambda url, deadline: (_ for _ in ()).throw(AssertionError("unexpected recovery download")),
+    "pdf_url_variants": lambda value: [value],
+    "search_summary": lambda attempts: [],
+}
+
+class Context:
+    request = {"cwd": str(root / "workspace"), "runDirectory": str(root / "run"), "session": "timing"}
+    def agent(self, agent_id, prompt, field, value, inputs, **kwargs):
+        agent_calls.append((field, kwargs["timeout"]))
+        return {"download_recovery": "[]"}
+
+for path in (Path(Context.request["cwd"]), Path(Context.request["runDirectory"])):
+    path.mkdir(parents=True, exist_ok=True)
+
+download(state, Context(), str(root / "neutral"), tool, sys.executable, [], {"agentId": "codex"},
+         "", "fallback prompt", "codex")
+
+assert direct_deadlines == [1420.0]
+assert agent_calls == [("download_recovery", 5)]
+print("fallback budget ok")
+`, exportScript, folder]);
 });

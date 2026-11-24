@@ -155,6 +155,7 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   const plan = node(down, "plan");
   const searchNode = node(down, "search");
   const screen = node(down, "screen");
+  screen.agentId = "codex";
   const read = node(extract, "read");
   const command = searchNode.agentProcedure.match(/return recipe\["search_(?:with_rewrite|workspace_papers)"\]\(state, context, node, (\[.*\])\)$/m)?.[1];
   const python = read.code.match(/return recipe\["read_paper"\]\(state, (".*")\)$/m)?.[1];

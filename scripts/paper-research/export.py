@@ -187,9 +187,11 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
     window = tool["workspace_publication_range"](state)
     refs, lines, failures = [], [], []
     seen_ids, seen_dois, seen_titles, seen_files = set(), set(), set(), set()
-    deadline = time.monotonic() + 8 * 60
+    started = time.monotonic()
+    deadline = started + 12 * 60
+    direct_deadline = started + 7 * 60
 
-    def save(paper, local=None, recovered_url=None):
+    def save(paper, local=None, recovered_url=None, stage_deadline=direct_deadline):
         key = paper["id"]
         doi = tool["normalized_doi"](paper.get("doi") or "")
         title = (tool["paper_identity"](paper["title"]), tool["paper_identity"]((paper.get("authors") or [""])[0]))
@@ -207,7 +209,7 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
             def inspect(content):
                 if sha256(content).digest() in seen_files:
                     raise ValueError("与已取得原文重复")
-                inspect_pdf(content, python, deadline)
+                inspect_pdf(content, python, stage_deadline)
 
             content, url = None, paper.get("source", "")
             if local is not None:
@@ -226,15 +228,15 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                 except ValueError:
                     content = None
             if content is None and recovered_url:
-                content = tool["download_pdf"](recovered_url, deadline)
+                content = tool["download_pdf"](recovered_url, stage_deadline)
                 inspect(content)
-                if not pdf_matches_paper(pdf_first_pages(content, python, deadline), paper):
+                if not pdf_matches_paper(pdf_first_pages(content, python, stage_deadline), paper):
                     raise ValueError("PDF 内容与论文题名或 DOI 不一致")
                 url = recovered_url
                 directory.mkdir(parents=True, exist_ok=True)
                 write_atomic(target, lambda dest: dest.write(content))
             elif content is None:
-                content, url = tool["download_open_pdf"](paper, deadline, inspect)
+                content, url = tool["download_open_pdf"](paper, stage_deadline, inspect)
                 directory.mkdir(parents=True, exist_ok=True)
                 write_atomic(target, lambda dest: dest.write(content))
             meta = {k: paper[k] for k in ("title", "doi", "date")}
@@ -294,7 +296,8 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
                 ("paper_id", "title", "doi", "authors", "date", "abstract", "landing", "reason")
             } for failure in pending],
         }
-        minutes = max(1, min(5, int((deadline - time.monotonic()) / 60) or 1))
+        remaining = max(0, deadline - time.monotonic())
+        minutes = max(1, min(5, int((remaining + 59.999) // 60)))
         agent_id = fallback_agent or node.get("agentId") or "codex"
         try:
             update = context.agent(
@@ -324,7 +327,7 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
             before = len(refs)
             variants = tool.get("pdf_url_variants", lambda value: [value])
             for candidate_url in variants(str(url)):
-                save(match["paper"], recovered_url=candidate_url)
+                save(match["paper"], recovered_url=candidate_url, stage_deadline=deadline)
                 if len(refs) > before:
                     break
             if len(refs) > before:
@@ -337,14 +340,14 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
             return 0, "模型兜底返回的地址未通过 PDF 或题名校验。"
         return 0, "模型兜底没有找到可用的开放全文。"
 
-    def collect(queue):
+    def collect(queue, stage_deadline=direct_deadline):
         for paper in queue:
-            if len(refs) >= goal or time.monotonic() >= deadline:
+            if len(refs) >= goal or time.monotonic() >= stage_deadline:
                 break
-            save(paper)
+            save(paper, stage_deadline=stage_deadline)
 
     for seed in state.get("reuse_papers", []):
-        if len(refs) >= goal or time.monotonic() >= deadline:
+        if len(refs) >= goal or time.monotonic() >= direct_deadline:
             break
         try:
             source = workspace_pdf(seed["path"], context, default_workspace)
@@ -368,18 +371,18 @@ def download_to_workspace(state, context, default_workspace, tool, python, comma
         except (KeyError, TypeError, IndexError, OSError, ValueError, RuntimeError) as error:
             lines.append("- 未复用一篇原文 · " + (str(error) if type(error) is ValueError else "输入路径或日期无效"))
     collect(papers)
-    if not reviewed and len(refs) < goal and time.monotonic() < deadline:
-        extra, issue = reserve_papers({**state, "publication_range": window}, context, tool, command, node,
-                                      rewrite_prompt, set(p["id"] for p in state["candidates"]) | seen_ids)
-        collect(extra)
-        if issue:
-            lines.append(issue)
     if failures and len(refs) < goal and time.monotonic() < deadline:
         recovered, issue = recover()
         if recovered:
             lines.append(f"- 模型兜底新增 {recovered} 篇原文。")
         elif issue:
             lines.append(f"- {issue}")
+    if not reviewed and len(refs) < goal and time.monotonic() < deadline:
+        extra, issue = reserve_papers({**state, "publication_range": window}, context, tool, command, node,
+                                      rewrite_prompt, set(p["id"] for p in state["candidates"]) | seen_ids)
+        collect(extra, deadline)
+        if issue:
+            lines.append(issue)
     if time.monotonic() >= deadline:
         lines.append("达到全文下载时限，未继续尝试余下候选。")
     if state["failed_queries"] or state.get("search_timed_out"):
