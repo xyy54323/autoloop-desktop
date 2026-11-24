@@ -80,6 +80,13 @@ await writeFile(path.join(home, "desk/runs", flowRunId, "agent-traces", "process
   { type: "agent_event", at: now, agent: "codex", trace: "process", event: {
     type: "item.completed", item: { id: "message-1", type: "agent_message", text: "已核对项目输出入口。" },
   } },
+  ...Array.from({ length: 80 }, (_, index) => ({
+    type: "agent_event", at: now, agent: "codex", trace: "process",
+    event: { type: "item.completed", item: {
+      id: `history-${index + 1}`, type: "agent_message",
+      text: `历史核对记录 ${String(index + 1).padStart(2, "0")}：保留运行过程并验证滚动位置。`,
+    } },
+  })),
   { type: "agent_event", at: now, agent: "codex", trace: "process", event: { type: "turn.completed", usage: { input_tokens: 12, output_tokens: 4 } } },
   { type: "agent_status", at: now, agent: "codex", trace: "process", status: "completed", message: "Agent 调用完成" },
 ].map(JSON.stringify).join("\n") + "\n");
@@ -1090,10 +1097,6 @@ try {
   await page.waitForSelector("#run-inspector-scroll");
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("已核对项目输出入口"));
   await page.locator("#run-inspector-scroll").evaluate(scroll => {
-    const probe = document.createElement("div");
-    probe.dataset.scrollProbe = "true";
-    probe.style.height = "1800px";
-    scroll.append(probe);
     scroll.scrollTop = 0;
   });
   await page.locator("#run-inspector-scroll").hover();
@@ -1118,7 +1121,6 @@ try {
   assert(inspectorLayout.scrollTop > 0, "run inspector should scroll with the mouse wheel");
   assert.equal(inspectorLayout.hasFooterControls, false, "run inspector should not show copy, expand, or follow controls");
   assert.equal(inspectorLayout.scrollbarGutter, "stable", "run inspector should reserve space for its scrollbar");
-  await page.locator('[data-scroll-probe="true"]').evaluate(element => element.remove());
   await page.locator("#run-inspector-scroll").evaluate(scroll => { scroll.scrollTop = 0; });
   await page.locator("#run-inspector-scroll .ri-tool summary").first().click();
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("3 matches"));
