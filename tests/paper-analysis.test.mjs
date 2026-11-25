@@ -796,8 +796,10 @@ import runpy, sys
 tool = runpy.run_path(sys.argv[1])
 agent_minutes = tool["SEGMENT_AGENT_TIMEOUT_MINUTES"]
 worker_seconds = tool["SEGMENT_WORKER_TIMEOUT_SECONDS"]
+# pdf2zh_next rejects --clitranslator-timeout above 300, so stay inside it.
+assert worker_seconds <= 300, worker_seconds
 assert agent_minutes * 60 < worker_seconds, (agent_minutes, worker_seconds)
-assert agent_minutes >= 10, agent_minutes
+assert agent_minutes >= 4, agent_minutes
 source = open(sys.argv[1], encoding="utf-8").read()
 assert '"--clitranslator-timeout", str(SEGMENT_WORKER_TIMEOUT_SECONDS)' in source
 assert "timeout=SEGMENT_AGENT_TIMEOUT_MINUTES" in source

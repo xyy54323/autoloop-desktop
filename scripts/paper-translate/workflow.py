@@ -19,12 +19,12 @@ from urllib.request import url2pathname
 
 CONCURRENCY = 5
 
-# Each PDF fragment is one Agent turn. Long academic paragraphs can take several
-# minutes on a slow provider, so keep the Agent limit below the pdf2zh worker
-# timeout: the Agent must fail first and leave its real error in harness.failed
-# instead of pdf2zh silently killing the request.
-SEGMENT_AGENT_TIMEOUT_MINUTES = 12
-SEGMENT_WORKER_TIMEOUT_SECONDS = 13 * 60
+# Each PDF fragment is one Agent turn. Keep the Agent limit below the worker
+# timeout so the Agent fails first and leaves its real error in harness.failed.
+# pdf2zh_next rejects --clitranslator-timeout above 300 seconds, so the worker
+# limit cannot go higher even though a slow fragment could use more time.
+SEGMENT_AGENT_TIMEOUT_MINUTES = 4
+SEGMENT_WORKER_TIMEOUT_SECONDS = 5 * 60
 
 
 def find_record(zotero, common, reference):
