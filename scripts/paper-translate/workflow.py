@@ -194,7 +194,7 @@ def translate_fragments(source, scratch, context, command, bridge, missing, *, p
             data["paper_id"] = paper_key
         outcome = callback_context.run(
             context.agent, node["agentId"], node["prompt"], "paper_segment",
-            data, list(data), context_key="", cwd=str(scratch), timeout=2,
+            data, list(data), context_key="", cwd=str(scratch), timeout=5,
         )
         return outcome["paper_segment"]
 

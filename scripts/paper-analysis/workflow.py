@@ -747,6 +747,10 @@ def literature_report(state):
 
 
 def report(state):
+    if state["paper_analysis"] and not any(
+        any(paper.get(field) for field in FIELDS) for paper in state["paper_analysis"]
+    ):
+        raise ValueError("论文分析失败，全部论文均未生成可核对的原文证据。")
     lines = ["## 1. 本项目研究问题摘要", state["research_summary"], "", "## 2. 逐篇论文分析表"]
     papers = state["paper_analysis"]
     if papers:

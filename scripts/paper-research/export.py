@@ -498,6 +498,9 @@ def translate_local_queue(state, context, recipe, command, bridge):
     # Each worker saves its outputs before it takes the next queued paper.
     with ThreadPoolExecutor(max_workers=recipe["CONCURRENCY"]) as pool:
         results = list(pool.map(translate, papers, (copy_context() for _ in papers)))
+    if papers and not any(ok for ok, _ in results):
+        notes = "\n".join(note for _, note in results)
+        raise RuntimeError(f"论文翻译失败，{len(papers)} 篇均未生成可保存的双版本译稿。\n{notes}")
     return translation_summary(results, state["lookup_errors"])
 
 

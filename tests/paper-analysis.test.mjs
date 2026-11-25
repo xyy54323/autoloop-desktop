@@ -764,6 +764,53 @@ print(json.dumps(final,ensure_ascii=False))
   assert.equal((await run("incomplete")).blocked_before_review, true);
 });
 
+test("paper research fails instead of reporting success when no translation was saved", { skip: !existsSync(python) }, async t => {
+  const folder = await temp(t);
+  const exportScript = path.join(root, "scripts/paper-research/export.py");
+  await exec(python, ["-B", "-c", `
+import runpy, sys
+from pathlib import Path
+
+workspace = runpy.run_path(sys.argv[1])
+root = Path(sys.argv[2])
+source = root / "原文.pdf"
+source.write_bytes(b"%PDF-1.7\\n%%EOF\\n")
+state = {"papers": [{"key": "P1", "path": str(source), "title": "Paper"}], "lookup_errors": []}
+context = type("Context", (), {"request": {"runDirectory": str(root / "run")}})()
+recipe = {"CONCURRENCY": 1, "translate_fragments": lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("Agent 执行超时"))}
+try:
+    workspace["translate_local_queue"](state, context, recipe, [], "")
+except RuntimeError as error:
+    assert "论文翻译失败" in str(error) and "1 篇" in str(error), str(error)
+    print("translation failure ok")
+else:
+    raise AssertionError("zero translations did not fail")
+`, exportScript, folder]);
+});
+
+test("paper research rejects a report when every paper failed evidence verification", { skip: !existsSync(python) }, async t => {
+  const folder = await temp(t);
+  await exec(python, ["-B", "-c", `
+import runpy, sys
+
+tool = runpy.run_path(sys.argv[1])
+state = {
+    "research_summary": "研究问题",
+    "paper_analysis": [{"id": "P1", "key": "K1", "title": "Paper", "doi": "", "error": "分析 Agent 调用失败"}],
+    "paper_issues": [],
+    "existing_contributions": {},
+    "innovations": [],
+}
+try:
+    tool["report"](state)
+except ValueError as error:
+    assert "全部论文均未生成可核对的原文证据" in str(error)
+    print("report failure ok")
+else:
+    raise AssertionError("a report was produced without verified evidence")
+`, script]);
+});
+
 test("the literature report retains all 30 papers and every field across Feishu replies", { skip: !existsSync(pdfPython) }, async () => {
   const { stdout } = await exec(pdfPython, ["-B", "-c", `
 import json, runpy, sys
