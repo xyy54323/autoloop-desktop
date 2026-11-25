@@ -19,6 +19,13 @@ from urllib.request import url2pathname
 
 CONCURRENCY = 5
 
+# Each PDF fragment is one Agent turn. Long academic paragraphs can take several
+# minutes on a slow provider, so keep the Agent limit below the pdf2zh worker
+# timeout: the Agent must fail first and leave its real error in harness.failed
+# instead of pdf2zh silently killing the request.
+SEGMENT_AGENT_TIMEOUT_MINUTES = 12
+SEGMENT_WORKER_TIMEOUT_SECONDS = 13 * 60
+
 
 def find_record(zotero, common, reference):
     doi = common["normalized_doi"](reference)
@@ -155,7 +162,7 @@ def translate_pdf(source, folder, command, node_executable, bridge, translate, m
         env.pop("ELECTRON_RUN_AS_NODE", None)
         result = subprocess.run(
             [*command, str(copied), "--clitranslator", "--clitranslator-command", launcher,
-             "--clitranslator-timeout", "180", "--lang-in", "en", "--lang-out", "zh-CN",
+             "--clitranslator-timeout", str(SEGMENT_WORKER_TIMEOUT_SECONDS), "--lang-in", "en", "--lang-out", "zh-CN",
              "--watermark-output-mode", "no_watermark", "--qps", "1", "--pool-max-workers", "1",
              "--output", str(folder), *flags],
             cwd=folder, env=env, capture_output=True, encoding="utf-8", errors="replace",
@@ -194,7 +201,7 @@ def translate_fragments(source, scratch, context, command, bridge, missing, *, p
             data["paper_id"] = paper_key
         outcome = callback_context.run(
             context.agent, node["agentId"], node["prompt"], "paper_segment",
-            data, list(data), context_key="", cwd=str(scratch), timeout=5,
+            data, list(data), context_key="", cwd=str(scratch), timeout=SEGMENT_AGENT_TIMEOUT_MINUTES,
         )
         return outcome["paper_segment"]
 

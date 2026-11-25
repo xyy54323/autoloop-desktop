@@ -788,6 +788,24 @@ else:
 `, exportScript, folder]);
 });
 
+test("paper translation gives each fragment enough time and fails the Agent first", { skip: !existsSync(python) }, async t => {
+  const folder = await temp(t);
+  await exec(python, ["-B", "-c", `
+import runpy, sys
+
+tool = runpy.run_path(sys.argv[1])
+agent_minutes = tool["SEGMENT_AGENT_TIMEOUT_MINUTES"]
+worker_seconds = tool["SEGMENT_WORKER_TIMEOUT_SECONDS"]
+assert agent_minutes * 60 < worker_seconds, (agent_minutes, worker_seconds)
+assert agent_minutes >= 10, agent_minutes
+source = open(sys.argv[1], encoding="utf-8").read()
+assert '"--clitranslator-timeout", str(SEGMENT_WORKER_TIMEOUT_SECONDS)' in source
+assert "timeout=SEGMENT_AGENT_TIMEOUT_MINUTES" in source
+assert "timeout=5," not in source and '"180"' not in source
+print("segment timeouts ok")
+`, translation], { cwd: folder });
+});
+
 test("paper research rejects a report when every paper failed evidence verification", { skip: !existsSync(python) }, async t => {
   const folder = await temp(t);
   await exec(python, ["-B", "-c", `
