@@ -634,8 +634,8 @@ class Fixture(runtime.WorkflowContext):
                     idea,
                 ],
                 "implemented_ideas":[
-                    {**idea,"title":"已实现的会话快照","project_status":"implemented",
-                     "proposal":"保留会话启动时的设备快照并在失配时拒绝复用","project_difference":"论文未覆盖按会话保存设备快照",
+                    {**idea,"title":"会话级隔离","project_status":"implemented",
+                     "proposal":"按设备会话隔离实验","project_difference":"论文未覆盖按设备会话隔离",
                      "evidence_ids":["P1.unsolved.1"]},
                 ],
             })}
@@ -739,7 +739,7 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.output, /实验方法\*\*　使用留出测试集（PDF 第 1 页）/);
   assert.match(state.output, /未解决的问题\*\*　缺少跨测试集验证（PDF 第 1 页）/);
   assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
-  assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*[^\n]*\n- \*\*已实现的会话快照\*\*.*保留会话启动时的设备快照[^\n]*证据不足/);
+  assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*[^\n]*证据不足/);
   assert.match(state.output, /## 待实现研究方向\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
   assert.doesNotMatch(state.output, /## 待实现研究方向\n\n(?:(?!## ).)*已实现的会话快照/s);
   assert.match(state.output, /## 新颖性检查[\s\S]*跨环境对照\*\* · 证据不足[\s\S]*Nearest lab work[\s\S]*PDF 第 1 页/);

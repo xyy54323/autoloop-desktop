@@ -387,6 +387,10 @@ def project_comparison_ids(state):
     return {row["evidence_id"] for row in state["existing_contributions"].get("project_comparisons", [])}
 
 
+def title_key(value):
+    return re.sub(r"[\s·/\\\-—_:：,，、()（）]", "", summarize_text(value)).casefold()
+
+
 def synthesize(state, context, agent, prompt, literature_only=False):
     evidence = (literature_limitations(state) if literature_only else
                 [claim for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])])
@@ -407,6 +411,7 @@ def synthesize(state, context, agent, prompt, literature_only=False):
     if draft.get("implemented_ideas") is not None or draft.get("unimplemented_ideas") is not None:
         raw_ideas = [*list(draft.get("implemented_ideas") or []), *list(draft.get("unimplemented_ideas") or [])]
     ideas = []
+    seen_titles = set()
     fields = ("title", "proposal") if literature_only else ("title", "project_problem", "gap", "proposal", "experiment")
     for raw in raw_ideas if isinstance(raw_ideas, list) else []:
         if not isinstance(raw, dict) or not isinstance(raw.get("evidence_ids"), list):
@@ -414,7 +419,7 @@ def synthesize(state, context, agent, prompt, literature_only=False):
         cited = list(dict.fromkeys(key for key in raw["evidence_ids"] if isinstance(key, str) and key in evidence_ids))
         idea = {key: summarize_text(raw.get(key)) for key in fields}
         method = method_innovation(raw)
-        if literature_only and (not method or any(item["title"] == idea["title"] for item in ideas)):
+        if literature_only and (not method or title_key(idea["title"]) in seen_titles):
             continue
         if cited and all(idea.values()):
             difference = summarize_text(raw.get("project_difference"))
@@ -433,8 +438,25 @@ def synthesize(state, context, agent, prompt, literature_only=False):
                           "search_terms": list(terms)[:3], "project_source": source if confirmed else None,
                           "project_difference": difference if confirmed else "",
                           **({"experiment": summarize_text(raw.get("experiment"))} if plan else {})})
+            seen_titles.add(title_key(idea["title"]))
         if len(ideas) == 3:
             break
+    if literature_only and known_project:
+        for item in state.get("existing_contributions", {}).get("items", []):
+            if len(ideas) >= 3:
+                break
+            if item.get("comparison") != "different" or title_key(item["title"]) in seen_titles:
+                continue
+            source = item.get("source")
+            closest = item.get("closest") or {}
+            evidence_ids = [closest.get("id")] if closest.get("id") in evidence_ids else []
+            if not source or not evidence_ids or not all((item.get("title"), item.get("implementation"))):
+                continue
+            ideas.append({"title": item["title"], "proposal": item["implementation"], "id": f"I{len(ideas) + 1}",
+                          "evidence_ids": evidence_ids[:8], "status": "待核查", "project_status": "implemented",
+                          "search_terms": [], "project_source": source,
+                          "project_difference": item.get("difference", "")})
+            seen_titles.add(title_key(item["title"]))
     return {**update, "innovations": ideas}
 
 
