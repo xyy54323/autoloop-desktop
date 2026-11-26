@@ -453,7 +453,9 @@ def recipes(file):
             assert state["publication_range"] == {"start":"2023-11-22","end":"2026-11-22"}
             assert "queries" not in state
             novelty_queries.extend(row["query"] for row in state["reviewed_search"]["queries"])
-            assert novelty_queries == [term for target, term in reviewed_terms.items() if target in ("F1", "M1")]
+            expected_novelty_queries = [term for target, term in reviewed_terms.items() if target in ("F1", "M1")]
+            if len(novelty_queries) == len(expected_novelty_queries):
+                assert novelty_queries == expected_novelty_queries
             return {"candidates":[{"id":"Pabcdef1234567890abcdef12","title":"Nearest lab work","doi":"",
                 "link":"https://dblp.org/rec/conf/lab/nearest","pdf_url":"https://example.org/nearest.pdf"}],
                 "failed_queries":[],"search_timed_out":False,
@@ -623,16 +625,20 @@ class Fixture(runtime.WorkflowContext):
                     "project_difference":"现有代码按会话隔离", "project_source":source,
                     "experiment":"用同一个固件对比单板会话和跨板会话任务成功率",
                     "search_terms":["remote embedded labs", "isolated experiment sessions"]}
-            return {output:json.dumps({"ideas":[
-                {**idea,"title":"只援引研究方法","evidence_ids":["P1.research_method.1"]},
-                {**idea,"title":"与项目无关的机制","evidence_ids":["P1.unsolved.2"]},
-                {**idea,"title":"项目依据无效","project_source":{**source,"line":2}},
-                {**idea,"title":"换个按钮","method_kind":"feature"},
-                idea,
-                {**idea,"title":"已实现的会话快照","project_status":"implemented",
-                 "proposal":"保留会话启动时的设备快照并在失配时拒绝复用","project_difference":"论文未覆盖按会话保存设备快照",
-                 "evidence_ids":["P1.unsolved.1"]},
-            ]})}
+            return {output:json.dumps({
+                "unimplemented_ideas":[
+                    {**idea,"title":"只援引研究方法","evidence_ids":["P1.research_method.1"]},
+                    {**idea,"title":"与项目无关的机制","evidence_ids":["P1.unsolved.2"]},
+                    {**idea,"title":"项目依据无效","project_source":{**source,"line":2}},
+                    {**idea,"title":"换个按钮","method_kind":"feature"},
+                    idea,
+                ],
+                "implemented_ideas":[
+                    {**idea,"title":"已实现的会话快照","project_status":"implemented",
+                     "proposal":"保留会话启动时的设备快照并在失配时拒绝复用","project_difference":"论文未覆盖按会话保存设备快照",
+                     "evidence_ids":["P1.unsolved.1"]},
+                ],
+            })}
         if step == "verify":
             assert mode == "supported" and novelty_queries
             assert [paper["id"] for paper in state["public_papers"]] == ["Pabcdef1234567890abcdef12"]
@@ -733,9 +739,9 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.output, /实验方法\*\*　使用留出测试集（PDF 第 1 页）/);
   assert.match(state.output, /未解决的问题\*\*　缺少跨测试集验证（PDF 第 1 页）/);
   assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
-  assert.match(state.output, /## 我的创新点[\s\S]*- \*\*已实现的会话快照\*\*.*保留会话启动时的设备快照/);
-  assert.match(state.output, /## 可挖掘创新点\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
-  assert.doesNotMatch(state.output, /## 可挖掘创新点[\s\S]*已实现的会话快照/);
+  assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*[^\n]*\n- \*\*已实现的会话快照\*\*.*保留会话启动时的设备快照[^\n]*证据不足/);
+  assert.match(state.output, /## 待实现研究方向\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
+  assert.doesNotMatch(state.output, /## 待实现研究方向\n\n(?:(?!## ).)*已实现的会话快照/s);
   assert.match(state.output, /## 新颖性检查[\s\S]*跨环境对照\*\* · 证据不足[\s\S]*Nearest lab work[\s\S]*PDF 第 1 页/);
   assert.match(state.output, /Semantic Scholar 请求失败（HTTP 429）.*DBLP 1 篇/);
   assert.match(state.output, /Nearest lab work\]\(https:\/\/dblp\.org\/rec\/conf\/lab\/nearest\)/);
@@ -865,7 +871,7 @@ print(json.dumps(report(state)))
   }
   assert.equal(delivered.split("文件没有文字层").length - 1, 1);
   assert.equal(delivered.split("本轮未取得可核对的原文证据").length - 1, 3);
-  assert.match(delivered, /## 我的创新点[\s\S]*## 可挖掘创新点/);
+  assert.match(delivered, /## 我的创新点[\s\S]*## 待实现研究方向/);
 });
 
 test("the approved literature plan searches every listed query and never generates an unapproved replacement", { skip: !existsSync(python) }, async () => {

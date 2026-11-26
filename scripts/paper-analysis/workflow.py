@@ -402,7 +402,10 @@ def synthesize(state, context, agent, prompt, literature_only=False):
         prompt += "\n候选额外填写 experiment，以一句话说明对照组、指标和准备验证的假设。"
     kwargs = {"cwd": context.request["runDirectory"]} if plan.get("mode") == "仅按研究方向" else {}
     update = context.agent(agent, prompt, "paper_draft", state, ["research_summary", "paper_analysis", "existing_contributions"], **kwargs)
-    raw_ideas = decoded_object(update.pop("paper_draft")).get("ideas")
+    draft = decoded_object(update.pop("paper_draft"))
+    raw_ideas = draft.get("ideas")
+    if draft.get("implemented_ideas") is not None or draft.get("unimplemented_ideas") is not None:
+        raw_ideas = [*list(draft.get("implemented_ideas") or []), *list(draft.get("unimplemented_ideas") or [])]
     ideas = []
     fields = ("title", "proposal") if literature_only else ("title", "project_problem", "gap", "proposal", "experiment")
     for raw in raw_ideas if isinstance(raw_ideas, list) else []:
@@ -559,14 +562,9 @@ def verify(state, context, agent, prompt, zotero_script, command, python=None):
     if not ideas or python is None:
         return {}
     common = run_path(zotero_script)
-    pending = [idea for idea in ideas if idea.get("project_status") != "implemented"]
     checked = {idea["id"]: verify_idea(idea, state, context, agent, prompt, common, command, python)
-               for idea in pending}
-    return {"innovations": [
-        {**idea, "status": "已实现项目贡献"} if idea.get("project_status") == "implemented"
-        else checked.get(idea["id"], idea)
-        for idea in ideas
-    ]}
+               for idea in ideas}
+    return {"innovations": [checked.get(idea["id"], idea) for idea in ideas]}
 
 
 def markdown_cell(value):
@@ -607,7 +605,6 @@ def brief_line(text):
 
 def novelty_report(ideas):
     lines = ["", "## 新颖性检查", ""]
-    ideas = [idea for idea in ideas if idea.get("project_status") != "implemented"]
     if not ideas:
         return [*lines, "本轮没有需检查的候选。"]
     for idea in ideas:
@@ -752,16 +749,19 @@ def literature_report(state):
     for item in contributions:
         closest = item["closest"]
         paper = papers_by_id.get(closest["id"].split(".", 1)[0], closest)
+        novelty = next((idea for idea in state["innovations"]
+                        if idea.get("project_status") == "implemented" and idea.get("title") == item["title"]), {})
+        novelty_text = " · " + ("证据不足" if novelty.get("status") == "待核查" else literature_text(novelty.get("status", "待核查"))) if novelty else ""
         lines.append(f"- **{literature_text(item['title'])}**　{brief_line(item['implementation'])}。 "
                      f"{literature_citation(paper, closest['page'], '对照论文')} · {file_reference(item['source'])}"
-                     + linked_functions([closest["id"]]))
+                     + linked_functions([closest["id"]]) + novelty_text)
 
     if plan and direction_only:
         lines.extend(["", "## 文献空白", "", *(
             [f"- {brief_line(claim['claim'])} · {literature_citation(papers_by_id[key.split('.', 1)[0]], claim['page'])}"
              for key, claim in gaps.items()] or ["本轮没有取得可核对的文献空白证据。"]),
         ])
-    lines.extend(["", "## 可挖掘创新点", ""])
+    lines.extend(["", "## 待实现研究方向", ""])
     eligible = gaps if direction_only else comparisons
     proposals = []
     for idea in state["innovations"]:
@@ -776,7 +776,7 @@ def literature_report(state):
                          + linked_functions(ids))
         if idea.get("experiment"):
             proposals.append(f"  - 验证实验 · {literature_text(idea['experiment'])}")
-    lines.extend(proposals or ["本轮没有证据充分、可与项目或研究方向直接对应的创新点。"])
+    lines.extend(proposals or ["本轮没有证据充分、可与项目或研究方向直接对应的待实现方向。"])
     lines.extend(novelty_report(state["innovations"]))
     return {"output": "\n".join(lines)}
 

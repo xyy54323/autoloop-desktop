@@ -33,9 +33,9 @@ const literaturePrompts = {
     "禁止评价项目不足、要求追加验证、建议改进或声称首创。",
   ].join("\n"),
   synthesize: [
-    "只列「可挖掘创新点」，从当前项目已有做法出发。" + methodCriteria,
-    "只返回 JSON 对象 {ideas: [...]}，至多三项。每项包含 title、method_kind（new_method 或 method_improvement）、impact（该项目做法解决的核心问题）、proposal（一句白话）和 evidence_ids。有项目工作区时 evidence_ids 只能取 existing_contributions.project_comparisons 里的 evidence_id；只提供方向时可用已核对的作者局限或实验未覆盖。无法对照时返回空数组。",
-    "有项目工作区时，只读确认机制适用于用户实际开展的任务，并判断它是项目已经实现的可复用方法还是尚待尝试的方案。填写 project_status（implemented、unimplemented 或 unknown）、project_difference（与文献机制的实质区别）和 project_source（支持该判断的项目文件相对路径 path、起始行号 line、连续原文 quote）。已经实现的做法也要返回，不要把 implemented 当成排除条件；仅有研究方向时填 unknown。",
+    "从当前项目已有做法和文献空白出发，分别列出值得核查的已实现方法与待实现研究方向。" + methodCriteria,
+    "只返回 JSON 对象 {implemented_ideas: [...], unimplemented_ideas: [...]}, 两组各至多三项；为兼容旧流程也可只返回 {ideas: [...]}。每项包含 title、method_kind（new_method 或 method_improvement）、impact（该项目做法解决的核心问题）、proposal（一句白话）和 evidence_ids。implemented_ideas 写项目已经实现、值得做新颖性核查的方法；unimplemented_ideas 写当前项目尚未实现、可继续研究的方案。有项目工作区时 evidence_ids 只能取 existing_contributions.project_comparisons 里的 evidence_id；只提供方向时可用已核对的作者局限或实验未覆盖。无法对照时返回空数组。",
+    "有项目工作区时，只读确认机制适用于用户实际开展的任务。填写 project_status（implemented、unimplemented 或 unknown）、project_difference（与文献机制的实质区别）和 project_source（支持该判断的项目文件相对路径 path、起始行号 line、连续原文 quote）。每组中的 project_status 必须与组名一致；仅有研究方向时填 unknown。",
     "每项给两到三条通用英文 search_terms，用于检索机制和等价做法。禁止包含项目名、私有信息、内部标识、代码、路径或文件内容。禁止输出项目不足、整改建议、实验计划或首创结论。",
   ].join("\n"),
 };
