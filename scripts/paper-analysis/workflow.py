@@ -608,6 +608,10 @@ def literature_text(text):
     return re.sub(r"([\\`*_\[\]<>&!~])", r"\\\1", " ".join(text.split()))
 
 
+def markdown_table_cell(value):
+    return summarize_text(value, 1200).replace("|", r"\|").replace("\n", " ")
+
+
 def literature_citation(paper, page=None, label=None):
     doi = paper.get("doi")
     link = "https://doi.org/" + quote(doi, safe="/") if doi else paper_link(paper)
@@ -740,32 +744,43 @@ def literature_report(state):
     lines = []
     if plan:
         lines.extend(["## 研究问题摘要", "", literature_text(plan["summary"]), "", "技术范围 · " + literature_text(plan["domain"]), ""])
-    lines.extend(["## 逐篇论文分析", "", f"本轮共 {len(papers)} 篇。"])
-    for paper in sorted(papers, key=lambda row: row["id"] not in ranked):
-        published = f"（{paper['date']}）" if paper.get("date") else ""
-        lines.extend(["", f"### {paper['id']} · {literature_citation(paper)}{published}", ""])
+    lines.extend(["## 逐篇论文分析", "", f"本轮共 {len(papers)} 篇。", ""])
+    headers = ["论文", "发表日期", "原文核对", "解决了什么问题", "研究方法", "实验方法", "未解决的问题", "纳入依据"]
+    lines.extend(["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"])
+    sorted_papers = sorted(papers, key=lambda row: row["id"] not in ranked)
+    for paper in sorted_papers:
+        published = paper.get("date") or "—"
         if paper.get("error"):
-            lines.append(f"原文核对情况：{literature_text(paper['error'])}")
-            lines.append("")
+            status = f"无法读取 · {paper['error']}"
         elif paper.get("partial"):
-            lines.extend(["下列结论以已读取的原文页为限。", ""])
+            status = "部分核对 · 结论以已读取页为限"
+        else:
+            status = "已核对"
         algorithms = [claim for claim in paper.get("research_method", []) if claim.get("kind") == "算法"]
         methods = algorithms or paper.get("experimental_method", [])
         limits = [claim for claim in paper.get("unsolved", []) if claim["id"] in gaps]
-        fields = [("解决了什么问题", paper.get("solved", [])), ("用了什么方法", methods), ("未解决的问题", limits)]
-        if plan:
-            fields[1:2] = [("研究方法", paper.get("research_method", [])), ("实验方法", paper.get("experimental_method", []))]
-        for label, claims in fields:
-            if claims:
-                claim = claims[0]
-                detail = f"{brief_line(claim['claim'])}（PDF 第 {claim['page']} 页）"
-            else:
-                detail = "本轮未取得可核对的原文证据。"
-            lines.append(f"- **{label}**　{detail}")
+        fields = [paper.get("solved", []), paper.get("research_method", []), methods, limits]
+
+        def claim_cell(claims):
+            entries = [f"{brief_line(claim['claim'])}（PDF 第 {claim['page']} 页）" for claim in claims[:2]]
+            return markdown_table_cell("；".join(entries)) if entries else "—"
+
+        matches = []
         for target, reason in paper.get("research_matches", {}).items():
             name = functions.get(targets_to_function.get(target))
             label = f"{target} · {name}" if name else target
-            lines.append(f"- **纳入依据 · {literature_text(label)}**　{literature_text(reason)}")
+            matches.append(f"{literature_text(label)}：{literature_text(reason)}")
+        cells = [
+            literature_citation(paper, label=f"{paper['id']} · {paper['title']}"),
+            markdown_table_cell(published),
+            markdown_table_cell(status),
+            claim_cell(fields[0]),
+            claim_cell(fields[1]),
+            claim_cell(fields[2]),
+            claim_cell(fields[3]),
+            markdown_table_cell("；".join(matches)) if matches else "—",
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
     if state.get("paper_issues"):
         lines.extend(["", "原文核对记录", ""])
         lines.extend(f"- {literature_text(issue['reference'])} · {literature_text(issue['reason'])}"

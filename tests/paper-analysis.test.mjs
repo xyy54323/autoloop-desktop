@@ -734,10 +734,11 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(reviewed, /F1 连接独占实验位[\s\S]*有实现依据，实测待核对/);
   assert.match(state.output, /对比单板会话和跨板会话任务成功率/);
   assert.match(state.output, /## 逐篇论文分析\n\n发表日期范围 .+ 至 .+。\n\n本轮共 1 篇/);
-  assert.match(state.output, /\[Open embedded lab\]\(https:\/\/doi\.org\/10\.1234\/example\)/);
-  assert.match(state.output, /解决了什么问题\*\*　测得当前样本集的精确率（PDF 第 1 页）/);
-  assert.match(state.output, /实验方法\*\*　使用留出测试集（PDF 第 1 页）/);
-  assert.match(state.output, /未解决的问题\*\*　缺少跨测试集验证（PDF 第 1 页）/);
+  assert.match(state.output, /\| 论文 \| 发表日期 \| 原文核对 \| 解决了什么问题 \| 研究方法 \| 实验方法 \| 未解决的问题 \| 纳入依据 \|/);
+  assert.match(state.output, /\[P1 · Open embedded lab\]\(https:\/\/doi\.org\/10\.1234\/example\)/);
+  assert.match(state.output, /测得当前样本集的精确率（PDF 第 1 页）[^\n]*\|/);
+  assert.match(state.output, /使用留出测试集（PDF 第 1 页）[^\n]*\|/);
+  assert.match(state.output, /缺少跨测试集验证（PDF 第 1 页）[^\n]*\|/);
   assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
   assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*[^\n]*证据不足/);
   assert.match(state.output, /## 待实现研究方向\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
@@ -864,13 +865,11 @@ print(json.dumps(report(state)))
   const replies = markdownResultPosts(output, 112).map(message => message.post.zh_cn.content[0][0].text);
   assert(replies.length > 1);
   const delivered = replies.join("\n\n");
-  assert(delivered.indexOf("### P30 ·") < delivered.indexOf("### P1 ·"));
-  assert.equal((delivered.match(/^### P\d+ ·/gm) || []).length, 30);
-  for (const field of ["解决了什么问题", "用了什么方法", "未解决的问题"]) {
-    assert.equal(delivered.split(`**${field}**`).length - 1, 30);
-  }
+  assert(delivered.indexOf("P30 · 论文 30") < delivered.indexOf("P1 · 论文 01"));
+  assert.match(delivered, /\| 论文 \| 发表日期 \| 原文核对 \| 解决了什么问题 \| 研究方法 \| 实验方法 \| 未解决的问题 \| 纳入依据 \|/);
+  assert.equal((delivered.match(/\[P\d+ · 论文 \d+\]/g) || []).length, 30);
   assert.equal(delivered.split("文件没有文字层").length - 1, 1);
-  assert.equal(delivered.split("本轮未取得可核对的原文证据").length - 1, 3);
+  assert.equal((delivered.match(/PDF 第 2 页/g) || []).length, 116);
   assert.match(delivered, /## 我的创新点[\s\S]*## 待实现研究方向/);
 });
 

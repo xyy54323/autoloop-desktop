@@ -618,9 +618,32 @@ def export_report(state, context, default_workspace, include_details=True):
         text = text.replace("## 逐篇论文分析\n", f"## 逐篇论文分析\n\n发表日期范围 {window['start']} 至 {window['end']}。\n", 1)
     if include_details and (state["paper_files"] or state["paper_file_issues"]):
         lines = ["## 本轮论文文件"]
-        for paper in state["paper_files"]:
-            links = "、".join(f"[{file['label']}]({quote(file['path'])})" for file in paper["files"])
+        refs = [value for value in state.get("downloaded_refs", []) if isinstance(value, str) and value.strip()]
+        library_dirs = set()
+        for index, paper in enumerate(state["paper_files"]):
+            source = Path(refs[index]).resolve() if index < len(refs) else None
+            source = source if source and source.is_file() else None
+            if source:
+                library_dirs.add(str(source.parent.parent))
+            available = []
+            if source:
+                for label, file in [("原文", source),
+                                    *((Path(name).stem, source.with_name(name)) for name in VERSIONS.values())]:
+                    if file.is_file():
+                        available.append((label, file))
+            if not available:
+                available = [(file["label"], folder / file["path"]) for file in paper["files"]]
+            links = []
+            for label, file in available:
+                try:
+                    path = quote(Path(relpath(file.resolve(), folder.resolve())).as_posix())
+                except (OSError, ValueError):
+                    path = file.resolve().as_uri()
+                links.append(f"[{label}]({path})")
+            links = "、".join(links)
             lines.append(f"- {markdown_text(paper['title'])} · {links}")
+        if library_dirs:
+            lines.insert(1, "- 文献保存目录 · " + "、".join(f"`{markdown_text(path)}`" for path in sorted(library_dirs)))
         if state["paper_file_issues"]:
             lines.extend(["", "附件导出情况", *[f"- {markdown_text(issue)}" for issue in state["paper_file_issues"]]])
         text = "\n\n".join(filter(None, [text, "\n".join(lines)]))
