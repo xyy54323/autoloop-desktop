@@ -392,9 +392,10 @@ def title_key(value):
 
 
 def synthesize(state, context, agent, prompt, literature_only=False):
-    evidence = (literature_limitations(state) if literature_only else
-                [claim for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])])
+    all_evidence = [claim for paper in state["paper_analysis"] for field in FIELDS for claim in paper.get(field, [])]
+    evidence = literature_limitations(state) if literature_only else all_evidence
     evidence_ids = {claim["id"] for claim in evidence}
+    all_evidence_ids = {claim["id"] for claim in all_evidence}
     known_project = not state["existing_contributions"].get("note", "").startswith("只提供了研究方向")
     if literature_only and known_project:
         evidence_ids &= project_comparison_ids(state)
@@ -449,7 +450,7 @@ def synthesize(state, context, agent, prompt, literature_only=False):
                 continue
             source = item.get("source")
             closest = item.get("closest") or {}
-            evidence_ids = [closest.get("id")] if closest.get("id") in evidence_ids else []
+            evidence_ids = [closest.get("id")] if closest.get("id") in all_evidence_ids else []
             if not source or not evidence_ids or not all((item.get("title"), item.get("implementation"))):
                 continue
             ideas.append({"title": item["title"], "proposal": item["implementation"], "id": f"I{len(ideas) + 1}",
@@ -538,7 +539,9 @@ def verify_idea(idea, state, context, agent, prompt, common, command, python):
     if plan:
         queries = approved_novelty_queries(idea, state)
         if not queries:
-            return {**idea, "verification_note": "已批准的检索式未覆盖候选所引用的论文主题。"}
+            citations = idea.get("evidence_ids", [])
+            fallback = {**idea, "verification_evidence": citations, "prior_art": [], "verification_search_summary": []}
+            return {**fallback, "verification_note": "已批准的检索式未覆盖候选所引用的论文主题。"}
         window = plan.get("publication_range") or {}
         if not window.get("start") or not window.get("end"):
             return {**idea, "verification_note": "缺少本轮已批准检索的发表日期范围。"}
@@ -635,6 +638,8 @@ def novelty_report(ideas):
         if "search_hits" in idea:
             lines.append(f"  - 核查范围 · {len(idea['verification_queries'])} 条检索式，"
                          f"{idea['search_hits']} 篇候选文献，{idea['fulltexts_checked']} 篇有可核对的全文引文。")
+        elif idea.get("verification_evidence"):
+            lines.append(f"  - 核查范围 · 已批准的检索式未覆盖所引用的 {len(idea['verification_evidence'])} 条论文证据。")
         lines.extend("  " + row for row in idea.get("verification_search_summary", []))
         for work in idea.get("prior_art", []):
             comparison = "机制等价" if work["comparison"] == "equivalent" else "机制差异"
