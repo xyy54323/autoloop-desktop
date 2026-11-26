@@ -602,7 +602,7 @@ class Fixture(runtime.WorkflowContext):
             items = [{"title":"会话级隔离","method_kind":"method_improvement","impact":"防止不同学生的任务互相干扰",
                       "implementation":"按设备会话隔离实验", "source":source,
                       "closest_evidence_id":"P1.unsolved.1" if mode == "supported" else "P9.invented",
-                      "comparison":"different","difference":"验证单位落实到独立设备会话","missing":"项目整改建议"}]
+                      "comparison":"与论文机制存在差异","difference":"验证单位落实到独立设备会话","missing":"项目整改建议"}]
             matched = {"evidence_id":"P1.unsolved.1","relation":"同样面向独立设备会话","source":source}
             small = {**items[0], "title":"按钮改名", "method_kind":"configuration"}
             return {output:json.dumps({"items":[small,*items],"method_comparisons":[
@@ -629,6 +629,9 @@ class Fixture(runtime.WorkflowContext):
                 {**idea,"title":"项目依据无效","project_source":{**source,"line":2}},
                 {**idea,"title":"换个按钮","method_kind":"feature"},
                 idea,
+                {**idea,"title":"已实现的会话快照","project_status":"implemented",
+                 "proposal":"保留会话启动时的设备快照并在失配时拒绝复用","project_difference":"论文未覆盖按会话保存设备快照",
+                 "evidence_ids":["P1.unsolved.1"]},
             ]})}
         if step == "verify":
             assert mode == "supported" and novelty_queries
@@ -730,7 +733,9 @@ print(json.dumps(final,ensure_ascii=False))
   assert.match(state.output, /实验方法\*\*　使用留出测试集（PDF 第 1 页）/);
   assert.match(state.output, /未解决的问题\*\*　缺少跨测试集验证（PDF 第 1 页）/);
   assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
+  assert.match(state.output, /## 我的创新点[\s\S]*- \*\*已实现的会话快照\*\*.*保留会话启动时的设备快照/);
   assert.match(state.output, /## 可挖掘创新点\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
+  assert.doesNotMatch(state.output, /## 可挖掘创新点[\s\S]*已实现的会话快照/);
   assert.match(state.output, /## 新颖性检查[\s\S]*跨环境对照\*\* · 证据不足[\s\S]*Nearest lab work[\s\S]*PDF 第 1 页/);
   assert.match(state.output, /Semantic Scholar 请求失败（HTTP 429）.*DBLP 1 篇/);
   assert.match(state.output, /Nearest lab work\]\(https:\/\/dblp\.org\/rec\/conf\/lab\/nearest\)/);

@@ -277,6 +277,17 @@ def method_innovation(raw):
     return {"method_kind": kind, "impact": impact} if kind in ("new_method", "method_improvement") and impact else {}
 
 
+def comparison_verdict(raw):
+    value = summarize_text(raw).casefold()
+    if value in ("different", "covered", "uncertain"):
+        return value
+    if "different" in value or "不同" in value or "差异" in value:
+        return "different"
+    if "covered" in value or "覆盖" in value or "相同" in value or "等价" in value:
+        return "covered"
+    return "uncertain" if value else ""
+
+
 def contributions(state, context, agent, prompt, default_cwd, literature_only=False):
     root = Path(context.request["cwd"]).resolve()
     plan = state.get("reviewed_search", {})
@@ -325,7 +336,7 @@ def contributions(state, context, agent, prompt, default_cwd, literature_only=Fa
                 verified = {**values, "source": record}
         citation = citations.get(summarize_text(raw.get("closest_evidence_id")))
         difference = summarize_text(raw.get("difference")) if citation else ""
-        comparison = summarize_text(raw.get("comparison"))
+        comparison = comparison_verdict(raw.get("comparison"))
         if literature_only and (not difference or comparison != "different" or any(item["title"] == title for item in items)):
             continue
         items.append({"title": title, "implementation": implementation, "source": source, "experiment": verified,
@@ -395,7 +406,7 @@ def synthesize(state, context, agent, prompt, literature_only=False):
     ideas = []
     fields = ("title", "proposal") if literature_only else ("title", "project_problem", "gap", "proposal", "experiment")
     for raw in raw_ideas if isinstance(raw_ideas, list) else []:
-        if not isinstance(raw, dict) or not isinstance(raw.get("evidence_ids"), list) or raw.get("project_status") == "implemented":
+        if not isinstance(raw, dict) or not isinstance(raw.get("evidence_ids"), list):
             continue
         cited = list(dict.fromkeys(key for key in raw["evidence_ids"] if isinstance(key, str) and key in evidence_ids))
         idea = {key: summarize_text(raw.get(key)) for key in fields}
@@ -405,13 +416,17 @@ def synthesize(state, context, agent, prompt, literature_only=False):
         if cited and all(idea.values()):
             difference = summarize_text(raw.get("project_difference"))
             source = project_source(Path(context.request["cwd"]).resolve(), raw.get("project_source")) if known_project else None
-            confirmed = known_project and raw.get("project_status") == "unimplemented" and difference and source
+            status = summarize_text(raw.get("project_status"))
+            if not literature_only and status == "implemented":
+                continue
+            confirmed = known_project and status in ("implemented", "unimplemented") and difference and source
             if literature_only and known_project and not confirmed:
                 continue
             terms = raw.get("search_terms")
             terms = dict.fromkeys(term.strip().lower() for term in terms if isinstance(term, str) and
                                   re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 \-]{9,119}", term.strip())) if isinstance(terms, list) else {}
             ideas.append({**idea, **method, "id": f"I{len(ideas) + 1}", "evidence_ids": cited[:8], "status": "待核查",
+                          "project_status": status if confirmed else "unknown",
                           "search_terms": list(terms)[:3], "project_source": source if confirmed else None,
                           "project_difference": difference if confirmed else "",
                           **({"experiment": summarize_text(raw.get("experiment"))} if plan else {})})
@@ -544,7 +559,14 @@ def verify(state, context, agent, prompt, zotero_script, command, python=None):
     if not ideas or python is None:
         return {}
     common = run_path(zotero_script)
-    return {"innovations": [verify_idea(idea, state, context, agent, prompt, common, command, python) for idea in ideas]}
+    pending = [idea for idea in ideas if idea.get("project_status") != "implemented"]
+    checked = {idea["id"]: verify_idea(idea, state, context, agent, prompt, common, command, python)
+               for idea in pending}
+    return {"innovations": [
+        {**idea, "status": "已实现项目贡献"} if idea.get("project_status") == "implemented"
+        else checked.get(idea["id"], idea)
+        for idea in ideas
+    ]}
 
 
 def markdown_cell(value):
@@ -585,6 +607,7 @@ def brief_line(text):
 
 def novelty_report(ideas):
     lines = ["", "## 新颖性检查", ""]
+    ideas = [idea for idea in ideas if idea.get("project_status") != "implemented"]
     if not ideas:
         return [*lines, "本轮没有需检查的候选。"]
     for idea in ideas:
@@ -660,11 +683,21 @@ def literature_report(state):
     plan = state.get("reviewed_search", {})
     contributions = [item for item in existing.get("items", []) if item["comparison"] == "different" and item["closest"]]
     comparisons = {row["evidence_id"]: row for row in existing.get("project_comparisons", [])}
-    relevant = set(comparisons) | {item["closest"]["id"] for item in contributions}
     papers = state["paper_analysis"]
     papers_by_id = {paper["id"]: paper for paper in papers}
-    ranked = {evidence_id.split(".", 1)[0] for evidence_id in relevant}
     gaps = {claim["id"]: claim for claim in literature_limitations(state)}
+    for idea in state["innovations"]:
+        if idea.get("project_status") != "implemented" or not idea.get("project_source"):
+            continue
+        evidence_id = next((key for key in idea.get("evidence_ids", []) if key in gaps), "")
+        if not evidence_id or any(item["title"] == idea["title"] for item in contributions):
+            continue
+        contributions.append({"title": idea["title"], "implementation": idea["proposal"],
+                              "source": idea["project_source"],
+                              "closest": {"id": evidence_id, "page": gaps[evidence_id]["page"]},
+                              "difference": idea.get("project_difference", "")})
+    relevant = set(comparisons) | {item["closest"]["id"] for item in contributions}
+    ranked = {evidence_id.split(".", 1)[0] for evidence_id in relevant}
     functions = {row["id"]: row["name"] for row in plan.get("functions", [])}
     targets_to_function = {**{key: key for key in functions},
                            **{row["id"]: row["function_id"] for row in plan.get("methods", []) if row.get("function_id")}}
@@ -732,6 +765,8 @@ def literature_report(state):
     eligible = gaps if direction_only else comparisons
     proposals = []
     for idea in state["innovations"]:
+        if idea.get("project_status") == "implemented" or idea.get("status") == "已实现项目贡献":
+            continue
         ids = [key for key in idea["evidence_ids"] if key in eligible and key in gaps]
         if not ids or idea["status"] == "已有等价方案" or (not direction_only and not idea.get("project_source")):
             continue
