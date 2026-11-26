@@ -413,6 +413,7 @@ def synthesize(state, context, agent, prompt, literature_only=False):
         raw_ideas = [*list(draft.get("implemented_ideas") or []), *list(draft.get("unimplemented_ideas") or [])]
     ideas = []
     seen_titles = set()
+    counts = {"implemented": 0, "unimplemented": 0, "unknown": 0}
     fields = ("title", "proposal") if literature_only else ("title", "project_problem", "gap", "proposal", "experiment")
     for raw in raw_ideas if isinstance(raw_ideas, list) else []:
         if not isinstance(raw, dict) or not isinstance(raw.get("evidence_ids"), list):
@@ -431,6 +432,9 @@ def synthesize(state, context, agent, prompt, literature_only=False):
             confirmed = known_project and status in ("implemented", "unimplemented") and difference and source
             if literature_only and known_project and not confirmed:
                 continue
+            group = status if confirmed else "unknown"
+            if counts[group] >= 3:
+                continue
             terms = raw.get("search_terms")
             terms = dict.fromkeys(term.strip().lower() for term in terms if isinstance(term, str) and
                                   re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 \-]{9,119}", term.strip())) if isinstance(terms, list) else {}
@@ -439,12 +443,11 @@ def synthesize(state, context, agent, prompt, literature_only=False):
                           "search_terms": list(terms)[:3], "project_source": source if confirmed else None,
                           "project_difference": difference if confirmed else "",
                           **({"experiment": summarize_text(raw.get("experiment"))} if plan else {})})
+            counts[group] += 1
             seen_titles.add(title_key(idea["title"]))
-        if len(ideas) == 3:
-            break
     if literature_only and known_project:
         for item in state.get("existing_contributions", {}).get("items", []):
-            if len(ideas) >= 3:
+            if counts["implemented"] >= 3:
                 break
             if item.get("comparison") != "different" or title_key(item["title"]) in seen_titles:
                 continue
@@ -457,6 +460,7 @@ def synthesize(state, context, agent, prompt, literature_only=False):
                           "evidence_ids": evidence_ids[:8], "status": "待核查", "project_status": "implemented",
                           "search_terms": [], "project_source": source,
                           "project_difference": item.get("difference", "")})
+            counts["implemented"] += 1
             seen_titles.add(title_key(item["title"]))
     return {**update, "innovations": ideas}
 
