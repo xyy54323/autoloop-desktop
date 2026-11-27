@@ -233,7 +233,7 @@ def translate_slot(state, context, common, folder, command, bridge, index):
 
 def translate_worker(state, context, common, folder, command, bridge, slot):
     claims = Path(context.request["runDirectory"]) / "paper-translation-claims"
-    claims.mkdir(exist_ok=True)
+    claims.mkdir(parents=True, exist_ok=True)
     results = {}
     for index, paper in enumerate(state["papers"]):
         marker = claims / f"{paper['key']}.claim"

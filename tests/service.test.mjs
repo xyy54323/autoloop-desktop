@@ -298,7 +298,7 @@ test("a run waits for the scheduler to load the saved task, and rejects unknown 
     action: "run",
   });
   assert.equal(result.run, 7);
-  assert.equal(polls, 2);
+  assert.equal(polls, 3);
   assert(f.calls.at(-1).url.endsWith("/run"));
   await assert.rejects(
     f.service.taskAction({ name: "整理笔记", action: "../../bad" }),

@@ -92,7 +92,7 @@ function configureWorkspaceTranslation(flow, exporter, translator, workspace) {
   const args = queue
     ? source.agentProcedure?.match(/^return recipe\["translate_local_queue"\]\(state, context, translate, (.*)\)$/m)?.[1]
     : source.agentProcedure?.match(/^return recipe\["translate_local_(?:slot|worker)"\]\(state, context, translate, (.*), 0\)$/m)?.[1]
-      ?? source.agentProcedure?.match(/^return recipe\["translate_slot"\]\(state, context, common, zotero_file\.parent, (.*), 0\)$/m)?.[1];
+      ?? source.agentProcedure?.match(/^return recipe\["translate_(?:slot|worker)"\]\(state, context, common, zotero_file\.parent, (.*), 0\)$/m)?.[1];
   if (!args) throw new Error("无法识别已发布的论文翻译命令。");
   const slots = Array.from({ length: 8 }, (_, index) => ({
     ...source,
@@ -111,6 +111,7 @@ function configureWorkspaceTranslation(flow, exporter, translator, workspace) {
   archive.name = "汇总保存译稿";
   archive.x = 860;
   archive.y = 400;
+  archive.code = code(exporter, `return recipe["archive_local"](state)`);
   flow.nodes = [resolve, ...slots, archive];
   flow.edges = [
     { id: "start-resolve", source: "__start__", target: "resolve" },

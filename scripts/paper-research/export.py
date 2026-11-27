@@ -444,7 +444,7 @@ def translate_local_slot(state, context, recipe, command, bridge, index):
 
 def claim_local_paper(state, context):
     claims = Path(context.request["runDirectory"]) / "paper-translation-claims"
-    claims.mkdir(exist_ok=True)
+    claims.mkdir(parents=True, exist_ok=True)
     for paper in state["papers"]:
         marker = claims / f"{paper['key']}.claim"
         try:

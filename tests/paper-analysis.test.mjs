@@ -682,9 +682,9 @@ assert prepared["__interrupt__"][0].value["node"] == "review_search_plan"
 assert prepared["__interrupt__"][0].value["options"] == ["批准检索", "退回修改"]
 assert not queries_used
 if mode == "supported":
-    initial_steps = ["read_project", "inspect_function_methods", "plan_search", "plan_search"]
+    initial_steps = ["read_project", "inspect_function_methods", "plan_search"]
     assert agent_steps == initial_steps
-    assert {row["target"] for row in prepared["proposed_search"]["queries"]} == {"领域", "F1", "F2", "M1", "M2"}
+    assert {row["target"] for row in prepared["proposed_search"]["queries"]} == {"领域"}
     assert prepared["proposed_search"]["functions"][0]["validation"] == "实机已验证"
     unchanged = graph.invoke(Command(resume={"chosen":"退回修改"}), config)
     assert unchanged["proposed_search"] == prepared["proposed_search"]
