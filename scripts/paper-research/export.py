@@ -62,11 +62,21 @@ def valid_translation(source):
 VERSIONS = {"mono": "中文版.pdf", "dual": "中英对照版.pdf"}
 
 
+def research_archive_pdf(source, folder, filenames):
+    archive = folder.parent.resolve()
+    if not source.is_relative_to(archive):
+        return False
+    parts = source.relative_to(archive).parts
+    return (len(parts) == 4 and re.fullmatch(r"[a-zA-Z0-9_-]{1,81}", parts[0])
+            and parts[1] == "论文" and parts[3] in filenames)
+
+
 def workspace_pdf(value, context, default_workspace):
     folder = output_folder(context, default_workspace)
     workspace = Path(context.request["cwd"]).resolve()
     source = (workspace / value).resolve()
-    if not (source.is_relative_to(workspace) or source.is_relative_to(folder.resolve())):
+    if not (source.is_relative_to(workspace) or source.is_relative_to(folder.resolve())
+            or research_archive_pdf(source, folder, {"原文.pdf"})):
         raise ValueError("请使用工作区内的 PDF 文件。")
     if source.suffix.lower() != ".pdf" or not source.is_file():
         raise ValueError("工作区内找不到指定的 PDF。")
@@ -74,7 +84,8 @@ def workspace_pdf(value, context, default_workspace):
 
 
 def paper_metadata(source, folder):
-    if source.is_relative_to((folder / "论文").resolve()) and source.name == "原文.pdf":
+    if source.name == "原文.pdf" and (source.is_relative_to((folder / "论文").resolve())
+                                     or research_archive_pdf(source, folder, {"原文.pdf"})):
         metadata = source.with_name("文献信息.json")
         if metadata.is_file() and metadata.resolve().parent == source.parent and metadata.stat().st_size <= 10_000:
             try:
@@ -568,8 +579,11 @@ def list_local_papers(state, context, default_workspace):
             title = paper_metadata(source, folder)["title"]
             files = []
             for label, file in [("原文", source), *((Path(name).stem, source.with_name(name)) for name in VERSIONS.values())]:
-                if file.is_file() and file.resolve().is_relative_to(folder.resolve()):
-                    files.append({"label": label, "path": file.relative_to(folder).as_posix()})
+                target = file.resolve()
+                if target.parent == source.parent and target.is_file() and (
+                    target.is_relative_to(folder.resolve()) or research_archive_pdf(target, folder, {"原文.pdf", *VERSIONS.values()})
+                ):
+                    files.append({"label": label, "path": Path(relpath(target, folder)).as_posix()})
                 else:
                     issues.append(f"{title} · 本轮未取得{label}。")
             papers.append({"title": title, "files": files})
@@ -649,8 +663,9 @@ def paper_files_report(state, folder):
             links = []
             for file in paper["files"]:
                 target = (folder / file["path"]).resolve()
-                if target.is_relative_to(folder.resolve()) and target.is_file():
-                    links.append(f"[{file['label']}]({quote(file['path'])})")
+                if target.is_file() and (target.is_relative_to(folder.resolve())
+                                         or research_archive_pdf(target, folder, {"原文.pdf", *VERSIONS.values()})):
+                    links.append(f"[{file['label']}]({quote(Path(relpath(target, folder)).as_posix())})")
             lines.append(f"- {markdown_text(paper['title'])} · " + ("、".join(links) or "无可打开的文件"))
         if state.get("paper_file_issues"):
             lines.extend(["", "附件导出情况", *[f"- {markdown_text(issue)}" for issue in state["paper_file_issues"]]])
@@ -667,7 +682,11 @@ def report_with_date(text, window):
 def export_report(state, context, default_workspace, include_details=True):
     folder = output_folder(context, default_workspace)
     if sections := state.get("report_sections"):
-        library = paper_files_report(state, folder)
+        manifest = {}
+        if state.get("downloaded_refs"):
+            local = list_local_papers(state, context, default_workspace)
+            manifest = {key: local[key] for key in ("paper_files", "paper_file_issues")}
+        library = paper_files_report({**state, **manifest}, folder)
         if processing := state.get("processing_summary", "").strip():
             library += "\n\n## 检索、下载和翻译记录\n\n" + processing
         contents = {
@@ -680,7 +699,7 @@ def export_report(state, context, default_workspace, include_details=True):
         contents["研究结论.md"] += "\n\n## 相关文件\n\n" + index
         for name, content in contents.items():
             write_atomic(folder / name, lambda dest: dest.write((content.strip() + "\n").encode("utf-8")))
-        return {"report_path": str(folder / "研究结论.md"), "report_files": list(contents),
+        return {**manifest, "report_path": str(folder / "研究结论.md"), "report_files": list(contents),
                 "output": "文献研究已完成，已生成 4 份结果文件。请在任务执行详情中打开。"}
     text = report_with_date(state["output"].rstrip(), state.get("publication_range"))
     if include_details and (state["paper_files"] or state["paper_file_issues"]):

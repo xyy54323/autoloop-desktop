@@ -791,6 +791,44 @@ print(json.dumps(final,ensure_ascii=False))
   assert.equal((await run("incomplete")).blocked_before_review, true);
 });
 
+test("a checkpoint's previous-run originals keep their metadata and links in the new report", { skip: !existsSync(python) }, async t => {
+  const folder = await temp(t);
+  const exportScript = path.join(root, "scripts/paper-research/export.py");
+  await exec(python, ["-B", "-c", `
+import json, runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+recipe = runpy.run_path(sys.argv[1])
+base = Path(sys.argv[2]).resolve()
+workspace = base / "desk" / "paper-analysis-workspace"
+workspace.mkdir(parents=True)
+previous = base / "文献研究" / "previous-run" / "论文" / "W123"
+previous.mkdir(parents=True)
+source = previous / "原文.pdf"
+source.write_bytes(b"%PDF-1.4")
+(previous / "中文版.pdf").write_bytes(b"%PDF-1.4")
+info = {"title": "Prior embedded lab", "doi": "10.1234/reused", "date": "2025-05-01",
+        "research_matches": {"M1": "verified mechanism"}}
+(previous / "文献信息.json").write_text(json.dumps(info), encoding="utf8")
+context = SimpleNamespace(request={"cwd": str(workspace), "session": "new-run",
+                                   "runDirectory": str(base / "desk" / "runs" / "new-run")})
+state = {"downloaded_refs": [str(source)], "paper_files": [{"title": "Stale manifest", "files": []}],
+         "report_sections": {"conclusion": "# Summary", "analysis": "## 逐篇论文分析", "novelty": "# Novelty"}}
+paper, = recipe["prepare_local"](state, context, workspace)["paper_queue"]
+assert all(paper[key] == value for key, value in info.items())
+result = recipe["export_report"](state, context, workspace)
+manifest = (Path(result["report_path"]).parent / "论文与译稿清单.md").read_text(encoding="utf8")
+assert "Stale manifest" not in manifest and info["title"] in manifest
+assert "[原文](../previous-run/" in manifest and "[中文版](../previous-run/" in manifest
+assert "本轮未取得中英对照版" in manifest
+assert len(result["report_files"]) == 4
+foreign = base / "outside.pdf"
+foreign.write_bytes(b"%PDF-1.4")
+untrusted = recipe["prepare_local"]({"downloaded_refs": [str(foreign)]}, context, workspace)
+assert not untrusted["paper_queue"] and untrusted["paper_issues"]
+`, exportScript, folder]);
+});
+
 test("paper research fails instead of reporting success when no translation was saved", { skip: !existsSync(python) }, async t => {
   const folder = await temp(t);
   const exportScript = path.join(root, "scripts/paper-research/export.py");
