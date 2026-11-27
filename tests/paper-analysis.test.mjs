@@ -389,7 +389,8 @@ test("published literature research downloads, translates and analyzes local PDF
   const publishedProcessing = workflow.modules.process_papers;
   assert(publishedProcessing.modules.download.nodes.some(n => n.name === "下载原文到工作区"));
   assert.equal(workflow.modules.extract.nodes.find(n => n.id === "verify").name, "新颖性检查");
-  assert.deepEqual(publishedProcessing.modules.translate.nodes.map(n => n.id), ["resolve", "translate_queue"]);
+  assert.deepEqual(publishedProcessing.modules.translate.nodes.map(n => n.id),
+    ["resolve", ...Array.from({ length: 8 }, (_, index) => `paper_${index + 1}`), "archive"]);
   assert(!publishedProcessing.edges.some(e => e.feedback));
   await upgradeInstalledPaperResearch(desk);
   assert.equal((await desk.platform.read()).revision, settings.revision);

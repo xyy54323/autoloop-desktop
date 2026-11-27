@@ -210,7 +210,7 @@ class PaperWorkflowTest(unittest.TestCase):
                     with lock:
                         active.remove(index)
 
-            translator = {"CONCURRENCY": recipe["CONCURRENCY"], "translate_fragments": translate}
+            translator = {"CONCURRENCY": 5, "translate_fragments": translate}
             result = workspace["translate_local_queue"](state, context, translator, [], "")
             self.assertIn("已保存双版本 7 篇", result["output"])
             self.assertIn("模拟片段翻译失败", result["output"])
@@ -250,9 +250,10 @@ class PaperWorkflowTest(unittest.TestCase):
         common["classify_processed"](library, {"key": "A", "data": {"collections": ["OTHER", "PENDING"]}})
         self.assertEqual(library.update, ("A", ["DONE"], ["PENDING"]))
 
-    def test_run_rejects_more_than_five_inputs_before_accessing_zotero(self):
-        with self.assertRaisesRegex(ValueError, "1–5"):
-            recipe["resolve"]({"input": "\n".join(map(str, range(6)))}, {}, None)
+    def test_run_accepts_up_to_forty_inputs_and_rejects_more_before_accessing_zotero(self):
+        self.assertEqual((recipe["CONCURRENCY"], recipe["MAX_PAPERS"]), (8, 40))
+        with self.assertRaisesRegex(ValueError, "1–40"):
+            recipe["resolve"]({"input": "\n".join(map(str, range(41)))}, {}, None)
 
     def test_search_shares_five_minutes_and_keeps_candidates_on_timeout(self):
         paper = common["candidate"]("openalex", "W1", "Paper", [], "", "2024")

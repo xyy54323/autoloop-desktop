@@ -533,37 +533,37 @@ class Zotero:
   }
 });
 
-test("paper translation runs five visible Agent branches and joins their results once", { skip: !runtimeAvailable }, async t => {
+test("paper translation runs eight visible Agent branches and joins their results once", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const recipe = path.join(f.home, "translation.py");
   await writeFile(recipe, `from pathlib import Path
 import time
 def resolve(state, common, folder):
-    return {"papers": [{"key": str(index)} for index in range(5)]}
-def translate_slot(state, context, common, folder, command, bridge, index):
+    return {"papers": [{"key": str(index)} for index in range(8)]}
+def translate_worker(state, context, common, folder, command, bridge, index):
     directory = Path(context.request["runDirectory"])
     (directory / f"slot-{index}.ready").touch()
     deadline = time.monotonic() + 5
-    while len(list(directory.glob("slot-*.ready"))) < 5:
+    while len(list(directory.glob("slot-*.ready"))) < 8:
         if time.monotonic() > deadline:
-            raise RuntimeError("All five branches must be live")
+            raise RuntimeError("All eight branches must be live")
         time.sleep(.04)
     node = context.nodes[context.current_node.get()]
     update = context.agent(node["agentId"], node["prompt"], "paper_segment", {"segment": str(index)}, ["segment"], context_key="")
-    return {"paper_results": {str(index): update["paper_segment"]}}
+    return {"paper_results": {state["papers"][index]["key"]: update["paper_segment"]}}
 def archive(state, common, folder):
-    assert len(state["paper_results"]) == 5
+    assert len(state["paper_results"]) == 8
     assert set(state["paper_results"].values()) == {"测试处理结果"}
-    return {"output": "5 papers"}
+    return {"output": "8 papers"}
 `, "utf8");
   const workflow = translationWorkflow({ script: recipe, zotero: recipe, bridge: "", command: [] });
   assert.deepEqual(validateWorkflow(workflow, [f.agent]), []);
   f.settings.workflows = [{ id: workflow.id, draft: workflow, published: workflow }];
   await f.save();
   const result = await f.invoke({ workflow: workflow.id });
-  assert.equal(result.text, "5 papers");
+  assert.equal(result.text, "8 papers");
   const agentIds = workflow.nodes.filter(node => node.type === "agent").map(node => node.id).sort();
-  assert.equal(agentIds.length, 5);
+  assert.equal(agentIds.length, 8);
   assert.deepEqual(f.events.filter(event => event.type === "usage").map(event => event.node).sort(), agentIds);
   assert.equal(f.events.filter(event => event.type === "node_start" && event.node === "archive").length, 1);
 });

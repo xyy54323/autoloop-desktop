@@ -508,6 +508,17 @@ export class DeskService {
         throw new Error("调度服务尚未载入此任务，请稍后重试。");
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
+    if (input.action === "run") {
+      const state = await this.request("/v1/state");
+      const stale = state.runs.filter(
+        (run) =>
+          run.rule === input.name &&
+          (active(run) || (run.error && !["done", "cancelled"].includes(run.state))),
+      );
+      for (const run of stale) {
+        await this.request(`/v1/runs/${run.id}/cancel`, {});
+      }
+    }
     return this.request(
       `/v1/rules/${encodeURIComponent(input.name)}/${input.action}`,
       {},

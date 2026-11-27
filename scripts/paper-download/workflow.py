@@ -550,8 +550,10 @@ def search_sources(query, limit, deadline, window, attempts):
             return source, [], {"source": SEARCH_SOURCES[source], "status": "error", "reason": str(error)}
         except RuntimeError as error:
             reason = str(error)
-            if "HTTP 429" in reason or "HTTP 202" in reason:
-                SOURCE_COOLDOWN[source] = time.monotonic() + 600
+            if "HTTP 429" in reason:
+                SOURCE_COOLDOWN[source] = time.monotonic() + 45
+            elif "HTTP 202" in reason:
+                SOURCE_COOLDOWN[source] = time.monotonic() + 120
             return source, [], {"source": SEARCH_SOURCES[source], "status": "error", "reason": reason}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             if source in {"arxiv", "semantic_scholar", "dblp"}:
@@ -651,6 +653,8 @@ def search(state, command, rewrite=None):
                 papers = search_sources(query, max_papers, deadline, window, sources)
             except QueryRejected as error:
                 if rewrite is None or reviewed:
+                    raise
+                if deadline - time.monotonic() < 30:
                     raise
                 revised = rewrite(query, str(error), deadline - time.monotonic())
                 if not revised or revised == query:

@@ -1,5 +1,6 @@
 """Export the PDFs acquired for this run beside its Markdown report."""
 
+import os
 import re
 import json
 import subprocess
@@ -441,6 +442,20 @@ def translate_local_slot(state, context, recipe, command, bridge, index):
     return {"paper_results": {paper["key"]: translate_local_paper(paper, context, recipe, command, bridge)}}
 
 
+def claim_local_paper(state, context):
+    claims = Path(context.request["runDirectory"]) / "paper-translation-claims"
+    claims.mkdir(exist_ok=True)
+    for paper in state["papers"]:
+        marker = claims / f"{paper['key']}.claim"
+        try:
+            descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        os.close(descriptor)
+        return paper
+    return None
+
+
 def translate_local_paper(paper, context, recipe, command, bridge):
     source = Path(paper["path"])
     scratch = Path(context.request["runDirectory"]) / f"paper-{paper['key']}"
@@ -502,6 +517,22 @@ def translate_local_queue(state, context, recipe, command, bridge):
         notes = "\n".join(note for _, note in results)
         raise RuntimeError(f"论文翻译失败，{len(papers)} 篇均未生成可保存的双版本译稿。\n{notes}")
     return translation_summary(results, state["lookup_errors"])
+
+
+def translate_local_worker(state, context, recipe, command, bridge, slot):
+    results = {}
+    while True:
+        paper = claim_local_paper(state, context)
+        if paper is None:
+            break
+        if paper.get("already_archived"):
+            result = {"files": {}, "error": "", "archived": True}
+        else:
+            result = translate_local_paper(paper, context, recipe, command, bridge)
+            saved, _ = archive_local_paper(paper, result)
+            result = {**result, "archived": saved}
+        results[paper["key"]] = result
+    return {"paper_results": results}
 
 
 def prepare_local(state, context, default_workspace):

@@ -331,9 +331,10 @@ def validated_plan(raw, basis, mode, previous):
             methods = [row for row in methods if row["id"] in selected]
     targets = {"领域", *function_ids, *(row["id"] for row in methods)} if mode == PROJECT else {"方向"}
     rows = query_rows(raw.get("queries"), targets)
-    missing = targets - {row["target"] for row in rows}
-    if missing:
-        problems.append("以下检索目标缺少有效检索式、纳入条件或排除条件：" + "、".join(sorted(missing)))
+    if not rows:
+        problems.append("请至少生成一条有效检索式。")
+    elif len(rows) > 10:
+        problems.append("检索式最多 10 条；请合并过窄条件，优先保留领域场景、优先功能和核心机制。")
     scope = {key: (clean(raw.get(key)) or previous[key]) if previous else basis[key] for key in ("summary", "domain")}
     plan = {"mode": mode, **scope, "methods": methods, "queries": rows}
     if functions:

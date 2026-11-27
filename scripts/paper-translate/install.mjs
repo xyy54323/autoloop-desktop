@@ -12,9 +12,9 @@ export function translationWorkflow({ script, zotero, bridge, command = paperPac
   const workflow = createWorkflow("", "code");
   Object.assign(workflow, {
     name,
-    description: "最多输入 5 篇，使用 DeepSeek Harness 并行翻译，生成中文版和中英对照版并存回 Zotero。",
+    description: "最多输入 40 篇，使用 8 个 DeepSeek Harness 智能体槽位异步翻译，生成中文版和中英对照版并存回 Zotero。",
   });
-  workflow.fields[0].description = "每行输入一篇 DOI 或 Zotero 条目链接，一次输入 1–5 篇";
+  workflow.fields[0].description = "每行输入一篇 DOI 或 Zotero 条目链接，一次输入 1–40 篇";
   workflow.fields.push(
     { name: "papers", type: "list", default: [], reducer: "replace", description: "已定位的 Zotero 论文" },
     { name: "lookup_errors", type: "list", default: [], reducer: "replace", description: "未定位的条目" },
@@ -22,11 +22,11 @@ export function translationWorkflow({ script, zotero, bridge, command = paperPac
     { name: "paper_segment", type: "string", default: "", reducer: "replace", description: "单次片段译文，由翻译节点内部读取" },
   );
   const sharedCode = `from pathlib import Path\nfrom runpy import run_path\nrecipe = run_path(${JSON.stringify(script)})\nzotero_file = Path(${JSON.stringify(zotero)})\ncommon = run_path(str(zotero_file))`;
-  const slots = Array.from({ length: 5 }, (_, index) => ({
+  const slots = Array.from({ length: 8 }, (_, index) => ({
     id: `paper_${index + 1}`, name: `翻译论文 ${index + 1}`, type: "agent",
     agentId: "dsh", workspaceAccess: "read", tools: [], prompt,
     inputFields: ["papers"], outputField: "paper_results", x: 580, y: 28 + index * 108,
-    agentProcedure: `${sharedCode}\nreturn recipe["translate_slot"](state, context, common, zotero_file.parent, ${JSON.stringify(command)}, ${JSON.stringify(bridge)}, ${index})`,
+    agentProcedure: `${sharedCode}\nreturn recipe["translate_worker"](state, context, common, zotero_file.parent, ${JSON.stringify(command)}, ${JSON.stringify(bridge)}, ${index})`,
   }));
   workflow.nodes = [
     { id: "resolve", name: "定位 Zotero 原文", type: "python", x: 300, y: 244,
@@ -62,18 +62,24 @@ export async function installPaperTranslation(desk = new DeskService({ home: pro
   if (existing) {
     const previous = existing.draft;
     const oldBatch = previous.nodes.length === 2 && previous.nodes.some(node => node.id === "translate" && node.code?.includes('recipe["batch"]'));
-    if (oldBatch) {
+    const queueLayout = previous.nodes.length === 2 && previous.nodes.some(node => node.id === "translate_queue");
+    const slotIds = Array.from({ length: 8 }, (_, index) => `paper_${index + 1}`);
+    const eightSlotLayout = previous.nodes.length === 10 &&
+      ["resolve", "archive", ...slotIds].every(id => previous.nodes.some(node => node.id === id));
+    if (oldBatch || queueLayout) {
       workflow = { ...recipe, id: previous.id, createdAt: previous.createdAt, cwd: previous.cwd };
-    } else {
+    } else if (eightSlotLayout) {
       workflow = previous;
       for (const node of recipe.nodes) {
         const target = workflow.nodes.find(candidate => candidate.id === node.id && candidate.type === node.type);
-        if (!target || (node.type === "agent" && !target.agentProcedure?.includes('recipe["translate_slot"]'))) {
+        if (!target || (node.type === "agent" && !target.agentProcedure?.includes('recipe["translate_worker"]'))) {
           throw new Error("同名工作流的翻译节点结构已更改，请从原工作流迁移。");
         }
         if (node.type === "agent") target.agentProcedure = node.agentProcedure;
         else target.code = node.code;
       }
+    } else {
+      throw new Error("同名工作流的翻译节点结构已更改，请从原工作流迁移。");
     }
   }
   const enabled = existing?.enabled ?? true;

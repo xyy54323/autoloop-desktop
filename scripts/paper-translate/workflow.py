@@ -1,4 +1,4 @@
-"""Translate up to five Zotero papers in parallel and store both PDF versions."""
+"""Translate Zotero papers through eight asynchronous slots and store both PDF versions."""
 
 import json
 import os
@@ -17,7 +17,8 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import url2pathname
 
 
-CONCURRENCY = 5
+CONCURRENCY = 8
+MAX_PAPERS = 40
 
 # Each PDF fragment is one Agent turn. Keep the Agent limit below the worker
 # timeout so the Agent fails first and leaves its real error in harness.failed.
@@ -57,8 +58,8 @@ def find_record(zotero, common, reference):
 
 def resolve(state, common, folder):
     references = list(dict.fromkeys(line.strip() for line in state["input"].splitlines() if line.strip()))
-    if not 1 <= len(references) <= CONCURRENCY:
-        raise ValueError("每行填写一个 DOI 或 Zotero 条目链接，一次输入 1–5 篇。")
+    if not 1 <= len(references) <= MAX_PAPERS:
+        raise ValueError("每行填写一个 DOI 或 Zotero 条目链接，一次输入 1–40 篇。")
     zotero = common["Zotero"](folder)
     resolved, errors = {}, []
     for reference in references:
@@ -228,6 +229,21 @@ def translate_slot(state, context, common, folder, command, bridge, index):
     except OSError:
         result["error"] = "读取原文或保存译稿失败"
     return {"paper_results": {key: result}}
+
+
+def translate_worker(state, context, common, folder, command, bridge, slot):
+    claims = Path(context.request["runDirectory"]) / "paper-translation-claims"
+    claims.mkdir(exist_ok=True)
+    results = {}
+    for index, paper in enumerate(state["papers"]):
+        marker = claims / f"{paper['key']}.claim"
+        try:
+            descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        os.close(descriptor)
+        results.update(translate_slot(state, context, common, folder, command, bridge, index)["paper_results"])
+    return {"paper_results": results}
 
 
 def archive_paper(zotero, common, key, results):

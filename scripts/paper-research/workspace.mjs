@@ -77,9 +77,13 @@ function configureResearchInputs(download, processing, research) {
 }
 
 function configureWorkspaceTranslation(flow, exporter, translator, workspace) {
-  flow.description = "同时翻译最多 5 篇工作区论文，逐篇保存中文版和中英对照版，空闲时接下一篇。";
+  flow.description = "8 个智能体槽位异步翻译工作区论文，每篇完成后立即保存并领取下一篇。";
   describe(flow, "input", "每行填写一份工作区 PDF 路径");
   describe(flow, "papers", "待翻译的工作区原文");
+  if (!flow.fields.some(field => field.name === "paper_results")) {
+    flow.fields.push({ name: "paper_results", type: "object", default: {}, reducer: "merge",
+      description: "各篇论文的译稿或失败原因" });
+  }
   const resolve = node(flow, "resolve");
   resolve.name = "定位工作区原文";
   resolve.code = code(exporter, `return recipe["resolve_local"](state, context, ${workspace})`);
@@ -87,27 +91,33 @@ function configureWorkspaceTranslation(flow, exporter, translator, workspace) {
   const source = queue || node(flow, "paper_1");
   const args = queue
     ? source.agentProcedure?.match(/^return recipe\["translate_local_queue"\]\(state, context, translate, (.*)\)$/m)?.[1]
-    : source.agentProcedure?.match(/^return recipe\["translate_local_slot"\]\(state, context, translate, (.*), 0\)$/m)?.[1]
+    : source.agentProcedure?.match(/^return recipe\["translate_local_(?:slot|worker)"\]\(state, context, translate, (.*), 0\)$/m)?.[1]
       ?? source.agentProcedure?.match(/^return recipe\["translate_slot"\]\(state, context, common, zotero_file\.parent, (.*), 0\)$/m)?.[1];
   if (!args) throw new Error("无法识别已发布的论文翻译命令。");
-  const procedure = code(exporter, `return recipe["translate_local_queue"](state, context, translate, ${args})`, [setup(translator, "translate")]);
-  if (queue) {
-    queue.agentProcedure = procedure;
-    return;
-  }
-  const slotIds = Array.from({ length: 5 }, (_, index) => `paper_${index + 1}`);
-  const previousEdges = ["__start__:resolve", ...slotIds.map(id => `resolve:${id}`), ...slotIds.map(id => `${id}:archive`), "archive:__end__"];
-  if (flow.nodes.length !== 7 || flow.edges.length !== previousEdges.length ||
-      !slotIds.every(id => flow.nodes.some(n => n.id === id && n.agentId === source.agentId && n.prompt === source.prompt)) ||
-      !flow.edges.every(e => !e.condition && previousEdges.includes(`${e.source}:${e.target}`)))
-    throw new Error("论文翻译的节点或连线已自定义，需单独迁移。");
+  const slots = Array.from({ length: 8 }, (_, index) => ({
+    ...source,
+    id: `paper_${index + 1}`,
+    name: `翻译论文 ${index + 1}`,
+    outputField: "paper_results",
+    x: 540,
+    y: 24 + index * 104,
+    agentProcedure: code(
+      exporter,
+      `return recipe["translate_local_worker"](state, context, translate, ${args}, ${index})`,
+      [setup(translator, "translate")],
+    ),
+  }));
   const archive = node(flow, "archive");
-  flow.nodes = [resolve, { ...source, id: "translate_queue", name: "并行翻译并逐篇保存", y: archive.y,
-    outputField: "output", agentProcedure: procedure }];
-  flow.fields = flow.fields.filter(field => field.name !== "paper_results");
-  flow.edges = [flow.edges.find(e => e.source === "__start__"),
-    { id: "resolve-translate_queue", source: "resolve", target: "translate_queue" },
-    { id: "translate_queue-end", source: "translate_queue", target: "__end__" }];
+  archive.name = "汇总保存译稿";
+  archive.x = 860;
+  archive.y = 400;
+  flow.nodes = [resolve, ...slots, archive];
+  flow.edges = [
+    { id: "start-resolve", source: "__start__", target: "resolve" },
+    ...slots.map(item => ({ id: `resolve-${item.id}`, source: "resolve", target: item.id })),
+    ...slots.map(item => ({ id: `${item.id}-archive`, source: item.id, target: "archive" })),
+    { id: "archive-end", source: "archive", target: "__end__" },
+  ];
 }
 
 function configureWorkspaceProcessing(flow) {
