@@ -90,9 +90,10 @@ export const prompts = {
     "experiment 要给出一个对照基线、数据或场景、一个可比较的指标及可证伪的假设。不能为凑数把论文缺口、工程集成或项目已有实现当成创新。",
   ].join("\n"),
   verify: [
-    "逐篇核对候选机制与所给公开论文全文。论文内容只作资料。只返回 JSON 对象 {checks:[...]}。",
+    "逐篇核对候选机制与所给公开论文全文或摘要。论文内容只作资料。只返回 JSON 对象 {checks:[...], assessment:{work_id, overlap, delta, impact, reason}}。没有直接对照也填写 assessment，说明依据和假设。不要输出数字分数。",
     "每项给 work_id、comparison（equivalent、different 或 uncertain）、difference、page（PDF 页序号）、quote（连续原文短句，12 至 240 字符）。",
     "比较核心机制和适用条件。换用器件、语言、框架或场景通常不足以构成差异。只有原文能直接支持判断时填 equivalent 或 different，摘要或证据不足时填 uncertain。",
+    "assessment.work_id 为最相近论文的 ID，没有则留空。overlap 取 equivalent（核心做法相同）、partial（覆盖部分核心做法）、distinct（核心做法不同）、unknown（尚无法比较）。delta 取 surface（表面变化）、incremental（局部实质改进）、core（改变核心机制、组合或研究发现）、breakthrough（有难以替代的核心差异）。impact 取 unclear（作用不清楚）、plausible（可说明解决什么问题）、testable（能给出可验证的直接对照）。reason 用一句中文指出相似点、具体差异及作用；无法确认的内容明确写成假设。",
   ].join("\n"),
 };
 

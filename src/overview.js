@@ -2,6 +2,7 @@ import { overviewRows, overviewGraph, currentOverviewRows } from "../shared/over
 import { createStateView } from "./state-view.js";
 import { setPageContent } from "./page.js";
 import { bindWheelZoom } from "./canvas-zoom.js";
+import { workflowResultFiles } from "./workflow-results.js";
 
 const statuses = { queued: "排队中", routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "失败", cancelled: "已停止", unknown: "待核实", idle: "等待输出" };
 export function createOverview({ escape: e, icon, call, openTask, openAgent, openWorkflow, openInbox, getView }) {
@@ -88,17 +89,22 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
     if (!row) return;
     reading = true;
     try {
-      let output;
+      let output, run;
       if (row.flow) {
-        const run = await call("workflowRun", { id: row.flow.id }); output = run.state?.output;
+        run = await call("workflowRun", { id: row.flow.id }); output = run.state?.output;
         if (output === undefined || output === null || output === "") output = (run.status === "done" ? run.summary : run.error) || statuses[run.status] || "等待输出";
       } else {
         const details = await call("runDetails", { id: row.native.id });
         output = details.attempts?.map(attempt => attempt.output).filter(Boolean).join("\n\n---\n\n") || row.summary;
       }
       if (requested !== selected || epoch !== generation || getView() !== "overview") return;
-      const html = `<h2>${e(row.taskLabel || row.task)}</h2>${stateView({ output }, { title: "", key: "overview-output" })}`, target = $("#overview-output-body");
+      const html = `<h2>${e(row.taskLabel || row.task)}</h2>${workflowResultFiles(run, e) || stateView({ output }, { title: "", key: "overview-output" })}`, target = $("#overview-output-body");
       if (target._markup !== html) { const open = target.querySelector(".state-raw")?.open; target.innerHTML = html; target._markup = html; if (open) target.querySelector(".state-raw").open = true; }
+      target.onclick = event => {
+        const file = event.target.closest("[data-workflow-result]");
+        if (file && run) void call("openWorkflowResult", { id: run.id, name: file.dataset.workflowResult })
+          .catch(error => { $("#status-left").textContent = error.message; });
+      };
     } catch (error) {
       if (requested === selected && generation === epoch && getView() === "overview") { $("#overview-output-body").textContent = error.message; $("#overview-output-body")._markup = null; }
     } finally { reading = false; if (selected && (selected !== requested || epoch !== generation)) readOutput(); }

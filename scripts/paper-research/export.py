@@ -642,42 +642,49 @@ def markdown_text(text):
     return re.sub(r"([\\`*_\[\]<>])", r"\\\1", " ".join(text.split()))
 
 
+def paper_files_report(state, folder):
+    if state.get("paper_files") or state.get("paper_file_issues"):
+        lines = ["## 本轮论文文件"]
+        for paper in state.get("paper_files", []):
+            links = []
+            for file in paper["files"]:
+                target = (folder / file["path"]).resolve()
+                if target.is_relative_to(folder.resolve()) and target.is_file():
+                    links.append(f"[{file['label']}]({quote(file['path'])})")
+            lines.append(f"- {markdown_text(paper['title'])} · " + ("、".join(links) or "无可打开的文件"))
+        if state.get("paper_file_issues"):
+            lines.extend(["", "附件导出情况", *[f"- {markdown_text(issue)}" for issue in state["paper_file_issues"]]])
+        return "\n".join(lines)
+    return "## 本轮论文文件\n\n本轮没有可列出的论文或译稿。"
+
+
+def report_with_date(text, window):
+    if not window:
+        return text
+    return text.replace("## 逐篇论文分析\n", f"## 逐篇论文分析\n\n发表日期范围 {window['start']} 至 {window['end']}。\n", 1)
+
+
 def export_report(state, context, default_workspace, include_details=True):
     folder = output_folder(context, default_workspace)
-    text = state["output"].rstrip()
-    if (window := state.get("publication_range")) and "逐篇论文分析" in text:
-        text = text.replace("## 逐篇论文分析\n", f"## 逐篇论文分析\n\n发表日期范围 {window['start']} 至 {window['end']}。\n", 1)
+    if sections := state.get("report_sections"):
+        library = paper_files_report(state, folder)
+        if processing := state.get("processing_summary", "").strip():
+            library += "\n\n## 检索、下载和翻译记录\n\n" + processing
+        contents = {
+            "研究结论.md": sections["conclusion"],
+            "逐篇论文分析.md": report_with_date(sections["analysis"], state.get("publication_range")),
+            "新颖性核查.md": sections["novelty"],
+            "论文与译稿清单.md": library,
+        }
+        index = "\n".join(f"- [{name}]({quote(name)})" for name in contents if name != "研究结论.md")
+        contents["研究结论.md"] += "\n\n## 相关文件\n\n" + index
+        for name, content in contents.items():
+            write_atomic(folder / name, lambda dest: dest.write((content.strip() + "\n").encode("utf-8")))
+        return {"report_path": str(folder / "研究结论.md"), "report_files": list(contents),
+                "output": "文献研究已完成，已生成 4 份结果文件。请在任务执行详情中打开。"}
+    text = report_with_date(state["output"].rstrip(), state.get("publication_range"))
     if include_details and (state["paper_files"] or state["paper_file_issues"]):
-        lines = ["## 本轮论文文件"]
-        refs = [value for value in state.get("downloaded_refs", []) if isinstance(value, str) and value.strip()]
-        library_dirs = set()
-        for index, paper in enumerate(state["paper_files"]):
-            source = Path(refs[index]).resolve() if index < len(refs) else None
-            source = source if source and source.is_file() else None
-            if source:
-                library_dirs.add(str(source.parent.parent))
-            available = []
-            if source:
-                for label, file in [("原文", source),
-                                    *((Path(name).stem, source.with_name(name)) for name in VERSIONS.values())]:
-                    if file.is_file():
-                        available.append((label, file))
-            if not available:
-                available = [(file["label"], folder / file["path"]) for file in paper["files"]]
-            links = []
-            for label, file in available:
-                try:
-                    path = quote(Path(relpath(file.resolve(), folder.resolve())).as_posix())
-                except (OSError, ValueError):
-                    path = file.resolve().as_uri()
-                links.append(f"[{label}]({path})")
-            links = "、".join(links)
-            lines.append(f"- {markdown_text(paper['title'])} · {links}")
-        if library_dirs:
-            lines.insert(1, "- 文献保存目录 · " + "、".join(f"`{markdown_text(path)}`" for path in sorted(library_dirs)))
-        if state["paper_file_issues"]:
-            lines.extend(["", "附件导出情况", *[f"- {markdown_text(issue)}" for issue in state["paper_file_issues"]]])
-        text = "\n\n".join(filter(None, [text, "\n".join(lines)]))
+        text += "\n\n" + paper_files_report(state, folder)
     processing = state.get("processing_summary", "").strip()
     if include_details and processing and processing not in text and state.get("downloaded_refs"):
         text = "\n\n".join(filter(None, [text, "## 检索、下载和翻译记录\n\n" + processing]))

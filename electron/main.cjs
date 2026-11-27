@@ -225,6 +225,11 @@ else {
             await shell.openPath(service.home);
             return { ok: true, data: null };
           }
+          if (method === "openWorkflowResult") {
+            const error = await shell.openPath(await service.platform.resultFile(input));
+            if (error) throw new Error(error);
+            return { ok: true, data: null };
+          }
           if (!methods.includes(method)) throw new Error("未知操作。");
           if (method === "getPlatform") await discovery;
           const data = await service[method](

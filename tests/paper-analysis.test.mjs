@@ -643,8 +643,11 @@ class Fixture(runtime.WorkflowContext):
         if step == "verify":
             assert mode == "supported" and novelty_queries
             assert [paper["id"] for paper in state["public_papers"]] == ["Pabcdef1234567890abcdef12"]
-            return {output:json.dumps({"checks":[{"work_id":"Pabcdef1234567890abcdef12","page":1,"quote":"${quote}",
-                "comparison":"different","difference":"对照文献只评估单一留出集"}]})}
+            work = "Pabcdef1234567890abcdef12"
+            return {output:json.dumps({"checks":[{"work_id":work,"page":1,"quote":"${quote}",
+                "comparison":"different","difference":"对照文献只评估单一留出集"}],
+                "assessment":{"work_id":work,"overlap":"partial","delta":"incremental",
+                              "impact":"testable","reason":"独立设备会话可以通过对照实验核对"}})}
         raise AssertionError(step)
 runtime.WorkflowContext = Fixture
 request = json.loads(Path(sys.argv[1]).read_text(encoding="utf8"))
@@ -714,7 +717,14 @@ print(json.dumps(final,ensure_ascii=False))
   };
   const state = await run("supported");
   const folder = path.join(workspace, "文献研究", "workspace-fixture");
-  assert.equal(state.report_path, path.join(folder, "研究报告.md"));
+  assert.equal(state.report_path, path.join(folder, "研究结论.md"));
+  const reportFiles = ["研究结论.md", "逐篇论文分析.md", "新颖性核查.md", "论文与译稿清单.md"];
+  assert.deepEqual(state.report_files, reportFiles);
+  const parts = await Promise.all(reportFiles.map(name => readFile(path.join(folder, name), "utf8")));
+  const reportText = parts.join("\n");
+  assert.match(parts[3], /\[原文\].*\[中文版\].*\[中英对照版\]/);
+  assert.doesNotMatch(parts[0], /## 逐篇论文分析|## 新颖性检查|证据不足/);
+  assert.equal(state.output, "文献研究已完成，已生成 4 份结果文件。请在任务执行详情中打开。");
   assert.deepEqual(state.downloaded_refs, [path.join(folder, "论文", "P1234567890abcdef12345678", "原文.pdf")]);
   assert.equal(state.paper_analysis[0].research_method[0].page, 1);
   const content = await readFile(pdf);
@@ -725,33 +735,35 @@ print(json.dumps(final,ensure_ascii=False))
   assert.equal(state.innovations[0].status, "待核查");
   assert.deepEqual(state.innovations[0].prior_art.map(work => [work.id, work.page, work.comparison]), [["Pabcdef1234567890abcdef12", 1, "different"]]);
   assert.equal(state.innovations[0].verification_queries.length, 2);
-  assert.match(state.output, /## 项目功能、技术与文献对照[\s\S]*F1 · 连接独占实验位[\s\S]*M1 · 会话隔离[\s\S]*执行环境不同/);
-  assert.match(state.output, /M2 · 共享控制器\*\* · 历史方案/);
-  assert.match(state.output, /F2 · 查看分配的摄像头[\s\S]*本轮未纳入检索/);
-  assert.match(state.output, /F3 · 切换真实外设[\s\S]*M3 · 分阶段切换[\s\S]*本轮未取得直接对应的论文原文/);
-  assert.match(state.output, /对应功能：连接独占实验位/);
+  assert.deepEqual(state.innovations[0].novelty_score, {
+    value: 6, confidence: "中", kind: "核查评分", work_id: "Pabcdef1234567890abcdef12",
+    overlap: "partial", delta: "incremental", impact: "testable", reason: "独立设备会话可以通过对照实验核对",
+  });
+  assert.match(parts[0], /## 项目功能、技术与文献对照[\s\S]*F1 · 连接独占实验位[\s\S]*M1 · 会话隔离[\s\S]*执行环境不同/);
+  assert.match(parts[0], /M2 · 共享控制器\*\* · 历史方案/);
+  assert.match(parts[0], /F2 · 查看分配的摄像头[\s\S]*本轮未纳入检索/);
+  assert.match(parts[0], /F3 · 切换真实外设[\s\S]*M3 · 分阶段切换[\s\S]*本轮未取得直接对应的论文原文/);
+  assert.match(parts[0], /对应功能：连接独占实验位/);
   const reviewed = await readFile(path.join(folder, "检索方案.md"), "utf8");
   assert.match(reviewed, /F1 连接独占实验位 · 纳入检索[\s\S]*F2 查看分配的摄像头 · 本轮未纳入检索/);
   assert.match(reviewed, /F1 连接独占实验位[\s\S]*有实现依据，实测待核对/);
-  assert.match(state.output, /对比单板会话和跨板会话任务成功率/);
-  assert.match(state.output, /## 逐篇论文分析\n\n发表日期范围 .+ 至 .+。\n\n本轮共 1 篇/);
-  assert.match(state.output, /\| 论文 \| 发表日期 \| 原文核对 \| 解决了什么问题 \| 研究方法 \| 实验方法 \| 未解决的问题 \| 纳入依据 \|/);
-  assert.match(state.output, /\[P1 · Open embedded lab\]\(https:\/\/doi\.org\/10\.1234\/example\)/);
-  assert.match(state.output, /测得当前样本集的精确率（PDF 第 1 页）[^\n]*\|/);
-  assert.match(state.output, /使用留出测试集（PDF 第 1 页）[^\n]*\|/);
-  assert.match(state.output, /缺少跨测试集验证（PDF 第 1 页）[^\n]*\|/);
-  assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
-  assert.match(state.output, /## 我的创新点\n\n- \*\*会话级隔离\*\*[^\n]*证据不足/);
-  assert.match(state.output, /## 待实现研究方向\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
-  assert.doesNotMatch(state.output, /## 待实现研究方向\n\n(?:(?!## ).)*已实现的会话快照/s);
-  assert.match(state.output, /## 新颖性检查[\s\S]*跨环境对照\*\* · 证据不足[\s\S]*Nearest lab work[\s\S]*PDF 第 1 页/);
-  assert.match(state.output, /Semantic Scholar 请求失败（HTTP 429）.*DBLP 1 篇/);
-  assert.match(state.output, /Nearest lab work\]\(https:\/\/dblp\.org\/rec\/conf\/lab\/nearest\)/);
-  assert.doesNotMatch(state.output, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查|第二句|按钮改名|换个按钮/);
-  assert.equal(await readFile(state.report_path, "utf8"), state.output + "\n");
+  assert.match(parts[0], /对比单板会话和跨板会话任务成功率/);
+  assert.match(parts[1], /## 逐篇论文分析\n\n发表日期范围 .+ 至 .+。\n\n本轮共 1 篇/);
+  assert.match(parts[1], /\| 论文 \| 发表日期 \| 原文核对 \| 解决了什么问题 \| 研究方法 \| 实验方法 \| 未解决的问题 \| 纳入依据 \|/);
+  assert.match(parts[1], /\[P1 · Open embedded lab\]\(https:\/\/doi\.org\/10\.1234\/example\)/);
+  assert.match(parts[1], /测得当前样本集的精确率（PDF 第 1 页）[^\n]*\|/);
+  assert.match(parts[1], /使用留出测试集（PDF 第 1 页）[^\n]*\|/);
+  assert.match(parts[1], /缺少跨测试集验证（PDF 第 1 页）[^\n]*\|/);
+  assert.match(parts[0], /## 我的创新点\n\n- \*\*会话级隔离\*\*.*按设备会话隔离实验/);
+  assert.match(parts[0], /## 待实现研究方向\n\n- \*\*跨环境对照\*\*.*在独立设备会话间对照同一机制/);
+  assert.doesNotMatch(parts[0], /## 待实现研究方向\n\n(?:(?!## ).)*已实现的会话快照/s);
+  assert.match(parts[2], /## 新颖性检查[\s\S]*跨环境对照\*\* · 查新未完成[\s\S]*6\/10[\s\S]*Nearest lab work[\s\S]*PDF 第 1 页/);
+  assert.match(parts[2], /Semantic Scholar 请求失败（HTTP 429）.*DBLP 1 篇/);
+  assert.match(parts[2], /Nearest lab work\]\(https:\/\/dblp\.org\/rec\/conf\/lab\/nearest\)/);
+  assert.doesNotMatch(reportText, /与项目无关的机制|只援引研究方法|已有同类方案|项目依据无效|项目整改建议|待研究|待核查|第二句|按钮改名|换个按钮/);
   const { summary } = taskRunResult({ state: "done", summary: "" }, { state: "done", summary: state.output });
-  const [message] = markdownResultPosts(summary, 1);
-  assert.equal(message.post.zh_cn.content[0][0].text, state.output);
+  assert.equal(summary, state.output);
+  assert.deepEqual(markdownResultPosts(summary, 1), []);
 
   await assert.rejects(
     run("empty"),
@@ -759,10 +771,11 @@ print(json.dumps(final,ensure_ascii=False))
   );
   for (const mode of ["inconclusive", "reuse"]) {
     const result = await run(mode);
-    assert.match(result.output, /本轮共 1 篇/);
-    assert.doesNotMatch(result.output, /模型推断的不足|跨环境对照|会话级隔离/);
-    if (mode !== "reuse") assert.doesNotMatch(result.output, /缺少跨测试集验证/);
-    assert.equal((await readFile(result.report_path, "utf8")).trim(), result.output);
+    assert.deepEqual(result.report_files, reportFiles);
+    const table = await readFile(path.join(path.dirname(result.report_path), "逐篇论文分析.md"), "utf8");
+    assert.match(table, /本轮共 1 篇/);
+    assert.doesNotMatch(table, /模型推断的不足|跨环境对照|会话级隔离/);
+    if (mode !== "reuse") assert.doesNotMatch(table, /缺少跨测试集验证/);
     assert.equal(result.downloaded_refs.length, 1);
     if (mode === "reuse") {
       assert.equal(result.paper_analysis[0].title, "Reused original");
@@ -771,8 +784,9 @@ print(json.dumps(final,ensure_ascii=False))
     }
   }
   const direction = await run("direction");
-  assert.match(direction.output, /## 文献空白/);
-  assert.doesNotMatch(direction.output, /项目技术方法对照|项目功能、技术与文献对照|我的创新点/);
+  const directionReport = await readFile(direction.report_path, "utf8");
+  assert.match(directionReport, /## 文献空白/);
+  assert.doesNotMatch(directionReport, /项目技术方法对照|项目功能、技术与文献对照|我的创新点/);
   assert.equal(direction.proposed_search.mode, "仅按研究方向");
   assert.equal((await run("incomplete")).blocked_before_review, true);
 });

@@ -537,6 +537,61 @@ def approved_novelty_queries(idea, state):
     return list({row["query"]: row for row in rows}.values())
 
 
+def novelty_score(assessment, checked, search_complete):
+    anchors = {"surface": 2, "incremental": 4, "core": 6, "breakthrough": 8}
+    impacts = {"unclear": 0, "plausible": 1, "testable": 2}
+    assessment = assessment if isinstance(assessment, dict) else {}
+    overlap, delta, impact = (summarize_text(assessment.get(key)) for key in ("overlap", "delta", "impact"))
+    reason = summarize_text(assessment.get("reason"))
+    verified = next((work for work in checked if work["comparison"] == "equivalent"), None)
+    if verified:
+        return {"value": 2, "confidence": "高", "kind": "核查评分", "work_id": verified["id"],
+                "overlap": "equivalent", "delta": "surface", "impact": impact, "reason": verified["difference"]}
+    if overlap not in {"equivalent", "partial", "distinct", "unknown"} or delta not in anchors or impact not in impacts or not reason:
+        return {"value": 5, "confidence": "低", "kind": "基准初评",
+                "reason": "未取得有效的指标判断，暂用中间档排序。"}
+    work_id = summarize_text(assessment.get("work_id"))
+    verified = next((work for work in checked if work["id"] == work_id), None)
+    if overlap == "equivalent" and verified:
+        overlap = "unknown"
+        reason = "模型的重合判断与已核对引文不一致，按初评处理。" + reason
+    backed = bool(verified and overlap != "unknown")
+    confidence = ("高" if search_complete and len(checked) >= 2 else "中") if backed else "低"
+    if overlap == "equivalent":
+        score = 2
+    elif delta == "surface":
+        score = 2
+    else:
+        score = anchors[delta] + impacts[impact]
+        if delta == "core":
+            score = max(7, score) if impact != "unclear" else 6
+        if delta == "breakthrough" and (overlap != "distinct" or confidence != "高"):
+            score = min(score, 8)
+        elif delta == "breakthrough" and impact == "unclear":
+            score = 8
+    return {"value": score, "confidence": confidence, "kind": "核查评分" if backed else "初评",
+            "work_id": work_id, "overlap": overlap, "delta": delta, "impact": impact, "reason": reason}
+
+
+def assess_novelty(idea, context, agent, prompt, documents, candidates, search_complete):
+    abstracts = [{"id": paper["id"], "title": paper["title"], "doi": paper.get("doi", ""),
+                  "abstract": paper.get("abstract", ""), "link": paper.get("link", "")}
+                 for paper in candidates if paper["id"] not in documents][:6]
+    fields = {"innovation": idea, "public_papers": list(documents.values()), "candidate_abstracts": abstracts}
+    try:
+        update = context.agent(agent, prompt, "paper_draft", fields, list(fields),
+                               cwd=context.request["runDirectory"], timeout=2)
+        assessment = decoded_object(update["paper_draft"])
+        checked = verified_comparisons(assessment.get("checks"), documents)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
+        assessment, checked = {}, []
+    score = novelty_score(assessment.get("assessment"), checked, search_complete)
+    reference = next((paper for paper in abstracts if paper["id"] == score.get("work_id")), None)
+    if reference:
+        score["reference"] = {key: reference[key] for key in ("title", "doi", "link")}
+    return score, checked
+
+
 def verify_idea(idea, state, context, agent, prompt, common, command, python):
     plan = state.get("reviewed_search")
     search_state = {"max_papers": 12, "search_timeout_minutes": 1, "interleave_results": True}
@@ -545,16 +600,19 @@ def verify_idea(idea, state, context, agent, prompt, common, command, python):
         if not queries:
             citations = idea.get("evidence_ids", [])
             fallback = {**idea, "verification_evidence": citations, "prior_art": [], "verification_search_summary": []}
-            return {**fallback, "verification_note": "已批准的检索式未覆盖候选所引用的论文主题。"}
+            score, _ = assess_novelty(idea, context, agent, prompt, {}, [], False)
+            return {**fallback, "novelty_score": score, "verification_note": "已批准的检索式未覆盖候选所引用的论文主题。"}
         window = plan.get("publication_range") or {}
         if not window.get("start") or not window.get("end"):
-            return {**idea, "verification_note": "缺少本轮已批准检索的发表日期范围。"}
+            score, _ = assess_novelty(idea, context, agent, prompt, {}, [], False)
+            return {**idea, "novelty_score": score, "verification_note": "缺少本轮已批准检索的发表日期范围。"}
         terms = [row["query"] for row in queries]
         search_state.update(reviewed_search={"queries": queries}, publication_range=window)
     else:
         terms = idea.get("search_terms", [])
         if len(terms) < 2:
-            return {**idea, "verification_note": "缺少至少两条按机制和近邻方案设计的检索式。"}
+            score, _ = assess_novelty(idea, context, agent, prompt, {}, [], False)
+            return {**idea, "novelty_score": score, "verification_note": "缺少至少两条按机制和近邻方案设计的检索式。"}
         search_state["queries"] = json.dumps(terms)
     outcome = {**idea, "status": "待核查", "verification_queries": terms,
                "prior_art": [], "search_hits": 0, "fulltexts_checked": 0}
@@ -567,23 +625,33 @@ def verify_idea(idea, state, context, agent, prompt, common, command, python):
         outcome["verification_search_summary"] = common["search_summary"](attempts)
         ranked = [paper for paper in result["candidates"] if common["valid_paper_id"](paper["id"])][:6]
         documents = prior_art_documents(ranked, common, python, context.request["runDirectory"])
-        if not documents:
-            note = "部分检索来源未返回有效响应，且未取得可引用的相近研究原文。" if incomplete else "未取得可引用的相近研究原文。"
-            return {**outcome, "verification_note": note}
-        update = context.agent(agent, prompt, "paper_draft", {"innovation": idea, "public_papers": list(documents.values())},
-                               ["innovation", "public_papers"], cwd=context.request["runDirectory"], timeout=2)
-        checked = verified_comparisons(decoded_object(update["paper_draft"]).get("checks"), documents)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return {**outcome, "verification_note": "检索或全文比对未完成。"}
+        score, _ = assess_novelty(idea, context, agent, prompt, {}, [], False)
+        return {**outcome, "novelty_score": score, "verification_note": "检索或全文读取未完成。"}
+    score, checked = assess_novelty(idea, context, agent, prompt, documents, ranked, not incomplete and len(terms) >= 2)
     status = "待核查"
-    note = "部分检索来源未返回有效响应，检索覆盖不足。" if incomplete else "项目基线、检索覆盖或可核对的全文差异证据不足。"
+    reasons = []
+    if incomplete:
+        reasons.append("部分检索来源未返回有效响应")
+    if not documents:
+        reasons.append("未取得可读的相近论文全文")
+    elif not checked:
+        reasons.append("取得全文，但未核对到能判断机制重合或差异的引文")
+    elif len(checked) < 2 or len(checked) != len(documents) or ranked[0]["id"] not in documents:
+        reasons.append("尚未完成最相近论文的逐项原文比对")
+    if len(terms) < 2:
+        reasons.append("查新检索式不足两条")
+    if not (idea.get("project_source") or (plan or {}).get("mode") == "仅按研究方向"):
+        reasons.append("项目对照基线尚未明确")
+    note = "；".join(reasons) + "。" if reasons else ""
     if any(row["comparison"] == "equivalent" for row in checked):
         status, note = "已有等价方案", ""
     elif ((idea.get("project_source") or (plan or {}).get("mode") == "仅按研究方向")
           and len(terms) >= 2 and not incomplete
           and len(checked) >= 2 and len(checked) == len(documents) and ranked[0]["id"] in documents):
         status, note = "在本次检索范围内未发现等价方案", ""
-    return {**outcome, "status": status, "verification_note": note, "prior_art": checked, "fulltexts_checked": len(checked)}
+    return {**outcome, "status": status, "verification_note": note, "novelty_score": score,
+            "prior_art": checked, "fulltexts_checked": len(checked)}
 
 
 def verify(state, context, agent, prompt, zotero_script, command, python=None):
@@ -641,8 +709,9 @@ def novelty_report(ideas):
     if not ideas:
         return [*lines, "本轮没有需检查的候选。"]
     for idea in ideas:
-        status = "证据不足" if idea["status"] == "待核查" else idea["status"]
+        status = "查新未完成" if idea["status"] == "待核查" else idea["status"]
         lines.append(f"- **{literature_text(idea['title'])}** · {status}")
+        lines.extend(novelty_score_lines(idea, "  "))
         if "search_hits" in idea:
             lines.append(f"  - 核查范围 · {len(idea['verification_queries'])} 条检索式，"
                          f"{idea['search_hits']} 篇候选文献，{idea['fulltexts_checked']} 篇有可核对的全文引文。")
@@ -655,7 +724,27 @@ def novelty_report(ideas):
             lines.append(f"  - {comparison} · {citation} · {literature_text(work['difference'])} "
                          f"· 原文「{literature_text(work['quote'])}」")
         if note := idea.get("verification_note"):
-            lines.append(f"  - 依据 · {literature_text(note)}")
+            lines.append(f"  - 查新说明 · {literature_text(note)}")
+    return lines
+
+
+def novelty_score_lines(idea, indent=""):
+    score = idea.get("novelty_score")
+    if not score:
+        return []
+    overlap = {"equivalent": "基本相同", "partial": "部分重合", "distinct": "核心不同", "unknown": "待确认"}
+    delta = {"surface": "表面变化", "incremental": "局部实质改进", "core": "核心差异", "breakthrough": "突破性差异"}
+    impact = {"unclear": "作用待确认", "plausible": "能解释实际作用", "testable": "有可验证的对照"}
+    lines = [f"{indent}- 新颖性 · **{score['value']}/10** · {score['kind']} · 把握{score['confidence']}"]
+    if score.get("delta") in delta:
+        lines.append(f"{indent}- 指标 · 重合程度：{overlap[score['overlap']]}；差异层级：{delta[score['delta']]}；"
+                     f"差异作用：{impact.get(score['impact'], '原文已确认等价方案')}。")
+    lines.append(f"{indent}- 评分理由 · {literature_text(score['reason'])}")
+    if work := next((work for work in idea.get("prior_art", []) if work["id"] == score.get("work_id")), None):
+        lines.append(f"{indent}- 评分对照 · {prior_art_citation(work)}")
+    elif reference := score.get("reference"):
+        citation = literature_citation(reference) if reference.get("doi") or reference.get("link") else literature_text(reference["title"])
+        lines.append(f"{indent}- 评分线索 · {citation}（题录或摘要）")
     return lines
 
 
@@ -710,7 +799,7 @@ def project_function_report(plan, existing, papers, papers_by_id):
     return lines
 
 
-def literature_report(state):
+def literature_report(state, export_sections=False):
     existing = state["existing_contributions"]
     plan = state.get("reviewed_search", {})
     contributions = [item for item in existing.get("items", []) if item["comparison"] == "different" and item["closest"]]
@@ -744,6 +833,9 @@ def literature_report(state):
     lines = []
     if plan:
         lines.extend(["## 研究问题摘要", "", literature_text(plan["summary"]), "", "技术范围 · " + literature_text(plan["domain"]), ""])
+    else:
+        lines.extend(["## 研究问题摘要", "", literature_text(state.get("research_summary", "")), ""])
+    table_start = len(lines)
     lines.extend(["## 逐篇论文分析", "", f"本轮共 {len(papers)} 篇。", ""])
     headers = ["论文", "发表日期", "原文核对", "解决了什么问题", "研究方法", "实验方法", "未解决的问题", "纳入依据"]
     lines.extend(["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"])
@@ -786,6 +878,7 @@ def literature_report(state):
         lines.extend(f"- {literature_text(issue['reference'])} · {literature_text(issue['reason'])}"
                      for issue in state["paper_issues"])
 
+    table_end = len(lines)
     direction_only = existing.get("note", "").startswith("只提供了研究方向")
     lines.extend(project_function_report(plan, existing, papers, papers_by_id))
     if not plan or not direction_only:
@@ -795,12 +888,9 @@ def literature_report(state):
     for item in contributions:
         closest = item["closest"]
         paper = papers_by_id.get(closest["id"].split(".", 1)[0], closest)
-        novelty = next((idea for idea in state["innovations"]
-                        if idea.get("project_status") == "implemented" and idea.get("title") == item["title"]), {})
-        novelty_text = " · " + ("证据不足" if novelty.get("status") == "待核查" else literature_text(novelty.get("status", "待核查"))) if novelty else ""
         lines.append(f"- **{literature_text(item['title'])}**　{brief_line(item['implementation'])}。 "
                      f"{literature_citation(paper, closest['page'], '对照论文')} · {file_reference(item['source'])}"
-                     + linked_functions([closest["id"]]) + novelty_text)
+                     + linked_functions([closest["id"]]))
 
     if plan and direction_only:
         lines.extend(["", "## 文献空白", "", *(
@@ -823,8 +913,15 @@ def literature_report(state):
         if idea.get("experiment"):
             proposals.append(f"  - 验证实验 · {literature_text(idea['experiment'])}")
     lines.extend(proposals or ["本轮没有证据充分、可与项目或研究方向直接对应的待实现方向。"])
-    lines.extend(novelty_report(state["innovations"]))
-    return {"output": "\n".join(lines)}
+    novelty = novelty_report(state["innovations"])
+    result = {"output": "\n".join([*lines, *novelty])}
+    if export_sections:
+        result["report_sections"] = {
+            "conclusion": "\n".join([*lines[:table_start], *lines[table_end:]]),
+            "analysis": "\n".join(lines[table_start:table_end]),
+            "novelty": "\n".join(novelty).lstrip(),
+        }
+    return result
 
 
 def report(state):
@@ -888,6 +985,7 @@ def report(state):
             f"- 核查状态：{idea['status']}",
         ])
         source = idea.get("project_source")
+        lines.extend(novelty_score_lines(idea))
         if source:
             lines.append(f"- 项目现状：{idea['project_difference']}（{source['path']} 第 {source['line']} 行）")
         terms = idea.get("search_terms")

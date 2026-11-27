@@ -1,4 +1,5 @@
 import { runVisuals } from "../shared/run-visuals.mjs";
+import { workflowResultFiles } from "./workflow-results.js";
 import { checkpointTitle, checkpointNext } from "../shared/checkpoints.mjs";
 import { createStateView } from "./state-view.js";
 import { WorkflowUndo } from "../shared/workflow-undo.mjs";
@@ -1501,6 +1502,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const resizer = panel.querySelector(".drawer-resizer"); resizer.onpointerdown = event => { resizer.setPointerCapture(event.pointerId); const start = event.clientX, width = panel.getBoundingClientRect().width; resizer.onpointermove = move => { const limit = .75; panel.style.width = `${Math.max(300, Math.min($("#content").clientWidth * limit, width + start - move.clientX))}px`; }; resizer.onpointerup = () => { resizer.onpointermove = null; }; };
     if (inspector) bindRunInspector();
     else if ($("#open-run-module")) $("#open-run-module").onclick = () => enterModule(drawer.id);
+    if (drawer.type === "run-detail") $("#flow-run-detail").onclick = event => {
+      const file = event.target.closest("[data-workflow-result]");
+      if (file) void act(() => call("openWorkflowResult", { id: runDetail.id, name: file.dataset.workflowResult }));
+    };
     bindDrawer();
   }
   function makeEditor(parent, source, editable, onChange) {
@@ -1697,6 +1702,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function runDetailMarkup() {
     if (!runDetail) return '<p class="small-note">正在读取…</p>';
     const issue = runIssue(runDetail);
+    const files = workflowResultFiles(runDetail, e);
+    if (files) return `<div class="flow-run-state">${e(runName(runDetail))}</div>${files}`;
     return `<div class="flow-run-state">${e(runName(runDetail))}${issue ? `<p class="error">${e(issue)}</p>` : ""}</div>${stateMarkup(runDetail.state)}<h3>节点记录</h3>${(runDetail.events || []).filter(event => ["node_start", "node_end", "graph_error"].includes(event.type)).map(event => `<div class="flow-event"><span>${e(event.node || "流程")}</span><span>${event.type === "node_start" ? "开始" : event.type === "node_end" ? "完成" : e(event.error)}</span></div>`).join("")}`;
   }
   function renderRuns() {

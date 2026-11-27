@@ -211,7 +211,17 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
   verify.inputFields = ["innovations", "paper_analysis", "reviewed_search"];
   verify.prompt = prompts.verify;
   verify.agentProcedure = code(analyzer, `node = context.nodes[context.current_node.get()]\nreturn recipe["verify"](state, context, node["agentId"], node["prompt"], ${JSON.stringify(search)}, ${command}, ${python})`);
-  node(extract, "report").code = code(analyzer, 'return recipe["literature_report"](state)');
+  const sections = { name: "report_sections", type: "object", default: {}, reducer: "replace",
+    description: "研究结论、逐篇表格与查新报告" };
+  for (const flow of [extract, root]) {
+    if (!flow.fields.some(field => field.name === sections.name)) flow.fields.push({ ...sections });
+  }
+  extract.modulePorts.outputs = [...new Set([...extract.modulePorts.outputs, sections.name])];
+  node(root, "extract").outputs[sections.name] = sections.name;
+  if (!root.fields.some(field => field.name === "report_files")) {
+    root.fields.push({ name: "report_files", type: "list", default: [], reducer: "replace", description: "本轮已保存的结果文件" });
+  }
+  node(extract, "report").code = code(analyzer, 'return recipe["literature_report"](state, export_sections=True)');
 
   root.description = "默认检索近三年论文，逐篇概述实验方法或算法，并对照项目核查关键方法创新。";
   describe(root, "project", "兼容旧任务配置，论文输出使用当前工作区");
@@ -228,7 +238,8 @@ export async function upgradeWorkspacePaperResearch(desk, settings, researchId) 
     '    raise ValueError("文献下载失败，未取得任何论文原文。\\n" + summary)',
     'return {"output": summary}',
   ].join("\n");
-  node(root, "export_report").code = code(exporter, `return recipe["export_report"](state, context, ${workspace}, include_details=bool(state.get("proposed_search")))`);
+  node(root, "export_report").name = "保存研究结果文件";
+  node(root, "export_report").code = code(exporter, `return recipe["export_report"](state, context, ${workspace}, include_details=True)`);
   configureReviewedResearch({ download: down, processing: process, analysis: extract, root, review, analyzer, exporter, workspace });
 
   for (const workflow of [down, trans, process, extract, root]) {
