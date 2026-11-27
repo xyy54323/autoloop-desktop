@@ -10,8 +10,10 @@ export function runVisuals(run) {
     if (event.type === "edge_taken") edges.add(`${event.source}:${event.target}`);
   }
   for (const [id, value] of nodes) {
-    if (run?.status === "cancelled" && value.status === "running") nodes.set(id, { ...value, status: "stopped" });
-    if (run?.status === "failed" && value.status === "running") nodes.set(id, { ...value, status: "failed", error: run.error });
+    if (value.status !== "running") continue;
+    const status = run.display?.status ?? run.status;
+    if (["cancelled", "paused", "queued"].includes(status)) nodes.set(id, { ...value, status: "stopped" });
+    if (status === "failed") nodes.set(id, { ...value, status: "failed", error: run.display?.error ?? run.error });
   }
   return { nodes, edges };
 }

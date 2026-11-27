@@ -25,6 +25,24 @@ const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const digest = value => createHash("sha256").update(value).digest("hex");
 const validId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(id);
 const nextLibraryOrder = (data, parentId) => (workflowLibraryChildren(data, parentId).at(-1)?.item.libraryOrder ?? -1) + 1;
+const pendingWorkflow = status => status === "running" || status === "routing";
+
+function schedulerDisplay(id, status, runs, pausedRules) {
+  if (!pendingWorkflow(status)) return undefined;
+  const run = runs.get(id);
+  if (run?.state === "queued")
+    return { status: pausedRules.has(run.rule) ? "paused" : "queued", error: run.error || "" };
+  if (run?.state === "failed") return { status: "failed", error: run.error || "" };
+  if (run?.state === "cancelled") return { status: "cancelled", error: "" };
+}
+
+function schedulerLookup(state) {
+  return [
+    new Map((state?.runs || []).map(run => [run.id, run])),
+    new Set((state?.lines || []).filter(line => line.paused).map(line => line.name)),
+  ];
+}
+
 function moduleReferences(workflow) {
   if (!Array.isArray(workflow?.nodes)) return [];
   return new Set(workflow.nodes.filter(node => node.type === "module" && node.moduleId).map(node => node.moduleId));
@@ -80,7 +98,11 @@ export class Platform {
   async snapshot({ all = false, state } = {}) {
     const data = await this.read();
     const directory = path.join(this.directory, "runs");
-    const stopped = new Map((state?.runs || []).filter(run => run.state === "cancelled").map(run => [run.id, run]));
+    const scheduler = schedulerLookup(state);
+    const displayRow = row => {
+      const display = schedulerDisplay(row.autoloopRun, row.state, ...scheduler);
+      return display ? { ...row, display } : row;
+    };
     const runs = [];
     const ids = new Set((await readdir(directory).catch(() => [])).filter(validId));
     for (const id of this.runSummaries.keys()) {
@@ -92,14 +114,14 @@ export class Platform {
         const { ino, size, mtimeNs, ctimeNs } = await stat(file, { bigint: true });
         const stamp = `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
         const cached = this.runSummaries.get(id);
-        if (cached?.stamp === stamp && !(stopped.has(cached.row.autoloopRun) && ["running", "routing"].includes(cached.row.state))) {
-          runs.push(cached.row);
+        if (cached?.stamp === stamp && schedulerDisplay(cached.row.autoloopRun, cached.row.state, ...scheduler)?.status !== "cancelled") {
+          runs.push(displayRow(cached.row));
           continue;
         }
         const raw = await readFile(file, "utf8");
         let run = JSON.parse(raw);
-        const actual = stopped.get(run.autoloopRun);
-        if (actual && ["running", "routing"].includes(run.status)) {
+        const actual = scheduler[0].get(run.autoloopRun);
+        if (actual?.state === "cancelled" && pendingWorkflow(run.status)) {
           Object.assign(run, { status: "cancelled", summary: "已停止", updatedAt: actual.finishedAt || new Date().toISOString() });
           const temporary = `${file}.${randomUUID()}.tmp`;
           let newer;
@@ -128,7 +150,7 @@ export class Platform {
         const row = { id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun, originAutoloopRun: run.originAutoloopRun, dispatch: dispatchOf(run), hasWorkflow: Boolean(run.workflow), events, taskId: taskOf(run), taskName: run.taskName, workspaceId: run.workspaceId, test: Boolean(run.testId),
           ...(retryCheckpoint(run) && { canRetry: true }) };
         this.runSummaries.set(id, { stamp, row });
-        runs.push(row);
+        runs.push(displayRow(row));
       } catch {
         // A run directory may be created before its first atomic record.
         this.runSummaries.delete(id);
@@ -477,12 +499,17 @@ export class Platform {
   }
   async runDetail(input) {
     const run = await this.runRecord(input.id);
+    const scheduler = pendingWorkflow(run.status) && run.autoloopRun
+      ? this.desk.request("/v1/state").catch(() => null)
+      : null;
     const dir = path.join(this.directory, "runs", input.id);
     let source = "";
     const handle = await open(path.join(dir, "events.jsonl"), "r").catch(() => null);
     if (handle) { try { const { size } = await handle.stat(); const buffer = Buffer.alloc(Math.min(size, 1000000)); const { bytesRead } = await handle.read(buffer, 0, buffer.length, Math.max(0, size - buffer.length)); source = buffer.subarray(0, bytesRead).toString("utf8"); } finally { await handle.close(); } }
     const events = source.trim().split("\n").filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean).slice(-300);
-    return { ...run, events, traces: await readAgentTraces(dir) };
+    const traces = await readAgentTraces(dir);
+    const display = schedulerDisplay(run.autoloopRun, run.status, ...schedulerLookup(await scheduler));
+    return { ...run, events, traces, ...(display && { display }) };
   }
   async checkpoints(input) {
     if (!validId(input.id) || (input.before !== undefined && !validId(input.before))) throw new Error("检查点编号无效");
