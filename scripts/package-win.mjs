@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { cp, copyFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -44,8 +44,7 @@ await cp(electron, payload, {
 });
 await rename(path.join(payload, "electron.exe"), path.join(payload, "Autoloop.exe"));
 await Promise.all([app, coreOut, nodeOut, pythonOut].map(dir => mkdir(dir, { recursive: true })));
-await Promise.all(["package.json", "package-lock.json", "dist", "electron", "backend", "shared", "runtime",
-  "scripts/paper-research", "scripts/paper-analysis", "scripts/paper-download", "scripts/paper-processing", "scripts/paper-translate"].map(entry =>
+await Promise.all(["LICENSE", "package.json", "package-lock.json", "dist", "electron", "backend", "shared", "runtime"].map(entry =>
   cp(path.join(root, entry), path.join(app, entry), {
     recursive: true,
     filter: src => !["__pycache__", ".pytest_cache"].includes(path.basename(src)),
@@ -76,6 +75,12 @@ await Promise.all([
     "--target", path.join(pythonOut, "Lib", "site-packages"), "-r", path.join(root, "runtime", "requirements.txt")]),
 ]);
 await run(path.join(pythonOut, "python.exe"), ["-c", "import workflow_runtime; from langgraph.graph import StateGraph; from langgraph.checkpoint.sqlite import SqliteSaver"]);
+const cleanInstall = path.join(stage, "clean-install");
+await mkdir(cleanInstall);
+await symlink(path.join(payload, "resources"), path.join(cleanInstall, "resources"), "junction");
+await link(path.join(payload, "Autoloop.exe"), path.join(cleanInstall, "Autoloop.exe"));
+await run(path.join(nodeOut, "node.exe"), [path.join(app, "backend", "install-data.mjs"), "prepare", cleanInstall, "", ""]);
+await run(process.execPath, ["scripts/verify-win-package.mjs", cleanInstall]);
 await run(iscc, ["/Q", `/DPayloadDir=${payload}`, `/DAppVersion=${version}`, `/O${output}`, path.join(root, "installer", "autoloop.iss")]);
 const buildDirectory = await realpath(stage);
 if (path.dirname(buildDirectory) !== await realpath(output)) throw new Error("临时构建目录不在打包目录内。");

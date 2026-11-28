@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { detectAgents, AGENT_CATALOG, inspectProgram } from "./external-agents.mjs";
+import { detectAgents, inspectProgram } from "./external-agents.mjs";
+import { initialPlatform } from "./builtin-workflows.mjs";
 import { agentStatus, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { validateWorkflow, generateWorkflowCode, withApprovalComments } from "../shared/workflows.mjs";
@@ -65,11 +66,7 @@ export class Platform {
     catch (error) {
       if (error.code !== "ENOENT") throw error;
       const { rules } = await this.desk.configuration();
-      const agents = AGENT_CATALOG.map(agent => {
-        const previous = Object.values(rules.agents).find(entry => entry.use === agent.id);
-        return { ...agent, enabled: Boolean(previous), program: previous?.program || "", installed: false, access: previous?.access || "read", timeout: previous?.timeout || 30, model: previous?.model || "" };
-      });
-      raw = JSON.stringify({ version: 1, agents, workflows: [], router: { mode: "ask", agentId: "", instruction: "根据用户任务选择最合适的已启用工作流，不修改工作流，不直接执行具体业务。" } });
+      raw = JSON.stringify(initialPlatform(rules));
     }
     return { ...migrateWorkflowLibrary(JSON.parse(raw)), revision: digest(raw) };
   }

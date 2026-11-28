@@ -116,6 +116,12 @@ export async function prepareInstalledData(installDir, legacyHome, legacyProfile
     }
     if (legacyHome) await copyDatabase(path.join(legacyHome, "hub.db"), path.join(stage, "hub.db"));
     await assertLegacyStopped(legacyHome, legacyProfile);
+    if (!legacyHome || !await entry(legacyHome)) {
+      const { initialInstalledPlatform } = await import("./builtin-workflows.mjs");
+      const platform = path.join(stage, "desk", "platform.json");
+      await mkdir(path.dirname(platform), { recursive: true });
+      await writeFile(platform, JSON.stringify(initialInstalledPlatform(), null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    }
     await writeFile(path.join(stage, dataMarker), JSON.stringify({ previousHome: legacyHome || null }), { flag: "wx" });
     if (await entry(home)) throw new Error("目标数据目录已被创建，请重新运行安装。");
     await rename(stage, home);
@@ -133,12 +139,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     else if (mode === "prepare") {
       const core = pathToFileURL(path.join(install, "resources", "core", "host", "files.ts"));
       const { privateDirectory } = await import(core.href);
-      const home = await prepareInstalledData(install, first, second, privateDirectory);
-      if (await entry(path.join(home, "desk", "platform.json"))) {
-        const { DeskService } = await import("./service.mjs");
-        const { upgradeInstalledPaperResearch } = await import("../scripts/paper-research/install.mjs");
-        await upgradeInstalledPaperResearch(new DeskService({ home, python: path.join(install, "resources", "python", "python.exe") }));
-      }
+      await prepareInstalledData(install, first, second, privateDirectory);
     } else throw new Error("安装数据操作无效。");
   } catch (error) {
     if (errorFile) await writeFile(errorFile, "\uFEFF" + error.message, "utf8");

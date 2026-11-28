@@ -16,7 +16,8 @@ const required = [
   "resources/app/backend/service.mjs",
   "resources/app/dist/index.html",
   "resources/app/shared/agent-failure.mjs",
-  "resources/app/scripts/paper-research/install.mjs",
+  "resources/app/LICENSE",
+  "resources/app/backend/builtin-workflows.mjs",
   "resources/app/runtime/workflow_runtime.py",
   "resources/app/node_modules/@larksuiteoapi/node-sdk/package.json",
   "resources/core/package.json",
@@ -29,6 +30,9 @@ const required = [
 for (const relative of required) {
   await access(path.join(install, relative));
 }
+await assert.rejects(access(path.join(app, "scripts", "paper-research")));
+const firstRun = JSON.parse(await readFile(path.join(install, "Data", "desk", "platform.json"), "utf8"));
+assert.deepEqual(firstRun.workflows.map(workflow => workflow.draft.name), ["基础开发", "天气查询"]);
 
 const coreCommit = (await readFile(path.join(install, "resources", "core", "autoloop-commit.txt"), "utf8")).trim();
 assert.match(coreCommit, /^[0-9a-f]{40}$/);

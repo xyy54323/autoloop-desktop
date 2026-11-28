@@ -5,6 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dataMarker, prepareInstalledData } from "../backend/install-data.mjs";
+import { validateWorkflow } from "../shared/workflows.mjs";
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "autoloop-install-data-"));
@@ -28,6 +29,8 @@ async function fixture(t) {
 
 test("copies legacy database, keys, checkpoints and drafts and leaves the source available", async t => {
   const { install, legacy, profile } = await fixture(t);
+  const userWorkflows = JSON.stringify({ workflows: [{ name: "用户自定义论文流程" }] });
+  await writeFile(path.join(legacy, "desk", "platform.json"), userWorkflows);
   const home = await prepareInstalledData(install, legacy, profile, async stage => {
     assert.deepEqual(await readdir(stage), [], "protection must happen before copying credentials");
   });
@@ -38,6 +41,7 @@ test("copies legacy database, keys, checkpoints and drafts and leaves the source
   for (const file of ["master.key", "rules.json", "desk/runs/checkpoint.json"])
     assert.deepEqual(await readFile(path.join(home, file)), await readFile(path.join(legacy, file)));
   assert.equal(await readFile(path.join(home, "desktop-data", "Local Storage", "draft"), "utf8"), "未保存的任务");
+  assert.equal(await readFile(path.join(home, "desk", "platform.json"), "utf8"), userWorkflows);
   assert.equal(JSON.parse(await readFile(path.join(home, dataMarker))).previousHome, legacy);
   await assert.doesNotReject(prepareInstalledData(install, "missing-old", "", async () => {}));
 });
@@ -57,9 +61,25 @@ test("rejects an active scheduler, a failed copy and an unrelated target", async
   assert.equal(await readFile(path.join(install, "Data", "existing.txt"), "utf8"), "mine");
 });
 
-test("prepares an empty data directory for a new install", async t => {
+test("a clean install seeds only the development and weather workflows", async t => {
   const { install } = await fixture(t);
   const home = await prepareInstalledData(install, "", "", async () => {});
-  assert.deepEqual((await readdir(home)).sort(), [dataMarker, "desktop-data"]);
+  assert.deepEqual((await readdir(home)).sort(), [dataMarker, "desk", "desktop-data"]);
   assert.equal(JSON.parse(await readFile(path.join(home, dataMarker))).previousHome, null);
+  const platformFile = path.join(home, "desk", "platform.json");
+  const initial = await readFile(platformFile, "utf8");
+  const { workflows } = JSON.parse(initial);
+  assert.deepEqual(workflows.map(entry => entry.draft.name), ["基础开发", "天气查询"]);
+  const [development, weather] = workflows;
+  assert.equal(development.enabled, false);
+  assert.equal(weather.enabled, true);
+  assert.equal(development.draft.cwd, "");
+  assert.equal(weather.published.cwd, "");
+  assert.deepEqual(validateWorkflow(weather.published), []);
+  assert.equal(development.draft.nodes[0].workspaceAccess, "read");
+  assert.equal(development.draft.nodes.at(-1).workspaceAccess, "edit");
+  assert.deepEqual(development.draft.edges.filter(edge => edge.target === "execute").map(edge => edge.condition),
+    [{ field: "approved", op: "eq", value: true }]);
+  await prepareInstalledData(install, "", "", async () => {});
+  assert.equal(await readFile(platformFile, "utf8"), initial);
 });
