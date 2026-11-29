@@ -61,8 +61,11 @@ export function mountWorkspaces({ call, escape, toast }) {
   const rows = get("#workspace-rows");
   let data, editing, busy = false, read = 0;
 
-  const details = entry => `<p class="workspace-directory">${escape(entry.cwd)}</p>
-    ${entry.references.length ? `<div class="workspace-references">${entry.references.map(reference => `<span>${escape(referenceLabel(reference))}</span>`).join("")}</div>` : ""}`;
+  const details = entry => {
+    const tasks = entry.references.filter(reference => reference.kind === "task");
+    return `<p class="workspace-directory">${escape(entry.cwd)}</p>
+      ${tasks.length ? `<div class="workspace-references">${tasks.map(reference => `<span>${escape(referenceLabel(reference))}</span>`).join("")}</div>` : ""}`;
+  };
   function show(next) {
     if (!page.isConnected || JSON.stringify(next) === JSON.stringify(data)) return;
     data = next;

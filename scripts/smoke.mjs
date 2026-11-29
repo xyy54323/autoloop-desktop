@@ -2698,6 +2698,9 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert(Math.hypot(wheelCenter.x - centerBefore.x, wheelCenter.y - centerBefore.y) < 1.5);
   console.log("PASS 50% shows all paper nodes with distinct ports, and toolbar and off-center wheel zoom preserve the viewport center");
 
+  assert.deepEqual(await page.locator(".sidebar nav [data-view]").evaluateAll(buttons => buttons.map(button => button.dataset.view)), [
+    "overview", "tasks", "inbox", "history", "workspaces", "workflows", "agents", "tools", "connections",
+  ]);
   await page.locator('[data-view="workspaces"]').click();
   await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "0 个已登记工作区");
   assert.equal(await page.getByText("可登记目录", { exact: true }).count(), 0);
@@ -2731,10 +2734,17 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator("#task-workspace-picker").click();
   await page.locator("dialog").getByRole("button", { name: "选择", exact: true }).click();
   await page.waitForFunction(cwd => document.querySelector("#task-cwd")?.value === cwd, home);
+  const workflowReference = { ...createWorkflow("", "code"), name: "工作区引用验收", cwd: home };
+  await page.evaluate(async workflow => {
+    const { revision } = await window.desk.call("getPlatform");
+    await window.desk.call("saveWorkflow", { revision, workflow });
+  }, workflowReference);
   await page.locator('[data-view="workspaces"]').click();
+  assert.doesNotMatch(await workspace.innerText(), /工作区引用验收/);
   await workspace.getByRole("button", { name: "编辑", exact: true }).click();
   await page.locator("#workspace-remove").click();
   assert.match(await page.locator("#app-confirm-message").innerText(), /每日笔记整理/);
+  assert.match(await page.locator("#app-confirm-message").innerText(), /工作流 · 工作区引用验收/);
   await page.locator("[data-confirm-accept]").click();
   await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "0 个已登记工作区");
   console.log("PASS workspace management, reference preview, and saved workspace selection in workflows and tasks");
