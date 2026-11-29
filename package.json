@@ -1,6 +1,6 @@
 {
   "name": "autoloop-desk",
-  "version": "0.2.103",
+  "version": "0.2.104",
   "license": "MIT",
   "private": true,
   "description": "A quiet local desktop workspace for Agent Autoloop.",
