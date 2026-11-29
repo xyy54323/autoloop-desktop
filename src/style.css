@@ -1423,8 +1423,10 @@ main {
 .workspace-source { margin-left: 12px; color: var(--muted); font-size: 12px; }
 .workspace-catalog p.workspace-directory { margin: 4px 0 0; color: var(--muted); font: 13px/1.6 Consolas, "Microsoft YaHei", monospace; overflow-wrap: anywhere; }
 .workspace-references { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-.workspace-row-actions { display: flex; flex-wrap: wrap; gap: 5px; }
 .workspace-editor { margin: 0 0 24px; padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.workspace-editor-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+.workspace-editor-actions .confirm-actions { margin-left: auto; }
+#workspace-existing-actions:not([hidden]) { display: flex; gap: 8px; }
 .workspace-picker .small-note { display: block; margin-top: 6px; overflow-wrap: anywhere; }
 .workspace-picker-button { white-space: nowrap; }
 .module-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }

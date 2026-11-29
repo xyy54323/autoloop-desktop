@@ -48,7 +48,10 @@ export function mountWorkspaces({ call, escape, toast }) {
       <h2 id="workspace-editor-title"></h2>
       <div class="form-field"><label for="workspace-name">名称</label><input id="workspace-name" maxlength="40" required></div>
       <div class="form-field"><label for="workspace-directory">工作目录</label><div class="input-action"><input id="workspace-directory" required><button type="button" class="button" id="workspace-browse">浏览</button></div></div>
-      <div class="confirm-actions"><button type="button" class="button" id="workspace-cancel">取消</button><button class="button primary" type="submit">保存</button></div>
+      <div class="workspace-editor-actions">
+        <div id="workspace-existing-actions" hidden><button type="button" class="button" id="workspace-open">打开目录</button><button type="button" class="button danger" id="workspace-remove">移除登记</button></div>
+        <div class="confirm-actions"><button type="button" class="button" id="workspace-cancel">取消</button><button class="button primary" type="submit">保存</button></div>
+      </div>
     </form>
     <div class="workspace-rows" id="workspace-rows"></div>
   </article>`);
@@ -67,11 +70,8 @@ export function mountWorkspaces({ call, escape, toast }) {
     get("#workspace-count").textContent = `${data.workspaces.length} 个已登记工作区`;
     rows.innerHTML = data.workspaces.map((entry, index) => `<div class="workspace-row">
       <div class="workspace-row-details"><strong>${escape(entry.name)}</strong><span class="workspace-source">${entry.feishu ? "已登记到飞书" : "本机"}</span>${details(entry)}</div>
-      <div class="workspace-row-actions">
-        <button type="button" class="button subtle" data-workspace-action="open" data-workspace-index="${index}">打开目录</button>
-        <button type="button" class="button subtle" data-workspace-action="edit" data-workspace-index="${index}">编辑</button>
-        <button type="button" class="button subtle" data-workspace-action="remove" data-workspace-index="${index}">移除登记</button>
-      </div></div>`).join("") || '<p class="small-note">还没有登记的工作区。</p>';
+      <button type="button" class="button subtle" data-workspace-edit="${index}">编辑</button>
+    </div>`).join("") || '<p class="small-note">还没有登记的工作区。</p>';
   }
   async function refresh() {
     if (busy || !page.isConnected) return;
@@ -86,6 +86,7 @@ export function mountWorkspaces({ call, escape, toast }) {
   function edit(entry) {
     editing = entry;
     get("#workspace-editor-title").textContent = entry ? "编辑工作区" : "新增工作区";
+    get("#workspace-existing-actions").hidden = !entry;
     name.value = entry?.name || "";
     directory.value = entry?.cwd || "";
     form.hidden = false;
@@ -129,22 +130,20 @@ export function mountWorkspaces({ call, escape, toast }) {
     });
   };
   rows.onclick = event => {
-    const button = event.target.closest("[data-workspace-action]");
-    if (!button || busy) return;
-    const entry = data.workspaces[Number(button.dataset.workspaceIndex)];
-    const kind = button.dataset.workspaceAction;
-    if (kind === "edit") { edit(entry); return; }
-    void action(async () => {
-      if (kind === "open") { await call("openWorkspaceFolder", { id: entry.id, feishu: entry.feishu }); return; }
-      const current = await call("listWorkspaces");
-      const target = current.workspaces.find(item => item.id === entry.id && item.feishu === entry.feishu);
-      if (!target) throw new Error("工作区已移除，请刷新。");
-      if (!await impact(target, true)) return;
-      if (target.feishu) await call("feishuDeleteWorkspace", { id: target.id, expected: target });
-      else await call("removeLocalWorkspace", { id: target.id, revision: current.revision });
-      if (editing?.id === target.id) form.hidden = true;
-      toast("已移除工作区登记");
-    });
+    const button = event.target.closest("[data-workspace-edit]");
+    if (button && !busy) edit(data.workspaces[Number(button.dataset.workspaceEdit)]);
   };
+  get("#workspace-open").onclick = () => action(() =>
+    call("openWorkspaceFolder", { id: editing.id, feishu: editing.feishu }));
+  get("#workspace-remove").onclick = () => action(async () => {
+    const current = await call("listWorkspaces");
+    const target = current.workspaces.find(item => item.id === editing.id && item.feishu === editing.feishu);
+    if (!target) throw new Error("工作区已移除，请刷新。");
+    if (!await impact(target, true)) return;
+    if (target.feishu) await call("feishuDeleteWorkspace", { id: target.id, expected: target });
+    else await call("removeLocalWorkspace", { id: target.id, revision: current.revision });
+    form.hidden = true;
+    toast("已移除工作区登记");
+  });
   return refresh;
 }

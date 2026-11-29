@@ -2702,13 +2702,16 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "0 个已登记工作区");
   assert.equal(await page.getByText("可登记目录", { exact: true }).count(), 0);
   await page.locator("#workspace-add").click();
+  assert.equal(await page.locator("#workspace-remove").isVisible(), false);
   await page.locator("#workspace-name").fill("本机项目");
   await page.locator("#workspace-directory").fill(home);
   await page.locator("#workspace-editor button[type=submit]").click();
   await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "1 个已登记工作区");
   const workspace = page.locator("#workspace-rows .workspace-row").filter({ hasText: "本机项目" });
   assert.match(await workspace.innerText(), /每日笔记整理/);
+  assert.deepEqual(await workspace.getByRole("button").allTextContents(), ["编辑"]);
   await workspace.getByRole("button", { name: "编辑", exact: true }).click();
+  assert.equal(await page.locator("#workspace-open").isVisible(), true);
   await page.locator("#workspace-name").fill("已改名的本机项目");
   await page.locator("#workspace-editor button[type=submit]").click();
   await workspace.getByText("已改名的本机项目", { exact: true }).waitFor();
@@ -2729,7 +2732,8 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator("dialog").getByRole("button", { name: "选择", exact: true }).click();
   await page.waitForFunction(cwd => document.querySelector("#task-cwd")?.value === cwd, home);
   await page.locator('[data-view="workspaces"]').click();
-  await workspace.getByRole("button", { name: "移除登记" }).click();
+  await workspace.getByRole("button", { name: "编辑", exact: true }).click();
+  await page.locator("#workspace-remove").click();
   assert.match(await page.locator("#app-confirm-message").innerText(), /每日笔记整理/);
   await page.locator("[data-confirm-accept]").click();
   await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "0 个已登记工作区");
