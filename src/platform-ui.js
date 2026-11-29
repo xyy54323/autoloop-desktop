@@ -128,7 +128,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function cancelGraphGesture() {
     if (drag?.moved) {
       workflow = drag.before;
-      if (drawer?.type === "edge" && !drawer.fresh) drawer.edge = workflow.edges.find(edge => edge.id === drawer.edge.id);
+      if (drawer?.type === "edge") drawer.edge = workflow.edges.find(edge => edge.id === drawer.edge.id);
     }
     if (marquee) selectedNodes = marquee.previous;
     drag = null; marquee = null; linking = null; connecting = null; drawGraph();
@@ -629,14 +629,15 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         { id: "rename", label: "重命名", action: () => renameFromSidebar(id) },
         { id: "toggle", label: isWorkflowEnabled(item) ? "关闭" : "启用", action: () => switchWorkflow(id, !isWorkflowEnabled(item)) },
         { id: "move-workflow", label: "移动到文件夹", action: () => moveWorkflow(item) },
-        { id: "export-workflow", label: "导出工作流", action: async () => {
-          await flush({ force: selectedId === id });
-          await saveStoredWorkflow(id);
-          if (await call("exportWorkflowPackage", { id })) toast("已导出工作流包");
-        } },
+        { id: "export-workflow", label: "导出工作流", action: () => exportWorkflow(id) },
         { id: "delete", label: "删除", danger: true, action: () => removeWorkflow(id) },
       ], onError: error => toast(error.message, true),
     });
+  }
+  async function exportWorkflow(id) {
+    await flush({ force: selectedId === id });
+    await saveStoredWorkflow(id);
+    if (await call("exportWorkflowPackage", { id })) toast("已导出工作流包");
   }
   function renameFromSidebar(id) {
     if (sidebarRename) sidebarRename.commit();
@@ -1071,10 +1072,19 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function renderGraph(center) {
     drag = null; marquee = null; linking = null; connecting = null;
-    $("#flow-primary").innerHTML = `<div class="run-watch" id="run-watch"></div><div class="graph-toolbar" ${monitoring ? "hidden" : ""}><select id="node-kind" aria-label="节点类型">${Object.entries(NODE_TYPES).map(([value, name]) => `<option value="${value}">${name}</option>`).join("")}</select><button class="button" id="add-node">添加节点</button><button class="button subtle" id="add-edge">添加连线</button><button class="button subtle" id="auto-layout">自动布局</button><span class="graph-zoom"><button class="icon-button" id="zoom-out" aria-label="缩小流程图">−</button><span id="zoom-label">${Math.round(zoom * 100)}%</span><button class="icon-button" id="zoom-in" aria-label="放大流程图">+</button></span></div><div class="graph-canvas" id="graph-canvas" tabindex="0" aria-label="流程画布"><svg id="workflow-graph" role="img" aria-label="工作流图"></svg></div>`;
+    $("#flow-primary").innerHTML = `<div class="run-watch" id="run-watch"></div><div class="graph-toolbar" ${monitoring ? "hidden" : ""}><button class="button" id="add-node" aria-haspopup="menu" aria-expanded="false">添加节点</button><button class="button subtle" id="auto-layout">自动布局</button><button class="button subtle" id="export-workflow">导出工作流</button><span class="graph-zoom"><button class="icon-button" id="zoom-out" aria-label="缩小流程图">−</button><span id="zoom-label">${Math.round(zoom * 100)}%</span><button class="icon-button" id="zoom-in" aria-label="放大流程图">+</button></span></div><div class="graph-canvas" id="graph-canvas" tabindex="0" aria-label="流程画布"><svg id="workflow-graph" role="img" aria-label="工作流图"></svg></div>`;
     renderWatch();
-    $("#add-node").onclick = addNode;
-    $("#add-edge").onclick = () => { selectedNodes.clear(); selectedEdges.clear(); selected = null; drawer = { type: "edge", edge: { id: crypto.randomUUID(), autoRoute: true, source: workflow.nodes[0]?.id || "__start__", target: "__end__" }, fresh: true }; renderDrawer(); drawGraph(); };
+    const add = $("#add-node");
+    add.onclick = () => {
+      if (add.getAttribute("aria-expanded") === "true") { closeContextMenu(true); return; }
+      const bounds = add.getBoundingClientRect();
+      openContextMenu({
+        anchor: () => add, point: { x: bounds.left, y: bounds.bottom }, label: "添加节点",
+        items: Object.entries(NODE_TYPES).map(([type, label]) => ({ id: type, label, action: () => addNode(type) })),
+        onError: error => toast(error.message, true),
+      });
+    };
+    $("#export-workflow").onclick = () => act(() => exportWorkflow(selectedId));
     const autoLayout = $("#auto-layout");
     autoLayout.onclick = () => act(async () => {
       autoLayout.disabled = true;
@@ -1506,8 +1516,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     drawGraph();
   }
   function selectNode(id) { selectedEdges.clear(); selectedNodes = new Set([id]); if (monitoring) { if (drawer?.type !== "run-node" || drawer.id !== id) runInspectorTab = "trace"; selected = id; drawer = { type: "run-node", id }; renderDrawer(); drawGraph(); return; } if (id.startsWith("__")) { selected = null; drawer = { type: "settings" }; } else { selected = id; drawer = { type: "node", id }; } renderDrawer(); drawGraph(); }
-  function addNode() {
-    const type = $("#node-kind").value, id = `node_${crypto.randomUUID().slice(0, 8)}`;
+  function addNode(type) {
+    const id = `node_${crypto.randomUUID().slice(0, 8)}`;
     const last = workflow.nodes.at(-1);
     const node = { id, name: NODE_TYPES[type], type, agentId: connected()[0]?.id || "", prompt: "请处理：{{input}}", inputFields: workflow.fields.some(field => field.name === "input") ? ["input"] : [], outputField: workflow.fields.find(field => field.name === "output")?.name || workflow.fields[0]?.name, code: 'return {"output": state.get("input", "")}', updates: {}, question: "是否继续？", options: ["继续", "取消"], x: last ? (last.x || 300) + 245 : 300, y: last?.y || 90 };
     if (type === "approval") { if (!workflow.fields.some(field => field.name === "approved")) workflow.fields.push({ name: "approved", type: "boolean", default: false, reducer: "replace", description: "用户是否同意" }); node.outputField = "approved"; }
@@ -1570,7 +1580,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         .map(([side, label]) => `<option value="${side}" ${side === current ? "selected" : ""}>${label}边</option>`).join("");
       const styleOptions = Object.entries(workflowLineStyles).map(([id, name]) =>
         `<option value="${id}" ${(edge.lineStyle || "curve") === id ? "selected" : ""}>${e(name)}</option>`).join("");
-      body = `<div class="form-field"><label>从</label><select id="edge-source">${options(edge.source, true)}</select><select id="edge-source-side" aria-label="出线端口">${sideOptions(edge.sourceSide)}</select></div><div class="form-field"><label>到</label><select id="edge-target">${options(edge.target, false)}</select><select id="edge-target-side" aria-label="入线端口">${sideOptions(edge.targetSide)}</select></div><label class="checkbox-label"><input type="checkbox" id="edge-conditional" ${edge.condition ? "checked" : ""}>满足条件才走这条连线</label>${edge.condition ? `<div class="form-field"><label>判断字段</label><select id="edge-field">${stateOptions(edge.condition.field)}</select></div><div class="form-field"><label>比较方式</label><select id="edge-op">${Object.entries(OPERATORS).map(([id, name]) => `<option value="${id}" ${edge.condition.op === id ? "selected" : ""}>${name}</option>`).join("")}</select></div><div class="form-field"><label>比较值</label><input id="edge-value" value="${e(typeof edge.condition.value === "string" ? edge.condition.value : JSON.stringify(edge.condition.value))}" ${edge.condition.op === "truthy" ? "disabled" : ""}><div class="help">true / false 表示是或否，数字按数值比较。</div></div>` : '<p class="code-note">有其他条件连线时，这条表示“否则”；没有条件时直接执行下一步。</p>'}<button class="button ${drawer.fresh ? "primary" : "danger"}" id="edge-action">${drawer.fresh ? "添加连线" : "删除连线"}</button>${drawer.fresh ? "" : '<button class="button subtle" id="edge-reset-route">恢复自动走线</button>'}`;
+      body = `<div class="form-field"><label>从</label><select id="edge-source">${options(edge.source, true)}</select><select id="edge-source-side" aria-label="出线端口">${sideOptions(edge.sourceSide)}</select></div><div class="form-field"><label>到</label><select id="edge-target">${options(edge.target, false)}</select><select id="edge-target-side" aria-label="入线端口">${sideOptions(edge.targetSide)}</select></div><label class="checkbox-label"><input type="checkbox" id="edge-conditional" ${edge.condition ? "checked" : ""}>满足条件才走这条连线</label>${edge.condition ? `<div class="form-field"><label>判断字段</label><select id="edge-field">${stateOptions(edge.condition.field)}</select></div><div class="form-field"><label>比较方式</label><select id="edge-op">${Object.entries(OPERATORS).map(([id, name]) => `<option value="${id}" ${edge.condition.op === id ? "selected" : ""}>${name}</option>`).join("")}</select></div><div class="form-field"><label>比较值</label><input id="edge-value" value="${e(typeof edge.condition.value === "string" ? edge.condition.value : JSON.stringify(edge.condition.value))}" ${edge.condition.op === "truthy" ? "disabled" : ""}><div class="help">true / false 表示是或否，数字按数值比较。</div></div>` : '<p class="code-note">有其他条件连线时，这条表示“否则”；没有条件时直接执行下一步。</p>'}<button class="button danger" id="edge-action">删除连线</button><button class="button subtle" id="edge-reset-route">恢复自动走线</button>`;
       body = `<div class="form-field"><label for="edge-line-style">线条风格</label><select id="edge-line-style">${styleOptions}</select></div>${body}`;
     } else if (drawer.type === "source") { title = "LangGraph 代码"; body = '<p class="code-note">这份源码由流程生成，运行器直接编译执行。</p><div id="full-code-editor" class="python-editor full-code"></div>'; }
     else if (drawer.type === "run") { title = "运行测试"; body = `<div class="form-field"><label>工作目录</label><div class="input-action"><input id="flow-run-cwd" value="${e(workflow.cwd || "")}" placeholder="选择工作目录"><button class="button" id="flow-run-folder">浏览</button><button type="button" class="button workspace-picker-button" data-workspace-input="flow-run-cwd">选工作区</button></div></div>${workflow.fields.filter(field => (field.input ?? (field.name === "input"))).map(field => `<div class="form-field"><label>${e(field.name)} <span class="small-note">${e(field.description || FIELD_TYPES[field.type])}</span></label><textarea data-run-field="${e(field.name)}" rows="4">${e(field.type === "string" ? field.default : JSON.stringify(field.default))}</textarea></div>`).join("")}<button class="button primary" id="start-flow-run">开始测试</button><p class="code-note">测试当前草稿，不改变启用状态。Agent 节点使用本机模型额度。</p>`; }
@@ -1751,16 +1761,19 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         if (JSON.stringify([edge.source, edge.target, edge.condition]) !== original) {
           delete edge.label; delete edge.feedback;
         }
-        if (!drawer.fresh) change();
+        change();
       };
       $("#flow-drawer").querySelectorAll("input, select").forEach(input => input.oninput = () => { update(); if (["edge-conditional", "edge-op"].includes(input.id)) renderDrawer(); });
       $("#edge-line-style").oninput = event => {
         setLineStyle(edge, event.target.value);
-        if (!drawer.fresh) change();
+        change();
         renderDrawer();
       };
-      $("#edge-action").onclick = () => { update(); if (drawer.fresh) workflow.edges.push(edge); else { workflow.edges = workflow.edges.filter(item => item.id !== edge.id); selectedEdges.delete(edge.id); } drawer = null; change(); renderDrawer(); };
-      if ($("#edge-reset-route")) $("#edge-reset-route").onclick = () => {
+      $("#edge-action").onclick = () => {
+        workflow.edges = workflow.edges.filter(item => item.id !== edge.id);
+        selectedEdges.delete(edge.id); drawer = null; change(); renderDrawer();
+      };
+      $("#edge-reset-route").onclick = () => {
         restoreAutoRoute(edge);
         change();
         renderDrawer();

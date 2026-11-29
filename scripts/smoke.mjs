@@ -909,6 +909,7 @@ try {
   await page.keyboard.press("Control+z");
   await page.waitForFunction(expected => [...document.querySelectorAll(".graph-node")].every(node => { const m = node.transform.baseVal.getItem(0).matrix; return m.e === expected[node.dataset.node].x && m.f === expected[node.dataset.node].y; }), beforeAutoLayout);
   await page.locator("#add-node").click();
+  await page.getByRole("menu", { name: "添加节点" }).getByRole("menuitem", { name: "调用 Agent", exact: true }).click();
   assert.equal(await page.locator(".graph-node").count(), 4);
   await desktop.evaluate(({ BrowserWindow }) => {
     const contents = BrowserWindow.getAllWindows()[0].webContents;
@@ -989,12 +990,21 @@ try {
   await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
   await page.mouse.down(); await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 12 }); await page.mouse.up();
   assert.equal(await page.locator(".graph-edge").count(), 2);
-  await page.locator("#add-edge").click();
+  const existingEdges = await page.locator(".graph-edge").evaluateAll(edges => edges.map(edge => edge.dataset.edge));
+  await page.locator('[data-port-node="process"][data-port="bottom"]').click();
+  await page.locator('[data-port-node="__end__"][data-port="bottom"]').click();
+  const conditionalEdge = await page.locator(".graph-edge").evaluateAll((edges, previous) =>
+    edges.find(edge => !previous.includes(edge.dataset.edge))?.dataset.edge, existingEdges);
+  assert(conditionalEdge);
+  const hit = await page.locator(`[data-edge="${conditionalEdge}"] .edge-hit`).evaluate(edge => {
+    const point = edge.getPointAtLength(edge.getTotalLength() / 2).matrixTransform(edge.getScreenCTM());
+    return { x: point.x, y: point.y };
+  });
+  await page.mouse.click(hit.x, hit.y);
   await page.locator("#edge-conditional").check();
   await page.locator("#edge-field").selectOption("count");
   await page.locator("#edge-op").selectOption("gt");
   await page.locator("#edge-value").fill("0");
-  await page.locator("#edge-action").click();
   assert.equal(await page.locator(".graph-edge").count(), 3);
   assert.equal(await page.locator("#publish-workflow, #delete-current-workflow, #delete-workflow").count(), 0);
   assert.equal(await page.locator(".toolbar, .breadcrumb").count(), 0);
@@ -2767,14 +2777,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator("#workflow-package-dialog").getByText("已导入草稿", { exact: true }).waitFor();
   await page.locator("#workflow-package-dialog").getByRole("button", { name: "打开草稿" }).click();
   await page.waitForFunction(name => document.querySelector("#workflow-name")?.value === name, portableFlow.name);
+  assert.equal(await page.locator("#node-kind, #add-edge").count(), 0);
   const exported = path.join(home, "验收导出.autoloop-workflow");
   await desktop.evaluate(({ dialog }, target) => {
     globalThis.packageSaveDialog = dialog.showSaveDialog;
     dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
   }, exported);
   try {
-    await page.locator(`[data-flow-menu="${portableFlow.id}"]`).click();
-    await page.getByRole("menuitem", { name: "导出工作流" }).click();
+    await page.locator(".graph-toolbar").getByRole("button", { name: "导出工作流" }).click();
     for (let attempt = 0; attempt < 50 && !existsSync(exported); attempt++) await page.waitForTimeout(100);
     assert.equal(JSON.parse(await readFile(exported, "utf8")).root, portableFlow.id);
   } finally {
