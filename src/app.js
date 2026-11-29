@@ -558,7 +558,6 @@ function renderSidebar() {
   $(".sidebar-list-region").hidden = hideItems;
   document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === navView));
   $("#section-title").textContent = viewNames[view];
-  $("#window-caption").textContent = viewNames[view];
   if (platformUI.sidebar(view)) return;
   if (hideItems) {
     $("#list-label").textContent = ""; $("#item-list").innerHTML = "";
@@ -649,7 +648,6 @@ function renderSidebar() {
       button.classList.toggle("active", button.dataset.view === view),
     );
   $("#section-title").textContent = viewNames[view];
-  $("#window-caption").textContent = viewNames[view];
 }
 
 async function openTask(name = null) {

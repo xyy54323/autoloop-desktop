@@ -342,6 +342,11 @@ try {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.waitForSelector("#overview-traces");
   assert(await page.locator('[data-view="overview"]').isVisible());
+  const titlebar = page.locator(".titlebar");
+  const titlebarIcon = titlebar.getByRole("img", { name: "Autoloop" });
+  await titlebarIcon.evaluate(async icon => { await icon.decode(); });
+  assert.equal((await titlebar.innerText()).trim(), "");
+  assert.equal(await page.locator(".sidebar").getByText("我的工作区", { exact: true }).count(), 0);
   await page.waitForSelector('[data-overview-node]');
   assert.equal(await page.locator(".trace-card").count(), 0);
   assert((await page.locator(".overview-edge").count()) > 0);

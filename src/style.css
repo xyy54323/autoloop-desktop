@@ -202,17 +202,13 @@ button:hover {
   height: 36px;
   display: flex;
   align-items: center;
-  gap: 30px;
   padding: 0 145px 0 21px;
-  font-size: 13px;
-  color: #626c77;
   -webkit-app-region: drag;
   border-bottom: 1px solid var(--line);
   user-select: none;
 }
-.titlebar > span:first-child {
-  color: #4b5561;
-  width: 180px;
+.titlebar-icon {
+  border-radius: 5px;
 }
 .workspace {
   display: flex;
@@ -227,28 +223,11 @@ button:hover {
   flex-direction: column;
   padding: 0 14px;
 }
-.workspace-label {
-  height: 58px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding-left: 10px;
-  font-size: 16px;
-  letter-spacing: 0;
-  font-weight: 600;
-}
-.workspace-mark {
-  font:
-    italic 30px Georgia,
-    serif;
-  font-weight: 700;
-  color: #5b5b53;
-  margin-top: -5px;
-}
-nav {
+.sidebar > nav {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  padding-top: 10px;
 }
 .nav-item {
   display: flex;
@@ -1215,9 +1194,6 @@ main {
 @media (max-width: 1030px) {
   .sidebar {
     width: 210px;
-  }
-  .titlebar > span:first-child {
-    width: 162px;
   }
   .toolbar {
     padding: 0 24px;
