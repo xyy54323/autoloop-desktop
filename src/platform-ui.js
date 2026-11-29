@@ -17,7 +17,7 @@ import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { workflowFolderPath, workflowLibraryChildren, workflowLibraryItem, workflowLibraryMoveError } from "../shared/workflow-library.mjs";
 import { moduleFields, resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
-import { orderedTraceIds, renderTraceEntries, traceIdsForNode, traceOutcome, traceSession } from "./run-inspector.js";
+import { orderedTraceIds, renderTerminal, traceIdsForNode, traceOutcome, traceSession } from "./run-inspector.js";
 import { confirmAction } from "./dialog.js";
 import { renderRunRow } from "./run-row.js";
 import { EditorState } from "@codemirror/state";
@@ -868,15 +868,6 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       ? date.toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
       : "";
   }
-  function traceNode(traceId) {
-    let graph = runDetail?.workflow, node = null;
-    for (const part of String(traceId || "").split("/")) {
-      node = graph?.nodes?.find(item => item.id === part) || null;
-      if (!node) return { id: part, name: part };
-      graph = graph?.modules?.[node.id];
-    }
-    return node || { id: traceId, name: String(traceId || "") };
-  }
   function nodeTraceRecord(traceId) {
     return runVisuals(runDetail).nodes.get(traceId);
   }
@@ -913,11 +904,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         sum + (item.group?.eventCount ?? item.group?.records?.length ?? 0), 0);
       const agents = [...new Set(groups.map(item => traceAgentName(item.group?.agent)).filter(Boolean))];
       const countLabel = groups.length > 1 ? `${groups.length} 个 Agent 节点` : agents[0] || "Agent";
-      return `<span class="ri-status ${outcome.className}"><i></i>${e(outcome.label)}</span>${session ? `<span class="ri-session" title="${e(session)}">session ${e(session.slice(0, 12))}</span>` : ""}<span>${e(countLabel)} · ${e(eventCount)} 条事件</span>${groups.some(item => item.group?.truncated) ? '<span class="ri-warning">只显示最近的记录</span>' : ""}${node?.durationMs !== undefined ? `<span>${e(node.durationMs)} ms</span>` : ""}`;
+      return `<span class="ri-status ${outcome.className}"><i></i>${e(outcome.label)}</span>${session ? `<span class="ri-session" title="${e(session)}">session ${e(session.slice(0, 12))}</span>` : ""}${eventCount ? `<span>${e(countLabel)} · ${e(eventCount)} 条事件</span>` : ""}${groups.some(item => item.group?.truncated) ? '<span class="ri-warning">只显示最近的记录</span>' : ""}${node?.durationMs !== undefined ? `<span>${e(node.durationMs)} ms</span>` : ""}`;
     }
     const model = runAllInspectorModel();
     const total = model.ids.reduce((sum, id) => sum + (model.traces[id]?.eventCount ?? model.traces[id]?.records?.length ?? 0), 0);
-    return `<span class="ri-status ${model.outcome.className}"><i></i>${e(model.outcome.label)}</span><span>${e(model.ids.length)} 个节点 · ${e(total)} 条事件</span>${model.ids.some(id => model.traces[id]?.truncated) ? '<span class="ri-warning">部分节点只显示最近记录</span>' : ""}`;
+    return `<span class="ri-status ${model.outcome.className}"><i></i>${e(model.outcome.label)}</span>${total ? `<span>${e(model.ids.length)} 个节点 · ${e(total)} 条事件</span>` : ""}${model.ids.some(id => model.traces[id]?.truncated) ? '<span class="ri-warning">部分节点只显示最近记录</span>' : ""}`;
   }
   function nodeIOMarkup(id) {
     const value = nodeTraceRecord(tracePath(id));
@@ -926,30 +917,6 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function runAllIOMarkup() {
     return `<div class="ri-io">${runDetail?.error ? `<p class="error">${e(runDetail.error)}</p>` : ""}${stateMarkup(runDetail?.state, { title: "本轮 State", key: "run-state" })}</div>`;
-  }
-  function nodeTraceMarkup(id) {
-    const { groups, node } = runNodeInspectorModel(id);
-    if (!groups.some(item => item.group?.records?.length)) {
-      if (!node) return '<div class="ri-empty"><strong>尚未执行</strong><span>这个节点还没有运行记录。</span></div>';
-      return '<div class="ri-empty"><strong>这次运行没有保存 Agent 过程记录</strong><span>旧版本运行只保存节点输入和输出。升级后的新运行会在这里显示模型消息、工具调用和结果。</span></div>';
-    }
-    if (groups.length === 1) return `<div class="ri-trace">${renderTraceEntries(groups[0].group.records, e)}</div>`;
-    return groups.map(({ traceId, group, record }, index) => {
-      const groupNode = record || traceNode(traceId);
-      const outcome = traceOutcome(group, groupNode?.status);
-      const time = traceClock(group.startedAt);
-      return `<section class="ri-group"><header class="ri-group-head"><span>NODE ${String(index + 1).padStart(2, "0")}</span><strong>${e(groupNode?.name || traceId)}</strong><span>${e(time)}${time ? " · " : ""}${e(outcome.label)}</span></header>${group.records?.length ? `<div class="ri-trace">${renderTraceEntries(group.records, e)}</div>` : '<div class="ri-empty">没有可显示的模型事件。</div>'}</section>`;
-    }).join("");
-  }
-  function allTraceMarkup() {
-    const { traces, ids } = runAllInspectorModel();
-    if (!ids.length) return '<div class="ri-empty"><strong>这次运行没有 Agent 过程记录</strong><span>旧版本运行没有保存模型内部步骤。升级后产生的新运行会按节点显示完整过程。</span></div>';
-    return ids.map((id, index) => {
-      const group = traces[id], record = nodeTraceRecord(id), node = traceNode(id);
-      const outcome = traceOutcome(group, record?.status);
-      const time = traceClock(group.startedAt);
-      return `<section class="ri-group"><header class="ri-group-head"><span>NODE ${String(index + 1).padStart(2, "0")}</span><strong>${e(node?.name || id)}</strong><span>${e(time)}${time ? " · " : ""}${e(outcome.label)}</span></header>${group.records?.length ? renderTraceEntries(group.records, e) : '<div class="ri-empty">没有可显示的模型事件。</div>'}</section>`;
-    }).join("");
   }
   function inspectorLiveMarkup() {
     const status = runStatus(runDetail);
@@ -967,19 +934,18 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     return runDetail?.updatedAt ? `<span>最后更新 ${e(traceClock(runDetail.updatedAt))}</span>` : "";
   }
   function inspectorRowsMarkup() {
-    const trace = runInspectorTab === "trace";
-    return trace
-      ? (drawer?.type === "run-node" ? nodeTraceMarkup(drawer.id) : allTraceMarkup())
-      : (drawer?.type === "run-node" ? nodeIOMarkup(drawer.id) : runAllIOMarkup());
+    const isNode = drawer?.type === "run-node";
+    if (runInspectorTab === "trace") return renderTerminal(runDetail, isNode ? tracePath(drawer.id) : "", e);
+    return isNode ? nodeIOMarkup(drawer.id) : runAllIOMarkup();
   }
   function inspectorContentMarkup() {
-    return `<div class="ri-panel"><div class="ri-scroll" id="run-inspector-scroll" tabindex="0"><div id="run-inspector-rows">${inspectorRowsMarkup()}</div></div><div class="ri-live" id="run-inspector-live">${inspectorLiveMarkup()}</div></div>`;
+    return `<div class="ri-panel"><div class="ri-scroll${runInspectorTab === "trace" ? " ri-terminal" : ""}" id="run-inspector-scroll" tabindex="0"><div id="run-inspector-rows">${inspectorRowsMarkup()}</div></div><div class="ri-live" id="run-inspector-live">${inspectorLiveMarkup()}</div></div>`;
   }
   function runInspectorMarkup() {
     return `<div class="run-inspector" data-run-inspector-scope="${drawer?.type === "run-node" ? "node" : "run"}">
-      <div class="ri-head"><span class="ri-overline">${drawer?.type === "run-node" ? "NODE TRACE" : "RUN TRACE"}</span><div class="ri-meta" id="run-inspector-meta">${inspectorMetaMarkup()}</div></div>
+      <div class="ri-head"><div class="ri-meta" id="run-inspector-meta">${inspectorMetaMarkup()}</div></div>
       ${drawer?.type === "run-node" && graphWorkflow()?.modules?.[drawer.id] ? '<div class="ri-actions"><button type="button" class="ri-link" id="open-run-module">查看内部流程</button></div>' : ""}
-      <div class="ri-tabs" role="tablist"><button type="button" data-run-inspector-tab="trace" class="${runInspectorTab === "trace" ? "selected" : ""}" role="tab" aria-selected="${runInspectorTab === "trace"}">运行记录</button><button type="button" data-run-inspector-tab="io" class="${runInspectorTab === "io" ? "selected" : ""}" role="tab" aria-selected="${runInspectorTab === "io"}">输入输出</button></div>
+      <div class="ri-tabs" role="tablist"><button type="button" data-run-inspector-tab="trace" class="${runInspectorTab === "trace" ? "selected" : ""}" role="tab" aria-selected="${runInspectorTab === "trace"}">运行终端</button><button type="button" data-run-inspector-tab="io" class="${runInspectorTab === "io" ? "selected" : ""}" role="tab" aria-selected="${runInspectorTab === "io"}">输入输出</button></div>
       <div id="run-inspector-content">${inspectorContentMarkup()}</div>
     </div>`;
   }
@@ -992,6 +958,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       top: currentScroll.scrollTop,
       atBottom: currentScroll.scrollHeight - currentScroll.scrollTop - currentScroll.clientHeight < 24,
     } : null;
+    currentScroll?.classList.toggle("ri-terminal", runInspectorTab === "trace");
     updateMarkup(panel, inspectorMetaMarkup());
     updateMarkup($("#run-inspector-rows"), inspectorRowsMarkup());
     updateMarkup($("#run-inspector-live"), inspectorLiveMarkup());
@@ -1009,8 +976,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function bindRunInspector() {
     $("#flow-drawer").querySelectorAll("[data-run-inspector-tab]").forEach(button => button.onclick = () => {
+      if (runInspectorTab === button.dataset.runInspectorTab) return;
       runInspectorTab = button.dataset.runInspectorTab;
       refreshRunInspector();
+      const scroll = $("#run-inspector-scroll");
+      if (scroll) scroll.scrollTop = runInspectorTab === "trace" ? scroll.scrollHeight : 0;
     });
     if ($("#open-run-module")) $("#open-run-module").onclick = () => enterModule(drawer.id);
     requestAnimationFrame(() => {

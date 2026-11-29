@@ -1,3 +1,6 @@
+import { workflowNodeAtPath } from "../shared/workflow-modules.mjs";
+import { runVisuals } from "../shared/run-visuals.mjs";
+
 const OPERATIONS = [
   [/^(read|readfile|read_file)$/i, "READ"],
   [/^(glob|grep|search|websearch|web_search|webfetch|web_fetch)$/i, "SEARCH"],
@@ -37,13 +40,14 @@ function toolEntry(key, at, operation, target, extra = {}) {
   return {
     key, kind: "tool", at, marker: "→", operation,
     target: firstLine(target), command: extra.command || "", result: extra.result || "",
-    note: extra.note || "", failed: Boolean(extra.failed),
+    note: extra.note || "", failed: Boolean(extra.failed), resultAt: extra.resultAt,
   };
 }
 
 function addEntry(entries, byKey, entry) {
   const previous = byKey.get(entry.key);
   if (previous) {
+    if (entry.kind === "tool") entry.at = previous.at || entry.at;
     Object.assign(previous, entry);
     return previous;
   }
@@ -72,6 +76,7 @@ function providerItem(entries, byKey, at, item, completed) {
     addEntry(entries, byKey, toolEntry(key, at, "EXEC", item.command, {
       command: item.command || "",
       result: item.aggregated_output || item.output || "",
+      resultAt: completed ? at : undefined,
       note: item.exit_code !== undefined && item.exit_code !== null ? `exit ${item.exit_code}` : item.status || (completed ? "完成" : "执行中"),
       failed: Boolean(item.exit_code) || item.status === "failed",
     }));
@@ -82,6 +87,7 @@ function providerItem(entries, byKey, at, item, completed) {
     addEntry(entries, byKey, toolEntry(key, at, "EDIT",
       changes.map(change => change.path || change.file || "").filter(Boolean).join(" · ") || "文件修改", {
         result: textValue(item.changes || item),
+        resultAt: completed ? at : undefined,
         note: item.status || (completed ? "已写入" : "写入中"),
         failed: item.status === "failed",
       }));
@@ -91,6 +97,7 @@ function providerItem(entries, byKey, at, item, completed) {
     addEntry(entries, byKey, toolEntry(key, at, "TOOL", `${item.server || "mcp"}.${item.tool || "tool"}`, {
       command: textValue(item.arguments),
       result: textValue(item.result ?? item.error),
+      resultAt: completed ? at : undefined,
       note: item.status || (completed ? "完成" : "调用中"),
       failed: Boolean(item.error) || item.status === "failed",
     }));
@@ -100,6 +107,7 @@ function providerItem(entries, byKey, at, item, completed) {
     addEntry(entries, byKey, toolEntry(key, at, "SEARCH", item.query || "网页搜索", {
       command: item.query || "",
       result: textValue(item.result),
+      resultAt: completed ? at : undefined,
       note: item.status || (completed ? "完成" : "搜索中"),
     }));
     return;
@@ -149,6 +157,7 @@ function claudeMessage(entries, byKey, at, message) {
         previous.result = contentText(item.content);
         previous.note = item.is_error ? "失败" : "完成";
         previous.failed = Boolean(item.is_error);
+        previous.resultAt = at;
       } else {
         addEntry(entries, byKey, toolEntry(key, at, "RESULT", item.tool_use_id || "工具结果", {
           result: contentText(item.content), note: item.is_error ? "失败" : "完成", failed: Boolean(item.is_error),
@@ -165,6 +174,7 @@ export function buildTraceEntries(records = []) {
     const event = record?.event;
     if (record?.type === "status") {
       const status = record.status || "recorded";
+      if (status === "started") byKey.clear();
       const error = status === "failed";
       const labels = {
         started: "Agent 已启动", cached: "复用已完成缓存", completed: "Agent 调用完成",
@@ -241,6 +251,7 @@ export function buildTraceEntries(records = []) {
         previous.result = textValue(result);
         previous.note = failed ? "失败" : "完成";
         previous.failed = failed;
+        previous.resultAt = at;
       } else {
         addEntry(entries, byKey, toolEntry(key, at, "RESULT", event.callId || "工具结果", {
           result: textValue(result),
@@ -323,37 +334,103 @@ export function traceIdsForNode(id, traceIds = []) {
   return traceIds.filter(traceId => traceId === root || traceId.startsWith(prefix));
 }
 
-function timeLabel(at) {
-  const date = new Date(at);
-  if (!at || Number.isNaN(date.getTime())) return "--:--:--";
-  return date.toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+const clock = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const nodeEventStatus = { node_start: "running", node_end: "completed", node_waiting: "waiting", node_error: "failed" };
+const nodeStatusText = { running: "开始节点", completed: "节点完成", waiting: "等待人工确认", failed: "节点失败", stopped: "节点停止", cancelled: "节点停止", paused: "节点暂停" };
+
+function terminalText(value) {
+  const text = textValue(value).replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trimEnd();
+  return text.length > 32000 ? `${text.slice(0, 32000)}\n…（该条输出已截断）` : text;
 }
 
-function pre(value, className = "") {
-  return `<pre class="ri-code ${className}">${value}</pre>`;
+export function buildTerminalEntries(run, scope = "") {
+  if (!run) return [];
+  const lines = [], phases = new Map();
+  const inScope = id => typeof id === "string" && id && (!scope || id === scope || id.startsWith(`${scope}/`));
+  function add(node, at, kind, marker, value) {
+    const text = terminalText(value);
+    if (text) lines.push({ node, at, kind, marker, text });
+  }
+  function phase(node, at, status, duration, error) {
+    const text = nodeStatusText[status];
+    if (text) add(node, at, status === "failed" ? "error" : status === "completed" ? "success" : "status",
+      status === "failed" ? "!" : status === "completed" ? "✓" : "·",
+      [text, Number.isFinite(duration) ? `${duration} ms` : "", error].filter(Boolean).join(" · "));
+  }
+  for (const event of run.events || []) {
+    if (!scope && event.type === "graph_error") add("", event.at, "error", "!", event.error);
+    const status = nodeEventStatus[event.type];
+    if (!status || !inScope(event.node)) continue;
+    phases.set(event.node, { ...event, status });
+    phase(event.node, event.at, status, event.durationMs, event.error);
+  }
+  for (const [id, group] of Object.entries(run.traces || {})) {
+    if (!inScope(id)) continue;
+    for (const entry of buildTraceEntries(group.records)) {
+      if (entry.kind === "tool") {
+        if (["OUTPUT", "STDERR", "RESULT", "THINK"].includes(entry.operation)) {
+          add(id, entry.at, entry.failed ? "error" : entry.operation === "THINK" ? "status" : "output",
+            entry.failed ? "!" : "·", entry.result || entry.target);
+          continue;
+        }
+        const command = entry.command || entry.target;
+        const detail = entry.target && command !== entry.target ? `${entry.target}\n${command}` : command;
+        add(id, entry.at, "tool", entry.operation === "EXEC" ? "$" : "›", detail);
+        if (entry.result || entry.resultAt || entry.note) {
+          const output = [entry.result, entry.note].filter(Boolean).join("\n");
+          add(id, entry.resultAt || entry.at, entry.failed ? "error" : "output", entry.failed ? "!" : "·", output);
+        }
+      } else if (entry.kind !== "unknown") {
+        add(id, entry.at, entry.kind, entry.marker, entry.text);
+      }
+    }
+  }
+  for (const [id, node] of runVisuals(run).nodes) {
+    if (!inScope(id)) continue;
+    const recorded = phases.get(id);
+    const { status, startedAt, durationMs, error } = node;
+    const end = Date.parse(startedAt) + (Number.isFinite(durationMs) ? durationMs : 0);
+    const at = recorded?.status === status ? recorded?.at : !recorded && Number.isFinite(end) ? new Date(end).toISOString() : undefined;
+    if (recorded?.status !== status) phase(id, at, status, durationMs, error);
+    const group = run.traces?.[id];
+    if (group?.records?.length && group.status !== "cached") continue;
+    const output = node.output ?? recorded?.update;
+    if (workflowNodeAtPath(run.workflow, id)?.type === "agent" && !group?.records?.length && status !== "running")
+      add(id, at, "status", "·", "此节点没有保存 Agent 输出流，以下内容来自已保存的节点记录。");
+    add(id, at, "output", "·", output);
+  }
+  const timestamp = value => {
+    const time = Date.parse(value);
+    return Number.isFinite(time) ? time : Infinity;
+  };
+  return lines.sort((left, right) => timestamp(left.at) - timestamp(right.at));
 }
 
-export function renderTraceEntries(records, escape) {
-  const entries = buildTraceEntries(records);
-  if (!entries.length) return '<div class="ri-empty">这个运行没有可显示的 Agent 过程记录。</div>';
-  return entries.map(entry => {
-    const time = `<time class="ri-time" datetime="${escape(entry.at || "")}">${escape(timeLabel(entry.at))}</time>`;
-    const marker = `<span class="ri-marker" aria-hidden="true">${escape(entry.marker)}</span>`;
-    if (entry.kind === "message" || entry.kind === "status" || entry.kind === "error") {
-      const text = String(entry.text || "");
-      const long = Array.from(text).length > 2400;
-      const body = long
-        ? `<details class="ri-long-message" data-disclosure="${escape(entry.key)}"><summary><span class="ri-label">${escape(entry.label)}</span><span>${escape(firstLine(text, 120))}</span></summary>${pre(escape(text))}</details>`
-        : `<div class="ri-text"><span class="ri-label">${escape(entry.label)}</span>${escape(text)}</div>`;
-      return `<div class="ri-row ${entry.kind}" data-trace-key="${escape(entry.key)}">${time}${marker}<div class="ri-body">${body}</div></div>`;
+export function renderTerminal(run, scope, escape) {
+  const lines = buildTerminalEntries(run, scope);
+  if (!lines.length) {
+    const status = run?.display?.status ?? run?.status;
+    const waiting = ["running", "routing", "queued"].includes(status);
+    return `<p class="ri-terminal-note">${waiting ? "正在等待运行输出。" : "没有保存运行输出。"}</p>`;
+  }
+  const names = new Map();
+  const nodeLabel = id => {
+    if (!names.has(id)) {
+      const parts = id.split("/");
+      names.set(id, parts.map((part, index) => workflowNodeAtPath(run.workflow, parts.slice(0, index + 1).join("/"))?.name || part).join(" / "));
     }
-    if (entry.kind === "tool") {
-      const details = [
-        entry.command && `<div class="ri-detail-label">命令 / 参数</div>${pre(escape(entry.command), "ri-command")}`,
-        entry.result && `<div class="ri-detail-label">结果</div>${pre(escape(entry.result), "ri-result")}`,
-      ].filter(Boolean).join("");
-      return `<div class="ri-row tool ${entry.failed ? "failed" : ""}" data-trace-key="${escape(entry.key)}">${time}${marker}<div class="ri-body"><details class="ri-tool" data-disclosure="${escape(entry.key)}"><summary><span class="ri-op">${escape(entry.operation)}</span><span class="ri-target">${escape(entry.target || "")}</span>${entry.note ? `<span class="ri-note">${escape(entry.note)}</span>` : ""}</summary>${details || '<div class="ri-empty-detail">尚无更多运行信息</div>'}</details></div></div>`;
-    }
-    return `<div class="ri-row unknown" data-trace-key="${escape(entry.key)}">${time}${marker}<div class="ri-body"><details class="ri-tool" data-disclosure="${escape(entry.key)}"><summary><span class="ri-op">EVENT</span><span class="ri-target">${escape(firstLine(entry.text, 160))}</span></summary>${pre(escape(textValue(entry.raw || entry.text)))}</details></div></div>`;
+    return names.get(id);
+  };
+  let first = lines.length, size = 0;
+  while (first > Math.max(0, lines.length - 800) && size + lines[first - 1].text.length <= 512000) {
+    size += lines[--first].text.length;
+  }
+  const limited = first ? '<p class="ri-terminal-note">较早的输出已省略。</p>' : "";
+  return limited + lines.slice(first).map(({ node, at, kind, marker, text }) => {
+    const date = new Date(at);
+    const time = at && !Number.isNaN(date.getTime()) ? clock.format(date) : "--:--:--";
+    const label = node && node !== scope ? `<span class="ri-terminal-node">[${escape(nodeLabel(node))}]</span> ` : "";
+    return `<div class="ri-terminal-line ${kind}"><time>${time}</time><div class="ri-terminal-text">${label}<span class="ri-terminal-marker" aria-hidden="true">${marker}</span> ${escape(text)}</div></div>`;
   }).join("");
 }

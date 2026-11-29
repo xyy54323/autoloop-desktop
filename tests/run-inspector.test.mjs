@@ -8,8 +8,58 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { readAgentTraces } from "../backend/agent-traces.mjs";
 import { Platform } from "../backend/platform.mjs";
-import { buildTraceEntries, orderedTraceIds, traceIdsForNode, traceSession } from "../src/run-inspector.js";
+import { buildTerminalEntries, buildTraceEntries, orderedTraceIds, renderTerminal, traceIdsForNode, traceSession } from "../src/run-inspector.js";
 import { executeAgent } from "../runtime/agent-call.mjs";
+
+test("the terminal interleaves parallel output and shows child output within its module", () => {
+  const timestamp = second => `2026-11-23T08:00:0${second}.000Z`;
+  const workflow = {
+    nodes: [{ id: "module", name: "模块" }, { id: "other", name: "并行步骤" }],
+    modules: { module: { nodes: [{ id: "agent", name: "处理论文" }] } },
+  };
+  const run = {
+    workflow,
+    events: [{ type: "node_start", node: "module/agent", at: timestamp(0) }],
+    traces: {
+      "module/agent": { records: [
+        { type: "event", at: timestamp(1), event: { type: "item.started", item: {
+          id: "command", type: "command_execution", command: "run test",
+        } } },
+        { type: "event", at: timestamp(3), event: { type: "item.completed", item: {
+          id: "command", type: "command_execution", command: "run test", aggregated_output: "\x1b[31m<script>\x1b[0m", exit_code: 1,
+        } } },
+      ] },
+      other: { records: [{ type: "event", at: timestamp(2), event: { type: "stdout", text: "并行日志" } }] },
+    },
+  };
+  assert.deepEqual(buildTerminalEntries(run).map(line => [line.kind, line.text]), [
+    ["status", "开始节点"], ["tool", "run test"], ["output", "并行日志"], ["error", "<script>\nexit 1"],
+  ]);
+  const escape = text => text.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const moduleTerminal = renderTerminal(run, "module", escape);
+  assert.match(moduleTerminal, /\[模块 \/ 处理论文\]/);
+  assert.match(moduleTerminal, /16:00:03/);
+  assert.match(moduleTerminal, /&lt;script&gt;/);
+  assert.doesNotMatch(moduleTerminal, /并行日志|<script>/);
+  assert.doesNotMatch(renderTerminal(run, "module/agent", escape), /ri-terminal-node/);
+});
+
+test("the terminal displays saved lifecycle events and final output for older runs", () => {
+  const at = "2026-11-23T08:27:58.000Z";
+  const run = {
+    status: "done", workflow: { nodes: [{ id: "process", type: "agent" }] },
+    events: [
+      { type: "node_start", node: "process", at: "2026-11-23T08:27:28.000Z" },
+      { type: "node_end", node: "process", at, durationMs: 30290, update: { output: "已完成核对" } },
+    ],
+  };
+  const lines = buildTerminalEntries(run, "process");
+  assert.match(lines[0].text, /开始节点/);
+  assert.deepEqual([lines[1].at, lines[1].text], [at, "节点完成 · 30290 ms"]);
+  assert.match(lines[2].text, /没有保存 Agent 输出流/);
+  assert.match(lines[3].text, /已完成核对/);
+  assert.match(renderTerminal(run, "other", String), /没有保存运行输出/);
+});
 
 test("Agent traces group by node, ignore damage, and are returned by run details with only the newest records", async t => {
   const home = await mkdtemp(path.join(tmpdir(), "autoloop-trace-read-"));

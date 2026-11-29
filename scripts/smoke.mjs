@@ -1,6 +1,6 @@
 import { _electron as electron } from "playwright";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, writeFile, readFile, rm, unlink } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, writeFile, readFile, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -1171,15 +1171,23 @@ try {
   assert(inspectorLayout.scrollTop > 0, "run inspector should scroll with the mouse wheel");
   assert.equal(inspectorLayout.hasFooterControls, false, "run inspector should not show copy, expand, or follow controls");
   assert.equal(inspectorLayout.scrollbarGutter, "stable", "run inspector should reserve space for its scrollbar");
-  await page.locator("#run-inspector-scroll").evaluate(scroll => { scroll.scrollTop = 0; });
-  await page.locator("#run-inspector-scroll .ri-tool summary").first().click();
-  assert((await page.locator("#run-inspector-scroll").innerText()).includes("3 matches"));
+  const terminal = page.locator("#run-inspector-scroll.ri-terminal");
+  assert.match(await terminal.innerText(), /3 matches/);
+  await terminal.evaluate(scroll => { scroll.scrollTop = 0; });
+  const traceFile = path.join(home, "desk/runs", flowRunId, "agent-traces", "process.jsonl");
+  const liveOutput = "刚收到新的终端输出";
+  await appendFile(traceFile, JSON.stringify({
+    type: "agent_event", at: new Date().toISOString(), agent: "codex", trace: "process",
+    event: { type: "stdout", text: liveOutput },
+  }) + "\n");
+  await terminal.getByText(liveOutput, { exact: false }).waitFor();
+  assert.equal(await terminal.evaluate(scroll => scroll.scrollTop), 0, "reading older output must keep its scroll position");
   assert.equal(await page.locator("[data-run-inspector-tab]").count(), 2);
   await page.locator('[data-run-inspector-tab="io"]').click();
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("输入"));
   await page.locator('#watch-trace').click();
-  await page.waitForSelector(".ri-group");
-  assert((await page.locator("#run-inspector-scroll").innerText()).includes("NODE 01"));
+  await page.waitForSelector(".ri-terminal-node");
+  assert.match(await terminal.locator(".ri-terminal-node").first().innerText(), /\[.+\]/);
   await page.screenshot({ path: "artifacts/run-inspector.png" });
   await page.locator("#close-flow-drawer").click();
   await page.locator("#back-workflows").click();
@@ -1843,6 +1851,8 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   runs.splice(runs.indexOf(liveDispatch), 1); seq++;
   await page.waitForSelector('[data-node="later"].completed');
   await page.waitForFunction(() => document.querySelector("#run-inspector-scroll")?.textContent.includes("第二步"));
+  await page.locator('[data-run-inspector-tab="trace"]').click();
+  assert.match(await page.locator("#run-inspector-scroll.ri-terminal").innerText(), /节点完成[\s\S]*第二步/);
   await page.locator('[data-flow-tab="checkpoints"]').click();
   await page.waitForSelector("[data-checkpoint]");
   assert.equal(await page.locator("[data-checkpoint]").count(), 2);
