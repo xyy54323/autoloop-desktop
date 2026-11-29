@@ -31,6 +31,7 @@ const pendingWorkflow = status => status === "running" || status === "routing";
 function schedulerDisplay(id, status, runs, pausedRules) {
   if (!pendingWorkflow(status)) return undefined;
   const run = runs.get(id);
+  if (run?.state === "claimed" && pausedRules.has(run.rule)) return { status, schedulePaused: true };
   if (run?.state === "queued")
     return { status: pausedRules.has(run.rule) ? "paused" : "queued", error: run.error || "" };
   if (run?.state === "failed") return { status: "failed", error: run.error || "" };

@@ -293,6 +293,7 @@ export function traceSession(records = []) {
 }
 
 export function traceOutcome(group, nodeStatus = "") {
+  if (nodeStatus === "paused") return { className: "waiting", label: "PAUSED" };
   if (group?.status === "failed" || nodeStatus === "failed") return { className: "failed", label: "FAILED" };
   if (group?.status === "cached") return { className: "completed", label: "CACHED" };
   if (group?.status === "completed" || nodeStatus === "completed") return { className: "completed", label: "COMPLETED" };

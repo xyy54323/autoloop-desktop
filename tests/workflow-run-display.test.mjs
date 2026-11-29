@@ -37,8 +37,11 @@ test("the workflow graph reflects a timed-out scheduler retry without changing i
     assert.equal(runVisuals(detail).nodes.get("prepare").status, "completed");
   }
 
-  await verify({ status: "paused", error: retry.error }, "stopped");
+  await verify({ status: "paused", error: retry.error }, "paused");
+  retry.state = "claimed";
+  await verify({ status: "running", schedulePaused: true }, "running");
   line.paused = null;
+  retry.state = "queued";
   await verify({ status: "queued", error: retry.error }, "stopped");
   retry.state = "claimed";
   await verify(undefined, "running");

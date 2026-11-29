@@ -1,4 +1,4 @@
-import { runVisuals } from "../shared/run-visuals.mjs";
+import { pausedScheduleLabel, runVisuals } from "../shared/run-visuals.mjs";
 import { workflowResultFiles } from "./workflow-results.js";
 import { checkpointTitle, checkpointNext } from "../shared/checkpoints.mjs";
 import { createStateView } from "./state-view.js";
@@ -789,6 +789,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   const runIssue = run => run?.display?.error ?? run?.error;
   function runName(run) {
     const status = runStatus(run);
+    if (run?.display?.schedulePaused) return pausedScheduleLabel;
     if (runIssue(run) && status === "paused") return "已暂停 · 等待重试";
     if (runIssue(run) && status === "queued") return "等待重试";
     return runNames[status] || status || "排队中";
@@ -900,7 +901,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const traces = runDetail?.traces || {};
     const ids = orderedTraceIds(runDetail, traces);
     const status = runStatus(runDetail);
-    const className = { failed: "failed", cancelled: "stopped", done: "completed", waiting: "waiting", paused: "stopped", queued: "waiting" }[status] || "running";
+    const className = { failed: "failed", cancelled: "stopped", done: "completed", waiting: "waiting", paused: "waiting", queued: "waiting" }[status] || "running";
     return { traces, ids, outcome: { className, label: runStatusLabel(status) } };
   }
   function inspectorMetaMarkup() {
@@ -952,7 +953,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function inspectorLiveMarkup() {
     const status = runStatus(runDetail);
-    if (["paused", "queued"].includes(status)) return `<span>${e(runName(runDetail))}</span>`;
+    if (runDetail?.display?.schedulePaused || ["paused", "queued"].includes(status)) return `<span>${e(runName(runDetail))}</span>`;
     if (drawer?.type === "run-node") {
       const { groups, node, outcome } = runNodeInspectorModel(drawer.id);
       if (["running", "routing"].includes(status) && (node?.status === "running" || groups.some(item => item.record?.status === "running" && item.group?.status === "started"))) return '<span class="ri-caret"></span><span>Agent 正在执行，记录会自动刷新</span>';
@@ -1443,7 +1444,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const { source, target } = edge;
       const { d } = routes[index];
       const selectedClass = selectedEdges.has(edge.id) ? "selected" : "";
-      const stateClass = visual.edges.has(`${tracePath(source.id)}:${tracePath(target.id)}`) ? (states.get(target.id) === "running" ? "running" : "traversed") : "";
+      const targetStatus = states.get(target.id);
+      const stateClass = visual.edges.has(`${tracePath(source.id)}:${tracePath(target.id)}`)
+        ? (["running", "paused"].includes(targetStatus) ? targetStatus : "traversed") : "";
       return `<g class="graph-edge ${selectedClass} ${stateClass}" data-edge="${e(edge.id)}"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" stroke-linejoin="round" marker-end="url(#flow-arrow)"/></g>`;
     }).join("");
     const labelMarkup = edges.map(({ id, label }, index) => {
@@ -1791,7 +1794,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       canDelete: run.canDelete, reference: `Autoloop #${run.autoloopRun || "—"}`, agent: "LangGraph", datetime: run.createdAt,
       time: new Date(run.createdAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }),
       statusLabel: runName(run),
-      statusClass: ({ done: "completed", failed: "failed", cancelled: "stopped", waiting: "waiting", paused: "stopped", queued: "waiting" })[runStatus(run)] || "running",
+      statusClass: ({ done: "completed", failed: "failed", cancelled: "stopped", waiting: "waiting", paused: "waiting", queued: "waiting" })[runStatus(run)] || "running",
     }, e, icon)).join("") || '<div class="empty"><h2>尚无执行记录</h2><p>点击右上角运行，观察节点进度和 State。</p></div>'}</div>`;
     $("#flow-primary").querySelectorAll("[data-delete-history]").forEach(button => button.onclick = () => act(async () => {
       if (!await confirmAction({ title: "删除执行记录", message: "删除这条执行记录？底层执行日志保留。", confirmLabel: "删除", danger: true })) return;

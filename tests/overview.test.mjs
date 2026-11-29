@@ -30,6 +30,27 @@ test("legacy dispatch records stay unknown unless a real routing result was save
   assert.equal(dispatchOf({ routeReason: "actual selection", router: { mode: "agent", agentId: "a" }, agents: [{ id: "a", name: "Codex" }] }).agentName, "Codex");
 });
 
+test("overview uses scheduler pause status and keeps animation only while a worker has the run", () => {
+  const native = { id: 10, rule: "日报", state: "queued", error: "等待重试" };
+  const flow = { id: "flow", autoloopRun: 10, workflowId: "daily", name: "日报流程", state: "running", hasWorkflow: true };
+  const db = { state: { lines: [{ name: native.rule, paused: { reason: "暂停" } }] }, agents: [], platform: { workflows: [], runs: [flow] } };
+  flow.display = { status: "paused", error: native.error };
+  const [paused] = overviewRows(db, [native]);
+  const graph = overviewGraph([paused]);
+  assert.equal(paused.status, "paused");
+  assert.equal(graph.nodes.find(node => node.type === "workflow").status, "paused");
+  assert.equal(graph.nodes.find(node => node.type === "output").label, "等待恢复");
+  assert(graph.edges.every(edge => !edge.live));
+  assert.equal(overviewRows({ ...db, platform: { ...db.platform, runs: [] } }, [native])[0].status, "paused");
+
+  native.state = "claimed";
+  flow.display = { status: "running", schedulePaused: true };
+  const [running] = overviewRows(db, [native]);
+  assert.equal(running.schedulePaused, true);
+  assert.equal(running.status, "running");
+  assert(overviewGraph([running]).edges.some(edge => edge.live));
+});
+
 test("task list shows readable schedules and distinguishes planned direct, manual, and Agent routing", () => {
   assert.equal(taskSchedule({ when: { cron: "30 9 * * 1" } }), "每周一 09:30");
   assert.equal(taskSchedule({ when: { cron: "0 9 * * *" } }), "每天 09:00");

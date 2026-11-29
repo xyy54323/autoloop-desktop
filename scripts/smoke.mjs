@@ -1769,6 +1769,8 @@ try {
   console.log("PASS persistent autosave preference, manual task/workflow/Agent/router saving, independent flow drafts, Ctrl+S, compact aligned rows and restored button colors");
 
   const liveId = "live-monitor";
+  const liveDispatch = { id: 987, rule: rules.rules[0].name, agent: "dsh", state: "claimed", createdAt: now, attempts: 0 };
+  runs.push(liveDispatch);
   const liveDirectory = path.join(home, "desk/runs", liveId);
   await mkdir(liveDirectory, { recursive: true });
   const executedWorkflow = structuredClone(initialFlow);
@@ -1777,6 +1779,7 @@ try {
   executedWorkflow.nodes.push({ id: "later", name: "执行中步骤", type: "python", x: 550, y: 90, code: 'return {}' });
   executedWorkflow.edges = [{ id: "watch-start", source: "__start__", target: "process" }, { id: "watch-next", source: "process", target: "later" }, { id: "watch-end", source: "later", target: "__end__" }];
   const liveRecord = { dispatch: { mode: "agent", agentId: "codex", agentName: "Codex 调度快照" }, id: liveId, workflowId: initialFlow.id, workflow: executedWorkflow, status: "running", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: { input: "测试", output: "第一步" }, activeNodes: ["later"], nodes: { process: { status: "completed", input: { input: "测试" }, output: { output: "第一步" }, durationMs: 5 }, later: { status: "running", input: { output: "第一步" } } }, edges: [{ source: "__start__", target: "process" }, { source: "process", target: "later" }] };
+  liveRecord.autoloopRun = liveDispatch.id;
   await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
   execFileSync(process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe", ["-c", `import sqlite3,json,sys
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -1795,6 +1798,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert.equal(await liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="dispatch"] .overview-node-title').textContent(), "Codex 调度快照");
   assert.equal(await liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="workflow"] .overview-node-title').textContent(), "执行快照");
   assert.equal(await liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="workflow"] rect').evaluate(element => getComputedStyle(element).animationName), "overview-live");
+  const overviewRun = liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="workflow"]');
+  paused = true; seq++;
+  await overviewRun.getByText("调度已暂停 · 本轮继续执行", { exact: true }).waitFor();
+  liveDispatch.state = "queued"; seq++;
+  await liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="workflow"].paused').waitFor();
+  assert.equal(await overviewRun.locator("rect").evaluate(element => getComputedStyle(element).animationName), "none");
+  liveDispatch.state = "claimed"; seq++;
+  await overviewRun.getByText("调度已暂停 · 本轮继续执行", { exact: true }).waitFor();
   await liveTrace.locator('[data-trace="flow:live-monitor"][data-trace-action="output"]').click();
   await page.waitForFunction(() => document.querySelector("#overview-output-body")?.textContent.includes("第一步"));
   await page.screenshot({ path: "artifacts/overview-live-output.png" });
@@ -1814,6 +1825,14 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert(await page.locator("#workflow-name").evaluate(element => element.readOnly));
   assert.equal(await page.locator('[data-node="later"] rect').evaluate(element => getComputedStyle(element).animationName), "node-live");
   assert.equal(await page.locator('[data-edge="watch-next"] .edge-line').evaluate(element => getComputedStyle(element).animationName), "edge-live");
+  assert.match(await page.locator(".live-run-status").innerText(), /调度已暂停 · 本轮继续执行/);
+  liveDispatch.state = "queued"; seq++;
+  await page.locator('[data-node="later"].paused').waitFor();
+  assert.equal(await page.locator('[data-node="later"] rect').evaluate(element => getComputedStyle(element).animationName), "none");
+  assert.equal(await page.locator('[data-edge="watch-next"] .edge-line').evaluate(element => getComputedStyle(element).animationName), "none");
+  assert.equal(await page.locator(".live-run-status").innerText(), "已暂停");
+  paused = false; liveDispatch.state = "claimed"; seq++;
+  await page.locator('[data-node="later"].running').waitFor();
   await page.locator('[data-node="later"] rect').click();
   await page.waitForSelector("#live-run-inspector");
   await page.locator('[data-run-inspector-tab="io"]').click();
@@ -1821,6 +1840,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.screenshot({ path: "artifacts/live-workflow.png" });
   liveRecord.status = "done"; liveRecord.summary = "第二步"; liveRecord.state.output = "第二步"; liveRecord.nodes.later = { ...liveRecord.nodes.later, status: "completed", output: { output: "第二步" }, durationMs: 10 }; liveRecord.edges.push({ source: "later", target: "__end__" });
   await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
+  runs.splice(runs.indexOf(liveDispatch), 1); seq++;
   await page.waitForSelector('[data-node="later"].completed');
   await page.waitForFunction(() => document.querySelector("#run-inspector-scroll")?.textContent.includes("第二步"));
   await page.locator('[data-flow-tab="checkpoints"]').click();
@@ -1847,7 +1867,7 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.screenshot({ path: "artifacts/live-checkpoints.png" });
   const nextLiveDirectory = path.join(home, "desk/runs/live-next");
   await mkdir(nextLiveDirectory, { recursive: true });
-  await writeFile(path.join(nextLiveDirectory, "run.json"), JSON.stringify({ ...liveRecord, id: "live-next", status: "running", createdAt: new Date().toISOString() }));
+  await writeFile(path.join(nextLiveDirectory, "run.json"), JSON.stringify({ ...liveRecord, id: "live-next", autoloopRun: undefined, status: "running", createdAt: new Date().toISOString() }));
   await page.waitForTimeout(2100);
   assert.equal(await page.locator("#checkpoint-run").inputValue(), "live-monitor", "opening an explicit run from overview must stay on that run");
   await page.locator(`[data-flow="${initialFlow.id}"]`).click();

@@ -3,8 +3,9 @@ import { createStateView } from "./state-view.js";
 import { setPageContent } from "./page.js";
 import { bindWheelZoom } from "./canvas-zoom.js";
 import { workflowResultFiles } from "./workflow-results.js";
+import { pausedScheduleLabel } from "../shared/run-visuals.mjs";
 
-const statuses = { queued: "排队中", routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "失败", cancelled: "已停止", unknown: "待核实", idle: "等待输出" };
+const statuses = { queued: "排队中", routing: "分配中", running: "运行中", waiting: "待确认", paused: "已暂停", done: "已完成", failed: "失败", cancelled: "已停止", unknown: "待核实", idle: "等待输出" };
 export function createOverview({ escape: e, icon, call, openTask, openAgent, openWorkflow, openInbox, getView }) {
   const $ = selector => document.querySelector(selector);
   let db, rows = [], selected = null, chosenRun = "", epoch = 0, reading = false, zoom = 1, fitPending = true;
@@ -61,8 +62,8 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
     const html = `<defs><marker id="overview-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1 L8 4.5 L1 8" fill="none" stroke="context-stroke" stroke-width="1.4"/></marker></defs>${graph.columns.map(({ label, x }) => `<text class="overview-column-label" x="${x}" y="30">${label}</text>`).join("")}${graph.edges.map(edge => `<path class="overview-edge ${edge.live ? "live" : ""}" d="${path(edge)}" marker-end="url(#overview-arrow)"/>`).join("")}${graph.nodes.map(node => {
       const row = node.rows.find(row => ["running","routing","waiting"].includes(row.status)) || node.rows[0];
       const enabled = node.type === "output" || node.type === "task" && db.tasks.some(task => task.name === row.task) || node.type === "workflow" && row.canOpenWorkflow || node.type === "dispatch" && ["agent","manual"].includes(row.dispatch.mode);
-      const subtitle = node.type === "event" ? node.source : node.type === "output" && row.status === "done" ? String(row.summary).replace(/\s+/g," ").slice(0,13) + (row.summary.length > 13 ? "…" : "") : node.type === "task" ? time(row.createdAt) : node.type === "dispatch" && ["agent", "direct-agent"].includes(row.dispatch.mode) ? `${row.dispatch.mode === "agent" ? "调度" : "执行"} Agent · ${statuses[node.status] || ""}` : node.type === "workflow" && row.dispatch.mode === "direct-agent" ? "直接执行" : statuses[node.status] || "";
       const lines = labelLines(node.label), live = ["running","routing"].includes(node.status);
+      const subtitle = live && row.schedulePaused ? pausedScheduleLabel : node.type === "event" ? node.source : node.type === "output" && row.status === "done" ? String(row.summary).replace(/\s+/g," ").slice(0,13) + (row.summary.length > 13 ? "…" : "") : node.type === "task" ? time(row.createdAt) : node.type === "dispatch" && ["agent", "direct-agent"].includes(row.dispatch.mode) ? `${row.dispatch.mode === "agent" ? "调度" : "执行"} Agent · ${statuses[node.status] || ""}` : node.type === "workflow" && row.dispatch.mode === "direct-agent" ? "直接执行" : statuses[node.status] || "";
       return `<g data-overview-node="${e(node.id)}" data-trace-action="${node.type}" data-trace="${e(row.key)}" class="overview-node ${e(node.status)} ${live ? "live" : ""} ${enabled ? "interactive" : ""}" transform="translate(${node.x},${node.y})" ${enabled ? 'role="button" tabindex="0"' : 'role="group"'} aria-label="${e(node.label + '，' + subtitle)}"><title>${e(node.label + (node.type === "output" ? "：" + row.summary : ""))}</title><rect width="${node.width}" height="86" rx="9"/>${lines.map((line,index) => `<text class="overview-node-title" x="16" y="${lines.length > 1 ? 25 + index * 19 : 34}">${e(line)}</text>`).join("")}<text class="overview-node-note" x="16" y="${lines.length > 1 ? 67 : 62}">${e(subtitle)}</text></g>`;
     }).join("")}`;
     if (svg._markup !== html) {
@@ -92,7 +93,7 @@ export function createOverview({ escape: e, icon, call, openTask, openAgent, ope
       let output, run;
       if (row.flow) {
         run = await call("workflowRun", { id: row.flow.id }); output = run.state?.output;
-        if (output === undefined || output === null || output === "") output = (run.status === "done" ? run.summary : run.error) || statuses[run.status] || "等待输出";
+        if (output === undefined || output === null || output === "") output = (row.status === "done" ? run.summary : run.display?.error ?? run.error) || statuses[row.status] || "等待输出";
       } else {
         const details = await call("runDetails", { id: row.native.id });
         output = details.attempts?.map(attempt => attempt.output).filter(Boolean).join("\n\n---\n\n") || row.summary;

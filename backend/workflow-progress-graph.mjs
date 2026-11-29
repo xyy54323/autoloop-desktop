@@ -7,6 +7,7 @@ const palette = {
   running: ["#e7f3ff", "#2472ae", "#154d78"],
   completed: ["#ecf6ef", "#4b8463", "#28513a"],
   waiting: ["#fff4db", "#ac6b16", "#754909"],
+  paused: ["#fff2df", "#bc7526", "#975710"],
   failed: ["#ffeeec", "#b24740", "#832f29"],
   stopped: ["#f0f2f6", "#7c8593", "#495462"],
 };
@@ -61,7 +62,7 @@ export function workflowProgressGraph(run, agents = []) {
     return { source, target, sourceSide: edge.sourceSide, targetSide: edge.targetSide, autoRoute: edge.autoRoute,
       feedback: edge.feedback, bendOffset: edge.bendOffset, manualCurve: edge.manualCurve, manualPolyline: edge.manualPolyline,
       lineStyle: edge.lineStyle, labelOffset: edge.labelOffset, label,
-      status: taken ? target.status === "running" ? "running" : "completed" : "pending" };
+      status: taken ? ["running", "paused"].includes(target.status) ? target.status : "completed" : "pending" };
   });
   const current = nodes.filter(node => node.status === "running" || node.status === "waiting")
     .map(node => node.name).join("、");
@@ -77,8 +78,8 @@ export function workflowGraphSvg({ nodes, edges }) {
   const scale = Math.min(1.5, 1500 / (right - left), 1100 / (bottom - top));
   const width = Math.ceil((right - left) * scale);
   const height = Math.ceil((bottom - top) * scale);
-  const arrows = Object.entries(palette).slice(0, 3).map(([status, [, stroke]]) =>
-    `<marker id="arrow-${status}" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1l7 3.5-7 3.5" fill="none" stroke="${stroke}"/></marker>`).join("");
+  const arrows = ["pending", "running", "completed", "paused"].map(status =>
+    `<marker id="arrow-${status}" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M1 1l7 3.5-7 3.5" fill="none" stroke="${palette[status][1]}"/></marker>`).join("");
   const lines = edges.map(({ status, label }, index) => {
     const { d, labelX, labelY } = routes[index];
     return `<path d="${d}" fill="none" stroke="${palette[status][1]}" stroke-width="${status === "pending" ? 1.6 : 2.5}" stroke-linejoin="round" marker-end="url(#arrow-${status})"/>` +

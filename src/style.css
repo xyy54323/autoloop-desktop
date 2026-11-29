@@ -1422,12 +1422,15 @@ main {
 .graph-toolbar[hidden] { display: none; }
 .live-run-status { font-size: 14px; color: #52616d; }
 .live-run-status.running { color: #316ca1; }
+.live-run-status.paused { color: #975710; }
 .live-run-status.failed { color: var(--danger); }
 .graph-node.running > rect { stroke: #327bad; fill: #edf6ff; animation: node-live 1.5s ease-in-out infinite; }
 .graph-node.waiting > rect { stroke: #b78a30; fill: #fff6df; }
+.graph-node.paused > rect { stroke: #bc7526; fill: #fff2df; }
 .graph-node.failed > rect { stroke: #b74743; fill: #fff0ee; }
 .graph-node.stopped > rect { stroke: #7b8892; fill: #f1f3f5; }
 .graph-edge.traversed .edge-line { stroke: #6d997c; stroke-width: 2; }
+.graph-edge.paused .edge-line { stroke: #bc7526; stroke-width: 2.5; }
 .graph-edge.running .edge-line { stroke: #327bad; stroke-width: 2.5; stroke-dasharray: 8 5; animation: edge-live .8s linear infinite; }
 @keyframes edge-live { to { stroke-dashoffset: -26; } }
 @keyframes node-live { 50% { stroke-width: 3; fill: #dcebfa; } }
@@ -1525,6 +1528,7 @@ main {
 .overview-node.interactive:hover rect, .overview-node.interactive:focus-visible rect { stroke: #4c785b; stroke-width: 2.5; }
 .overview-node.done rect { stroke: #7da289; fill: #f3f9f5; }
 .overview-node.waiting rect { stroke: #bd9347; fill: #fff8e8; }
+.overview-node.paused rect { stroke: #bc7526; fill: #fff2df; }
 .overview-node.failed rect { stroke: #b95a55; fill: #fff1ef; }
 .overview-node.live rect { stroke: #3884b9; fill: #edf6ff; animation: overview-live 1.5s ease-in-out infinite; }
 .overview-node-title { font: 600 16px var(--ui); fill: #2c3b49; user-select: none; }

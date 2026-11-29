@@ -1,3 +1,5 @@
+export const pausedScheduleLabel = "调度已暂停 · 本轮继续执行";
+
 export function runVisuals(run) {
   const nodes = new Map(Object.entries(run?.nodes || {}));
   const edges = new Set((run?.edges || []).map(edge => `${edge.source}:${edge.target}`));
@@ -12,7 +14,8 @@ export function runVisuals(run) {
   for (const [id, value] of nodes) {
     if (value.status !== "running") continue;
     const status = run.display?.status ?? run.status;
-    if (["cancelled", "paused", "queued"].includes(status)) nodes.set(id, { ...value, status: "stopped" });
+    if (status === "paused") nodes.set(id, { ...value, status: "paused" });
+    if (["cancelled", "queued"].includes(status)) nodes.set(id, { ...value, status: "stopped" });
     if (status === "failed") nodes.set(id, { ...value, status: "failed", error: run.display?.error ?? run.error });
   }
   return { nodes, edges };
