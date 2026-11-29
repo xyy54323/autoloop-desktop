@@ -29,6 +29,7 @@ import { historyKey, nativeFinished } from "../shared/history.mjs";
 import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
 import { createOverview } from "./overview.js";
 import { mountConnections } from "./connections.js";
+import { fillWorkspaceDirectory, mountWorkspaces } from "./workspaces.js";
 import { mountTools } from "./tools-ui.js";
 import { approvalCommentLimit, approvalSession } from "../shared/approval-card.mjs";
 import { version } from "../package.json";
@@ -114,9 +115,10 @@ const viewNames = {
   settings: "设置",
   about: "关于",
   connections: "消息接入",
+  workspaces: "工作区",
   tools: "工具",
 };
-let refreshConnections;
+let refreshConnections, refreshWorkspaces;
 viewNames.agents = "Agent";
 viewNames.scheduler = "Agent";
 const platformUI = createPlatformUI({ call: (...args) => window.desk.call(...args), escape, icon, toast, getView: () => view, navigate: async next => { if (!await leave()) return; view = next; dirty = false; selectedRun = null; $("#search").value = ""; render(); }, nativeRefresh: () => refresh() });
@@ -554,7 +556,7 @@ function renderConnection() {
 function renderSidebar() {
   const navView = view === "about" ? "settings" : view === "scheduler" ? "agents" : view;
   $("#add-workflow-folder").hidden = view !== "workflows";
-  const hideItems = ["overview", "settings", "connections", "tools"].includes(navView);
+  const hideItems = ["overview", "settings", "connections", "tools", "workspaces"].includes(navView);
   $(".sidebar-list-region").hidden = hideItems;
   document.querySelectorAll(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.view === navView));
   $("#section-title").textContent = viewNames[view];
@@ -819,7 +821,7 @@ function renderTask() {
     <input class="document-title-input" id="task-name" aria-label="任务名称" placeholder="未命名任务" value="${escape(fields?.name ?? task?.displayName ?? task?.name ?? "")}" maxlength="100">
     <div class="metadata">
       <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}${unavailableOption}<option value="auto">按调度设置选择</option>${workflows.filter(isWorkflowEnabled).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
-      <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
+      <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button type="button" class="button subtle workspace-picker-button" id="task-workspace-picker">选工作区</button><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
       <div class="meta-row" id="task-workspace-access-row"><label class="meta-label" for="task-workspace-access">工作区权限</label><div class="meta-control"><select id="task-workspace-access">${task && !task.workspaceAccess ? '<option value="">沿用 Agent 设置</option>' : ""}${Object.entries(workspaceAccessLabels).map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select><span class="small-note" id="task-workspace-access-note" hidden>可访问本机账号可访问的其他目录</span></div></div>
       <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}触发方式</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="触发方式"><option value="manual">手动运行</option><option value="event">收到事件时</option><optgroup label="定时运行"><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></optgroup></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
       <div id="task-event-fields" hidden>
@@ -948,6 +950,7 @@ function renderTask() {
         setDirty();
       }
     });
+  $("#task-workspace-picker").onclick = () => action(() => fillWorkspaceDirectory($("#task-cwd"), (...args) => window.desk.call(...args)));
   renderTaskActivity();
   $("#task-send-event").onclick = () => action(async () => {
     const detail = $("#task-event-detail").value.trim();
@@ -1456,6 +1459,12 @@ function render() {
     refreshConnections = mountConnections({ call: (...args) => window.desk.call(...args), icon, toast, refresh });
     void refreshConnections();
   } else refreshConnections = null;
+  if (view === "workspaces") {
+    $("#toolbar-actions").innerHTML = "";
+    $("#status-left").textContent = "";
+    refreshWorkspaces = mountWorkspaces({ call: (...args) => window.desk.call(...args), escape, toast });
+    void refreshWorkspaces();
+  } else refreshWorkspaces = null;
   if (view === "overview") overviewUI.mount(db, allRuns());
   if (view === "tasks") renderTask();
   if (view === "inbox") renderInbox();
@@ -1511,6 +1520,7 @@ async function refresh(initial = false) {
       renderConnection();
       renderSidebar();
       if (view === "connections") void refreshConnections?.();
+      else if (view === "workspaces") void refreshWorkspaces?.();
       else if (revisionChanged && !dirty && !busy && view !== "tools" && view !== "about" && !platformUI.known(view)) render();
       else if (view === "tasks") { renderTaskActivity(); renderTaskList(); }
       else if (view === "overview") overviewUI.update(db, allRuns());

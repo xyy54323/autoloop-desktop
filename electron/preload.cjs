@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 const allowed = new Set([
   "undoText", "backgroundSettings",
   "snapshot", "editStatus", "saveTool",
+  "listWorkspaces", "saveLocalWorkspace", "removeLocalWorkspace", "openWorkspaceFolder",
   "saveTask",
   "sendTestEvent",
   "feishuStatus", "feishuConnect", "feishuDisconnect", "feishuPair", "feishuPrivateAccess",

@@ -193,6 +193,7 @@ else {
           if (feishuActions.has(method)) return { ok: true, data: await feishuActions.get(method)(input) };
           const methods = [
             "snapshot", "editStatus", "saveTool",
+            "listWorkspaces", "saveLocalWorkspace", "removeLocalWorkspace",
             "saveTask",
             "sendTestEvent",
             "continueTask",
@@ -224,6 +225,11 @@ else {
           }
           if (method === "openFolder") {
             await shell.openPath(service.home);
+            return { ok: true, data: null };
+          }
+          if (method === "openWorkspaceFolder") {
+            const error = await shell.openPath(await service.workspaceFolder(input));
+            if (error) throw new Error(error);
             return { ok: true, data: null };
           }
           if (method === "openWorkflowResult") {

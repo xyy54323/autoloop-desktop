@@ -28,6 +28,7 @@ import { History } from "./history.mjs";
 import { pendingWorkflowApproval, workflowApprovalText } from "./workflow-approval.mjs";
 import { backupConfiguration } from "./config-backups.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
+import { listWorkspaces, removeLocalWorkspace, saveLocalWorkspace, workspaceDirectory } from "./workspaces.mjs";
 
 const exec = promisify(execFile);
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -335,11 +336,23 @@ export class DeskService {
     });
   }
 
+  listWorkspaces() { return listWorkspaces(this); }
+  saveLocalWorkspace(input) { return saveLocalWorkspace(this, input); }
+  removeLocalWorkspace(input) { return removeLocalWorkspace(this, input); }
+  async workspaceFolder({ id, feishu }) {
+    const { workspaces } = await this.listWorkspaces();
+    const entry = workspaces.find(item => item.id === id && item.feishu === feishu);
+    if (!entry) throw new Error("工作区已移除，请刷新。");
+    return workspaceDirectory(entry.cwd);
+  }
+
   async saveFeishuWorkspace(input) {
     const { rules, revision } = await this.configuration();
     const entries = rules.rules.map(feishuWorkspace).filter(Boolean);
     const existing = entries.find(item => item.id === input.id);
     if (input.id && !existing) throw new Error("工作区已删除，请刷新。");
+    if (input.expected && (input.expected.name !== existing?.name || input.expected.cwd !== existing?.cwd))
+      throw new Error("工作区已变化，请刷新后重试。");
     if (!existing && entries.length >= 20) throw new Error("飞书最多配置 20 个工作区。");
     const name = text(input.name, "工作区名称", 40);
     if (/[\r\n]/.test(name)) throw new Error("工作区名称须为一行。");
@@ -357,6 +370,8 @@ export class DeskService {
     const { rules, revision } = await this.configuration();
     const target = rules.rules.find(rule => feishuWorkspace(rule)?.id === input.id);
     if (!target) throw new Error("工作区已删除，请刷新。");
+    if (input.expected && (input.expected.name !== feishuWorkspace(target).name || input.expected.cwd !== target.cwd))
+      throw new Error("工作区已变化，请刷新后重试。");
     await this.mutate(revision, async draft => {
       await this.checkTaskIdle(target.name);
       draft.rules = draft.rules.filter(rule => rule.name !== target.name);

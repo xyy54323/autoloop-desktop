@@ -460,7 +460,7 @@ export class FeishuConnection {
 
   updateWorkspace(input, remove = false) {
     return this.queue(async () => {
-      if (!this.settings.enabled) throw new Error("请先连接飞书。");
+      if (!this.settings.enabled && !input.id) throw new Error("请先连接飞书。");
       if (input.id && this.settings.deliveries.some(item => item.workspace?.id === input.id && !item.doneAt))
         throw new Error("这个工作区还有飞书任务在处理。");
       if (remove) await this.desk.deleteFeishuWorkspace(input);

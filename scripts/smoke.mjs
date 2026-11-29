@@ -2698,6 +2698,42 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert(Math.hypot(wheelCenter.x - centerBefore.x, wheelCenter.y - centerBefore.y) < 1.5);
   console.log("PASS 50% shows all paper nodes with distinct ports, and toolbar and off-center wheel zoom preserve the viewport center");
 
+  await page.locator('[data-view="workspaces"]').click();
+  await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "0 个已登记工作区");
+  const candidate = page.locator("#workspace-candidates .workspace-row").filter({ hasText: "每日笔记整理" });
+  await candidate.getByRole("button", { name: "登记", exact: true }).click();
+  await page.locator("#workspace-name").fill("本机项目");
+  await page.locator("#workspace-editor button[type=submit]").click();
+  await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "1 个已登记工作区");
+  const workspace = page.locator("#workspace-rows .workspace-row").filter({ hasText: "本机项目" });
+  assert.match(await workspace.innerText(), /每日笔记整理/);
+  await workspace.getByRole("button", { name: "编辑", exact: true }).click();
+  await page.locator("#workspace-name").fill("已改名的本机项目");
+  await page.locator("#workspace-editor button[type=submit]").click();
+  await workspace.getByText("已改名的本机项目", { exact: true }).waitFor();
+  await page.locator('[data-view="workflows"]').click();
+  const workspacePickerWorkflow = page.locator(`[data-workflow="${initialFlow.id}"]`);
+  const returnToWorkflowList = page.locator("#back-workflows");
+  await workspacePickerWorkflow.or(returnToWorkflowList).first().waitFor();
+  if (await returnToWorkflowList.isVisible()) await returnToWorkflowList.click();
+  await workspacePickerWorkflow.click();
+  await page.locator("#run-workflow").click();
+  await page.locator('[data-workspace-input="flow-run-cwd"]').click();
+  await page.locator("dialog").getByRole("button", { name: "选择", exact: true }).click();
+  assert.equal(await page.locator("#flow-run-cwd").inputValue(), home);
+  await page.locator("#close-flow-drawer").click();
+  await page.locator('[data-view="tasks"]').click();
+  await page.locator('[data-edit-task="每日笔记整理"]').click();
+  await page.locator("#task-workspace-picker").click();
+  await page.locator("dialog").getByRole("button", { name: "选择", exact: true }).click();
+  assert.equal(await page.locator("#task-cwd").inputValue(), home);
+  await page.locator('[data-view="workspaces"]').click();
+  await workspace.getByRole("button", { name: "移除登记" }).click();
+  assert.match(await page.locator("#app-confirm-message").innerText(), /每日笔记整理/);
+  await page.locator("[data-confirm-accept]").click();
+  await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "0 个已登记工作区");
+  console.log("PASS workspace management, reference preview, and saved workspace selection in workflows and tasks");
+
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await page.waitForFunction(
