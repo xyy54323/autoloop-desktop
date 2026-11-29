@@ -39,6 +39,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   const editUndo = new WorkflowUndo();
   const modelLists = new Map();
   let pendingAgentToggle = null;
+  let showUnconnectedAgents = false;
   let activeRun = null, runDetail = null, loading = false, readEpoch = 0, deleting = false;
   let monitorEpoch = 0;
   let monitoring = false, autoFollow = true, awaitedNative = null, watchLoading = false, checkpointData = { checkpoints: [] }, checkpointSelected = null, checkpointError = "";
@@ -350,7 +351,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       });
     } else if (["agents", "scheduler"].includes(view)) {
       $("#item-list").innerHTML = detectedAgents(data).filter(agent => agent.name.toLowerCase().includes(query)).map(agent => `<button class="list-item" data-external="${e(agent.id)}">${icon("agent")}<span class="item-title">${e(agent.name)}</span><span class="connection-dot ${isConnectedAgent(agent) ? "online" : ""}"></span></button>`).join("");
-      $("#item-list").querySelectorAll("[data-external]").forEach(button => button.onclick = () => { expandedAgent = button.dataset.external; if (getView() === "scheduler") navigate("agents"); else renderAgents(); });
+      $("#item-list").querySelectorAll("[data-external]").forEach(button => button.onclick = () => {
+        expandedAgent = button.dataset.external;
+        if (!isConnectedAgent(data.agents.find(agent => agent.id === expandedAgent))) showUnconnectedAgents = true;
+        if (getView() === "scheduler") navigate("agents"); else renderAgents();
+      });
     } else $("#item-list").innerHTML = '<div class="list-placeholder">Autoloop 触发与排队<br>调度 Agent 选择工作流<br>LangGraph 执行节点</div>';
     return true;
   }
@@ -380,13 +385,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   const grip = () => '<svg viewBox="0 0 12 18" aria-hidden="true"><g fill="currentColor" stroke="none"><circle cx="4" cy="5" r="1"/><circle cx="8" cy="5" r="1"/><circle cx="4" cy="9" r="1"/><circle cx="8" cy="9" r="1"/><circle cx="4" cy="13" r="1"/><circle cx="8" cy="13" r="1"/></g></svg>';
   async function saveAgentOrder(ids, focus) {
-    if (JSON.stringify(ids) === JSON.stringify(detectedAgents(data).map(agent => agent.id))) return;
+    const reordered = new Set(ids);
+    const previous = data.agents.filter(agent => reordered.has(agent.id));
+    if (previous.every((agent, index) => agent.id === ids[index])) return;
     try {
       await flush({ allowDraft: true });
       const fresh = await call("getPlatform");
       const visibleIds = new Set(detectedAgents(fresh).map(agent => agent.id));
       if (ids.some(id => !visibleIds.has(id))) { data = fresh; return; }
-      const reordered = new Set(ids);
       let index = 0;
       const fullOrder = fresh.agents.map(agent => reordered.has(agent.id) ? ids[index++] : agent.id);
       data = await call("reorderAgents", { revision: fresh.revision, ids: fullOrder });
@@ -397,8 +403,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       }
     }
   }
-  function bindAgentSorting() {
-    const list = $(".external-list");
+  function bindAgentSorting(list) {
+    const rowIds = () => [...list.children].map(row => row.dataset.agentId);
     let moving = null;
     list.onpointerdown = event => {
       const handle = event.target.closest("[data-drag-agent]");
@@ -422,7 +428,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     list.onpointerup = () => {
       const finished = moving; moving = null;
       finished?.row.classList.remove("agent-moving");
-      if (finished?.moved) act(() => saveAgentOrder([...list.children].map(row => row.dataset.agentId)));
+      if (finished?.moved) act(() => saveAgentOrder(rowIds()));
     };
     list.onpointercancel = () => { if (moving) { moving = null; renderAgents(); } };
     list.onlostpointercapture = () => { if (moving) { moving = null; renderAgents(); } };
@@ -430,7 +436,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       handle.onkeydown = event => {
         if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
         event.preventDefault();
-        const ids = detectedAgents(data).map(agent => agent.id), from = ids.indexOf(handle.dataset.dragAgent), to = from + (event.key === "ArrowUp" ? -1 : 1);
+        const ids = rowIds(), from = ids.indexOf(handle.dataset.dragAgent), to = from + (event.key === "ArrowUp" ? -1 : 1);
         if (to < 0 || to >= ids.length) return;
         [ids[from], ids[to]] = [ids[to], ids[from]];
         act(() => saveAgentOrder(ids, handle.dataset.dragAgent));
@@ -479,7 +485,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const id = button.dataset.connectAgent;
     const enabled = !data.agents.find(agent => agent.id === id).enabled;
     const restoreFocus = document.activeElement === button;
-    const page = $(".external-list");
+    const page = $("#content");
     pendingAgentToggle = id;
     button.setAttribute("aria-busy", "true");
     page.querySelectorAll("[data-connect-agent]").forEach(toggle => { toggle.disabled = true; });
@@ -493,7 +499,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       pendingAgentToggle = null;
       if (getView() === "agents" && !loading) {
         renderAgents(); sidebar("agents");
-        if (restoreFocus) $(`[data-connect-agent="${CSS.escape(id)}"]`)?.focus();
+        if (restoreFocus) {
+          const toggle = $(`[data-connect-agent="${CSS.escape(id)}"]`);
+          if (toggle && !toggle.closest(".unconnected-agents:not([open])")) toggle.focus();
+          else $(".unconnected-agents > summary")?.focus();
+        }
       }
     }
     await nativeRefresh();
@@ -505,7 +515,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const agents = detectedAgents(data);
     const expandedEntry = agents.find(agent => agent.id === expandedAgent);
     if (!expandedEntry) expandedAgent = null;
-    setPageContent(`<article class="document platform-document"><div class="eyebrow">INTEGRATIONS</div><h1>Agent</h1>${agentTabs("agents")}<div class="external-list">${agents.map(agent => {
+    const agentRow = agent => {
       const expanded = expandedAgent === agent.id;
       const draft = settingsFor("external", agent.id)?.input || agent;
       const state = agentStatus(agent);
@@ -522,11 +532,22 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
           </button>
           <button type="button" class="connection-switch" role="switch" aria-label="启用 ${e(agent.name)} 接入" aria-checked="${Boolean(agent.enabled)}" title="${e(agent.enabled ? "取消接入" : state.callable ? "接入" : agent.error || "启动入口不可用")}" data-connect-agent="${e(agent.id)}" ${pendingAgentToggle === agent.id ? 'aria-busy="true"' : ""} ${pendingAgentToggle || (!state.callable && !agent.enabled) ? "disabled" : ""}><span aria-hidden="true"></span></button>
         </div>${expanded ? `<div class="external-settings" data-agent-settings="${e(agent.id)}"><p class="agent-readiness">${e(agent.error || agentStatusText(agent))}</p>${(agent.evidence || []).length ? `<details class="agent-evidence"><summary>发现依据</summary>${agent.evidence.map(item => `<div><span>${e(item.label)}</span><code>${e(item.path)}</code></div>`).join("")}</details>` : ""}<div class="form-field"><label>CLI 启动文件</label><div class="input-action"><input id="external-program" value="${e(draft.program || "")}" placeholder="选择本机 CLI 文件"><button class="button" id="external-browse">浏览</button></div></div><div class="form-field"><label for="external-timeout">单次执行上限（分钟）</label><input id="external-timeout" type="number" min="1" max="180" value="${e(draft.timeout)}"></div><div class="form-field"><label for="external-model">模型</label><select id="external-model" data-model-agent="${e(agent.id)}">${modelOptions(agent.id, draft.model)}</select><div class="help" id="external-model-help" hidden></div></div></div>` : ""}</section>`;
-    }).join("") || '<p class="platform-loading">暂未检测到本机 Agent</p>'}</div></article>`);
+    };
+    const active = agents.filter(isConnectedAgent);
+    const inactive = agents.filter(agent => !isConnectedAgent(agent));
+    const agentList = group => `<div class="external-list" data-agent-list>${group.map(agentRow).join("")}</div>`;
+    const connectedList = active.length ? agentList(active)
+      : `<p class="agent-list-empty">${inactive.length ? "暂无已接入的 Agent" : "暂未检测到本机 Agent"}</p>`;
+    const unconnectedList = inactive.length ? `<details class="unconnected-agents" ${showUnconnectedAgents ? "open" : ""}>
+      <summary>未接入 <span>${inactive.length} 个</span></summary>${agentList(inactive)}
+    </details>` : "";
+    setPageContent(`<article class="document platform-document"><div class="eyebrow">INTEGRATIONS</div><h1>Agent</h1>${agentTabs("agents")}${connectedList}${unconnectedList}</article>`);
+    const unconnected = $(".unconnected-agents");
+    if (unconnected) unconnected.ontoggle = () => { if (unconnected.isConnected) showUnconnectedAgents = unconnected.open; };
     bindAgentTabs(); bindManualSave();
     $("#content").querySelectorAll("[data-expand-agent]").forEach(button => button.onclick = () => act(async () => { await flush(); expandedAgent = expandedAgent === button.dataset.expandAgent ? null : button.dataset.expandAgent; renderAgents(); }));
     $("#content").querySelectorAll("[data-connect-agent]").forEach(button => button.onclick = () => act(() => toggleAgent(button)));
-    bindAgentSorting();
+    $("#content").querySelectorAll("[data-agent-list]").forEach(bindAgentSorting);
     if (settingsFor("external", expandedAgent)) status("草稿已保留，未生效");
     if (expandedEntry) {
       const agent = expandedEntry;

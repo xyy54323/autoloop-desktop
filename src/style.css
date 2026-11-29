@@ -14,6 +14,11 @@
 .platform-description { color: #566270; margin: 0 0 18px; font-size: 15px; }
 .platform-loading { padding: 50px; color: var(--muted); }
 .external-list { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.agent-list-empty { color: var(--muted); margin: 0; padding: 16px 12px; }
+.unconnected-agents { margin-top: 10px; }
+.unconnected-agents > summary { padding: 9px 12px; color: var(--muted); font-size: 14px; cursor: pointer; }
+.unconnected-agents > summary > span { margin-inline-start: 5px; }
+.unconnected-agents > summary:focus-visible { outline: 2px solid #7c9987; outline-offset: 2px; border-radius: 4px; }
 .external-item + .external-item { border-top: 1px solid var(--line); }
 .external-row { display: flex; align-items: center; gap: 8px; padding: 0 12px 0 7px; min-height: var(--compact-row-height); }
 .tool-row { padding-left: 14px; gap: 12px; }
