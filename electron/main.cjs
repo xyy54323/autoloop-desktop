@@ -23,6 +23,7 @@ let quitting = false;
 const backgroundFlag = "--autoloop-background";
 const html = path.join(__dirname, "../dist/index.html");
 const pageUrl = pathToFileURL(html).href;
+const appIcon = process.platform === "win32" ? path.join(__dirname, "autoloop.ico") : undefined;
 const installed = app.isPackaged && process.platform === "win32";
 const home = installed ? path.join(path.dirname(process.execPath), "Data") : process.env.AUTOLOOP_DESK_HOME;
 let previousHome, startupError;
@@ -246,6 +247,7 @@ else {
         minWidth: 880,
         minHeight: 620,
         title: "Autoloop",
+        icon: appIcon,
         backgroundColor: "#ffffff",
         show: false,
         titleBarStyle: "hidden",
@@ -262,9 +264,9 @@ else {
           spellcheck: false,
         },
       });
-      if (process.platform === "win32") {
+      if (appIcon) {
         try {
-          tray = new Tray(await app.getFileIcon(process.execPath, { size: "small" }));
+          tray = new Tray(appIcon);
           tray.setToolTip("Autoloop");
           tray.setContextMenu(Menu.buildFromTemplate([
             { label: "打开 Autoloop", click: showWindow },

@@ -15,6 +15,7 @@ const required = [
   "Autoloop.exe",
   "resources/app/backend/service.mjs",
   "resources/app/dist/index.html",
+  "resources/app/electron/autoloop.ico",
   "resources/app/shared/agent-failure.mjs",
   "resources/app/LICENSE",
   "resources/app/backend/builtin-workflows.mjs",

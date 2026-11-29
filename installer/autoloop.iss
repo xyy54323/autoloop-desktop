@@ -10,7 +10,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 WizardStyle=modern
-UninstallDisplayIcon={app}\Autoloop.exe
+SetupIconFile=..\electron\autoloop.ico
+UninstallDisplayIcon={app}\resources\app\electron\autoloop.ico
 CloseApplications=yes
 CloseApplicationsFilter=Autoloop.exe,node.exe,python.exe,*.dll,*.pyd
 RestartApplications=no
@@ -26,8 +27,8 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "__pycache__\*,*.pyc"; Fl
 Source: "..\backend\install-data.mjs"; Flags: dontcopy
 
 [Icons]
-Name: "{autoprograms}\Autoloop"; Filename: "{app}\Autoloop.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Autoloop"; Filename: "{app}\Autoloop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\Autoloop"; Filename: "{app}\Autoloop.exe"; WorkingDir: "{app}"; IconFilename: "{app}\resources\app\electron\autoloop.ico"; AppUserModelID: "AutoloopDesk"
+Name: "{autodesktop}\Autoloop"; Filename: "{app}\Autoloop.exe"; WorkingDir: "{app}"; IconFilename: "{app}\resources\app\electron\autoloop.ico"; AppUserModelID: "AutoloopDesk"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Autoloop.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Autoloop}"; Flags: nowait postinstall skipifsilent; Check: DataReady

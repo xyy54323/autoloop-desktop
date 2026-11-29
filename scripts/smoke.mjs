@@ -658,10 +658,9 @@ try {
   assert.equal(density.height, historyMetrics.height, "History and Agent rows should have the same height");
   assert(density.font >= 16);
   assert.equal(await page.locator(".agent-drag-handle").count(), 3);
-  assert(await page.locator('[data-agent-id="claude"] [data-stage="已发现"]').evaluate(element => element.classList.contains("met")));
-  assert(!await page.locator('[data-agent-id="claude"] [data-stage="可调用"]').evaluate(element => element.classList.contains("met")));
+  assert.equal(await page.locator(".external-list .external-status").count(), 0);
   assert(await page.locator('[data-connect-agent="claude"]').isDisabled());
-  assert(await page.locator('[data-agent-id="dsh"] [data-stage="已接入"]').evaluate(element => element.classList.contains("met")));
+  assert.equal(await page.locator('[data-connect-agent="dsh"]').innerText(), "已接入");
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].focus());
   const dragHandle = await page.locator('[data-drag-agent="dsh"]').boundingBox();
   const beforeClaude = await page.locator('[data-agent-id="claude"]').boundingBox();

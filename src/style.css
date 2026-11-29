@@ -1308,10 +1308,6 @@ main {
 .agent-drag-handle:active { cursor: grabbing; }
 .agent-moving { opacity: .6; background: #eff4f1; }
 
-.agent-stage { color: #84909c; }
-.agent-stage.met { color: #32634a; }
-.agent-stage.met::before { content: "✓"; margin-right: 3px; font-size: 11px; }
-.stage-arrow { color: #a5afb8; margin: 0 5px; }
 .agent-readiness { margin: 0 0 12px; font-size: 14px; color: #526679; }
 .agent-evidence { margin: 0 0 14px; font-size: 13px; color: #526679; }
 .agent-evidence summary { cursor: pointer; }
