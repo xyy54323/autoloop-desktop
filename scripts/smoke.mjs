@@ -1188,6 +1188,21 @@ try {
   await page.waitForSelector("#workflow-name");
   await page.locator("#workflow-name").fill("待删除 <b>草稿</b>");
   await page.locator("#flow-settings").click();
+  const moduleOptionLayout = await page.getByRole("checkbox", { name: "允许其他工作流调用" }).evaluate(input => {
+    const checkbox = input.getBoundingClientRect();
+    const text = input.nextElementSibling.getBoundingClientRect();
+    const help = document.querySelector("#workflow-limit + .help").getBoundingClientRect();
+    return {
+      checkboxWidth: checkbox.width,
+      leftOffset: checkbox.left - help.left,
+      centerOffset: (checkbox.top + checkbox.height / 2) - (text.top + text.height / 2),
+      labelGap: text.left - checkbox.right,
+      helpGap: Math.min(checkbox.top, text.top) - help.bottom,
+    };
+  });
+  assert(moduleOptionLayout.checkboxWidth <= 20 && Math.abs(moduleOptionLayout.leftOffset) < 1);
+  assert(Math.abs(moduleOptionLayout.centerOffset) < 1 && moduleOptionLayout.labelGap >= 6);
+  assert(moduleOptionLayout.helpGap >= 8, "module permission belongs on a separate row below the step limit hint");
   assert.equal(await page.locator("#delete-workflow, #delete-current-workflow, #publish-workflow").count(), 0);
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");

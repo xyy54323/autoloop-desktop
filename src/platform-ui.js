@@ -1585,9 +1585,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function bindModulePorts() {
     const ports = workflow.modulePorts;
     const fields = moduleFields(workflow);
-    const options = direction => fields.map(field => `<label><input type="checkbox" data-module-port="${direction}" value="${e(field.name)}" ${ports[direction].includes(field.name) ? "checked" : ""}>${e(field.name)} · ${e(FIELD_TYPES[field.type])}</label>`).join("");
-    $("#workflow-limit").parentElement.insertAdjacentHTML("afterend", `<div class="form-field">
-      <label class="checkbox-label"><input id="workflow-module-ports" type="checkbox" ${ports ? "checked" : ""}>允许其他工作流调用</label>
+    const options = direction => fields.map(field => `<label class="checkbox-label"><input type="checkbox" data-module-port="${direction}" value="${e(field.name)}" ${ports[direction].includes(field.name) ? "checked" : ""}><span>${e(field.name)} · ${e(FIELD_TYPES[field.type])}</span></label>`).join("");
+    $("#workflow-limit").parentElement.insertAdjacentHTML("afterend", `<div class="module-ports-settings">
+      <label class="checkbox-label"><input id="workflow-module-ports" type="checkbox" ${ports ? "checked" : ""}><span>允许其他工作流调用</span></label>
       ${ports ? `<fieldset class="tool-assignment"><legend>模块输入</legend><div class="field-checks">${options("inputs")}</div></fieldset><fieldset class="tool-assignment"><legend>模块输出</legend><div class="field-checks">${options("outputs")}</div></fieldset>` : ""}
     </div>`);
     $("#workflow-module-ports").onchange = event => {

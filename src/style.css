@@ -734,6 +734,9 @@ main {
   height: 15px;
   margin: 0;
 }
+.module-ports-settings .checkbox-label { font-size: 15px; color: #4b5966; cursor: pointer; }
+.module-ports-settings .checkbox-label input { flex: none; }
+.module-ports-settings > .checkbox-label { min-height: 25px; margin-bottom: 12px; }
 .document-note {
   margin: 18px 0 0;
   font-size: 14px;
