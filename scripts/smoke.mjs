@@ -1189,6 +1189,10 @@ try {
   await page.waitForSelector(".ri-terminal-node");
   assert.match(await terminal.locator(".ri-terminal-node").first().innerText(), /\[.+\]/);
   await page.screenshot({ path: "artifacts/run-inspector.png" });
+  await terminal.locator('[data-run-node-result="process"]').click();
+  assert.equal(await page.locator(".run-inspector").getAttribute("data-run-inspector-scope"), "node");
+  assert.equal(await page.locator('[data-run-inspector-tab="io"]').getAttribute("aria-selected"), "true");
+  assert.equal(await page.locator("#run-node-output [data-state-field=output] p").innerText(), "完整工作流结果");
   await page.locator("#close-flow-drawer").click();
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");
@@ -1846,13 +1850,30 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator('[data-run-inspector-tab="io"]').click();
   assert((await page.locator("#run-inspector-scroll").innerText()).includes("第一步"));
   await page.screenshot({ path: "artifacts/live-workflow.png" });
-  liveRecord.status = "done"; liveRecord.summary = "第二步"; liveRecord.state.output = "第二步"; liveRecord.nodes.later = { ...liveRecord.nodes.later, status: "completed", output: { output: "第二步" }, durationMs: 10 }; liveRecord.edges.push({ source: "later", target: "__end__" });
+  const report = [
+    "## 第二步", "",
+    "| 论文 | 发表日期 | 原文核对 | 研究问题 | 研究方法 | 实验方法 | 纳入依据 |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
+    "| 论文正文 | 2026-11-01 | 全文 | 延迟 | 对照 | 重复测试 | 量化指标 |",
+  ].join("\n");
+  liveRecord.status = "done"; liveRecord.summary = "第二步"; liveRecord.state.output = "第二步"; liveRecord.nodes.later = { ...liveRecord.nodes.later, status: "completed", output: { output: report }, durationMs: 10 }; liveRecord.edges.push({ source: "later", target: "__end__" });
   await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
   runs.splice(runs.indexOf(liveDispatch), 1); seq++;
   await page.waitForSelector('[data-node="later"].completed');
   await page.waitForFunction(() => document.querySelector("#run-inspector-scroll")?.textContent.includes("第二步"));
   await page.locator('[data-run-inspector-tab="trace"]').click();
-  assert.match(await page.locator("#run-inspector-scroll.ri-terminal").innerText(), /节点完成[\s\S]*第二步/);
+  const legacyTerminal = page.locator("#run-inspector-scroll.ri-terminal");
+  assert.match(await legacyTerminal.innerText(), /节点完成 · 10 ms/);
+  assert.doesNotMatch(await legacyTerminal.innerText(), /论文正文|第二步/);
+  await legacyTerminal.locator('[data-run-node-result="later"]').click();
+  const reportView = page.locator("#run-node-output .state-markdown");
+  assert.equal(await reportView.locator("h2").innerText(), "第二步");
+  assert.equal(await reportView.locator("tbody td").last().innerText(), "量化指标");
+  await page.locator("#run-node-output:focus").waitFor();
+  assert(await reportView.evaluate(element => {
+    element.scrollLeft = element.scrollWidth;
+    return element.scrollLeft > 0;
+  }), "wide report tables should scroll horizontally");
   await page.locator('[data-flow-tab="checkpoints"]').click();
   await page.waitForSelector("[data-checkpoint]");
   assert.equal(await page.locator("[data-checkpoint]").count(), 2);

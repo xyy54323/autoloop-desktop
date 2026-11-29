@@ -19,7 +19,10 @@ test("the terminal interleaves parallel output and shows child output within its
   };
   const run = {
     workflow,
-    events: [{ type: "node_start", node: "module/agent", at: timestamp(0) }],
+    events: [
+      { type: "node_start", node: "module/agent", at: timestamp(0) },
+      { type: "node_end", node: "module/agent", at: timestamp(4), update: { output: "论文提取结果" } },
+    ],
     traces: {
       "module/agent": { records: [
         { type: "event", at: timestamp(1), event: { type: "item.started", item: {
@@ -34,30 +37,35 @@ test("the terminal interleaves parallel output and shows child output within its
   };
   assert.deepEqual(buildTerminalEntries(run).map(line => [line.kind, line.text]), [
     ["status", "开始节点"], ["tool", "run test"], ["output", "并行日志"], ["error", "<script>\nexit 1"],
+    ["success", "节点完成"], ["result", "查看结果"],
   ]);
   const escape = text => text.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   const moduleTerminal = renderTerminal(run, "module", escape);
   assert.match(moduleTerminal, /\[模块 \/ 处理论文\]/);
   assert.match(moduleTerminal, /16:00:03/);
   assert.match(moduleTerminal, /&lt;script&gt;/);
-  assert.doesNotMatch(moduleTerminal, /并行日志|<script>/);
+  assert.match(moduleTerminal, /data-run-node-result="module\/agent"/);
+  assert.doesNotMatch(moduleTerminal, /并行日志|<script>|论文提取结果/);
   assert.doesNotMatch(renderTerminal(run, "module/agent", escape), /ri-terminal-node/);
 });
 
-test("the terminal displays saved lifecycle events and final output for older runs", () => {
+test("the terminal links to saved results without dumping older runs' Markdown as JSON", () => {
   const at = "2026-11-23T08:27:58.000Z";
   const run = {
     status: "done", workflow: { nodes: [{ id: "process", type: "agent" }] },
     events: [
       { type: "node_start", node: "process", at: "2026-11-23T08:27:28.000Z" },
-      { type: "node_end", node: "process", at, durationMs: 30290, update: { output: "已完成核对" } },
+      { type: "node_end", node: "process", at, durationMs: 30290, update: { output: "## 论文分析\n\n| 论文 | 结果 |\n| --- | --- |\n| 第 1 篇 | 已核对 |" } },
     ],
   };
   const lines = buildTerminalEntries(run, "process");
   assert.match(lines[0].text, /开始节点/);
   assert.deepEqual([lines[1].at, lines[1].text], [at, "节点完成 · 30290 ms"]);
   assert.match(lines[2].text, /没有保存 Agent 输出流/);
-  assert.match(lines[3].text, /已完成核对/);
+  assert.equal(lines[3].kind, "result");
+  const terminal = renderTerminal(run, "process", String);
+  assert.match(terminal, /data-run-node-result="process"/);
+  assert.doesNotMatch(terminal, /论文分析|已核对/);
   assert.match(renderTerminal(run, "other", String), /没有保存运行输出/);
 });
 

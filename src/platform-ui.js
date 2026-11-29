@@ -913,7 +913,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   function nodeIOMarkup(id) {
     const value = nodeTraceRecord(tracePath(id));
     if (!value) return '<div class="ri-empty">该节点尚未执行。</div>';
-    return `<div class="ri-io">${value.error ? `<p class="error">${e(value.error)}</p>` : ""}${stateMarkup(value.input, { title: "输入", key: "node-input" })}${stateMarkup(value.output, { title: "输出更新", key: "node-output" })}</div>`;
+    return `<div class="ri-io">${value.error ? `<p class="error">${e(value.error)}</p>` : ""}${stateMarkup(value.input, { title: "输入", key: "node-input" })}<div id="run-node-output" tabindex="-1">${stateMarkup(value.output, { title: "输出更新", key: "node-output" })}</div></div>`;
   }
   function runAllIOMarkup() {
     return `<div class="ri-io">${runDetail?.error ? `<p class="error">${e(runDetail.error)}</p>` : ""}${stateMarkup(runDetail?.state, { title: "本轮 State", key: "run-state" })}</div>`;
@@ -969,10 +969,26 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     });
     const nextScroll = $("#run-inspector-scroll");
     if (scrollPosition && nextScroll) {
-      nextScroll.scrollTop = scrollPosition.atBottom
+      nextScroll.scrollTop = runInspectorTab === "trace" && scrollPosition.atBottom
         ? nextScroll.scrollHeight
         : Math.min(scrollPosition.top, Math.max(0, nextScroll.scrollHeight - nextScroll.clientHeight));
     }
+  }
+  function openRunNodeResult(traceId) {
+    const modulePath = traceId.split("/");
+    const id = modulePath.pop();
+    const changedModule = modulePath.join("/") !== runModulePath.join("/");
+    runModulePath = modulePath;
+    selectedEdges.clear();
+    selectedNodes = new Set([id]);
+    selected = id;
+    runInspectorTab = "io";
+    drawer = { type: "run-node", id };
+    if (changedModule) renderWorkflow();
+    else { renderDrawer(); drawGraph(); }
+    const output = $("#run-node-output");
+    output?.focus({ preventScroll: true });
+    output?.scrollIntoView({ block: "start" });
   }
   function bindRunInspector() {
     $("#flow-drawer").querySelectorAll("[data-run-inspector-tab]").forEach(button => button.onclick = () => {
@@ -982,10 +998,14 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       const scroll = $("#run-inspector-scroll");
       if (scroll) scroll.scrollTop = runInspectorTab === "trace" ? scroll.scrollHeight : 0;
     });
+    $("#run-inspector-rows").onclick = event => {
+      const result = event.target.closest("[data-run-node-result]");
+      if (result) openRunNodeResult(result.dataset.runNodeResult);
+    };
     if ($("#open-run-module")) $("#open-run-module").onclick = () => enterModule(drawer.id);
     requestAnimationFrame(() => {
       const scroll = $("#run-inspector-scroll");
-      if (scroll) scroll.scrollTop = scroll.scrollHeight;
+      if (scroll && runInspectorTab === "trace") scroll.scrollTop = scroll.scrollHeight;
     });
   }
   async function loadCheckpoints(before) {

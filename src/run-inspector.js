@@ -393,12 +393,10 @@ export function buildTerminalEntries(run, scope = "") {
     const end = Date.parse(startedAt) + (Number.isFinite(durationMs) ? durationMs : 0);
     const at = recorded?.status === status ? recorded?.at : !recorded && Number.isFinite(end) ? new Date(end).toISOString() : undefined;
     if (recorded?.status !== status) phase(id, at, status, durationMs, error);
-    const group = run.traces?.[id];
-    if (group?.records?.length && group.status !== "cached") continue;
-    const output = node.output ?? recorded?.update;
-    if (workflowNodeAtPath(run.workflow, id)?.type === "agent" && !group?.records?.length && status !== "running")
-      add(id, at, "status", "·", "此节点没有保存 Agent 输出流，以下内容来自已保存的节点记录。");
-    add(id, at, "output", "·", output);
+    if (workflowNodeAtPath(run.workflow, id)?.type === "agent" && !run.traces?.[id]?.records?.length && status !== "running")
+      add(id, at, "status", "·", "此节点没有保存 Agent 输出流。");
+    if (status === "completed" && node.output !== undefined)
+      add(id, at, "result", "·", "查看结果");
   }
   const timestamp = value => {
     const time = Date.parse(value);
@@ -431,6 +429,9 @@ export function renderTerminal(run, scope, escape) {
     const date = new Date(at);
     const time = at && !Number.isNaN(date.getTime()) ? clock.format(date) : "--:--:--";
     const label = node && node !== scope ? `<span class="ri-terminal-node">[${escape(nodeLabel(node))}]</span> ` : "";
-    return `<div class="ri-terminal-line ${kind}"><time>${time}</time><div class="ri-terminal-text">${label}<span class="ri-terminal-marker" aria-hidden="true">${marker}</span> ${escape(text)}</div></div>`;
+    const content = kind === "result"
+      ? `<button type="button" class="ri-result-link" data-run-node-result="${escape(node)}" aria-label="查看结果 · ${escape(nodeLabel(node))}">${escape(text)}</button>`
+      : escape(text);
+    return `<div class="ri-terminal-line ${kind}"><time>${time}</time><div class="ri-terminal-text">${label}<span class="ri-terminal-marker" aria-hidden="true">${marker}</span> ${content}</div></div>`;
   }).join("");
 }

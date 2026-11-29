@@ -1618,8 +1618,20 @@ main {
 .ri-terminal-line.error .ri-terminal-text, .ri-terminal-line.error .ri-terminal-marker { color: #ffafa6; }
 .ri-terminal-node { color: #9fc6b0; }
 .ri-terminal-note { margin: 0 0 6px; }
+.ri-terminal .ri-result-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #a9cfba;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.ri-result-link:hover { color: #e2ebe5; }
 .ri-empty { padding: 28px 24px; color: #7b877f; font-size: 13px; line-height: 1.7; }
 .ri-io { padding: 4px 16px 20px; }
+.ri-io .state-markdown :is(th, td) { min-width: 10ch; }
 .ri-live { display: flex; align-items: center; gap: 8px; min-height: 29px; padding: 5px 16px; border-top: 1px solid #edf0ee; color: #627d6c; font-size: 11px; }
 .ri-caret { width: 6px; height: 13px; flex: none; background: #568569; animation: ri-caret 1.05s steps(2, end) infinite; }
 @keyframes ri-caret { 50% { opacity: .18; } }
