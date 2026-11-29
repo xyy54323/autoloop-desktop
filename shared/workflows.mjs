@@ -90,6 +90,8 @@ export function validateWorkflow(workflow, agents = [], ancestors = []) {
     if (nodes.has(node.id)) errors.push(`节点 ID 重复：${node.id}`);
     nodes.set(node.id, node);
     if (!NODE_TYPES[node.type]) errors.push(`未知节点类型：${node.type}`);
+    if ([node.code, node.agentProcedure].some(code => typeof code === "string" && /autoloop-path:[a-f0-9]{16}\b/.test(code)))
+      errors.push(`节点「${node.name}」有未配置的本机依赖，请在工作流的导入记录中配置`);
     if (node.type === "module") {
       const label = `模块「${node.name}」`;
       const child = Object.hasOwn(workflow.modules || {}, node.id) ? workflow.modules[node.id] : null;

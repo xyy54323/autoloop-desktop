@@ -224,6 +224,7 @@ export class Platform {
       }
       const published = ready ? publishVersion(resolved, previous?.published) : previous?.published || null;
       const entry = { id: workflow.id, draft: workflow, enabled: input.publish ? true : isWorkflowEnabled(previous), published, errors, updatedAt: new Date().toISOString() };
+      if (previous?.workflowPackage) entry.workflowPackage = previous.workflowPackage;
       if (!ready && previous?.moduleSyncErrors) entry.moduleSyncErrors = previous.moduleSyncErrors;
       const defaultFolder = workflowGroup(workflow);
       entry.folderId = previous?.folderId ?? (data.workflowFolders.some(folder => folder.id === defaultFolder) ? defaultFolder : "");

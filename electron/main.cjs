@@ -77,6 +77,8 @@ else {
     .whenReady()
     .then(async () => {
       const { DeskService } = await import("../backend/service.mjs");
+      const { WorkflowPackages, exportWorkflowPackage, workflowPackageExtension } = await import("../backend/workflow-packages.mjs");
+      const { storageReport, requestStorageCleanup, finishStorageCleanup } = await import("../backend/storage.mjs");
       service = new DeskService({
         ...(home ? { home } : {}),
         ...(app.isPackaged ? {
@@ -86,6 +88,19 @@ else {
         } : {}),
         ...(process.env.AUTOLOOP_DESK_CORE ? { root: process.env.AUTOLOOP_DESK_CORE } : {}),
       });
+      const storage = { home: service.home, profile: app.getPath("userData"),
+        installers: installed ? path.join(service.home, "installers") : path.join(__dirname, "../artifacts/installer") };
+      const storageOptions = async () => {
+        const { storageInstallerDirectory } = await service.platform.read();
+        return { ...storage, installers: storageInstallerDirectory || storage.installers };
+      };
+      await finishStorageCleanup(storage).catch(error => console.error("桌面缓存清理失败：", error.message));
+      const workflowPackages = new WorkflowPackages(service.platform);
+      const scanPackages = () => { void workflowPackages.scan().catch(error => console.error("工作流包导入失败：", error.message)); };
+      scanPackages();
+      const packageTimer = setInterval(scanPackages, 3500);
+      packageTimer.unref();
+      app.once("before-quit", () => clearInterval(packageTimer));
       if (app.isPackaged) {
         const { startInstalledRuntime } = await import("../backend/installed-runtime.mjs");
         await startInstalledRuntime(service, previousHome);
@@ -190,7 +205,43 @@ else {
         try {
           if (method === "undoText") { window.webContents.undo(); return { ok: true, data: null }; }
           if (method === "backgroundSettings") return { ok: true, data: backgroundSettings(input) };
+          if (method === "storageReport") return { ok: true, data: await storageReport(await storageOptions()) };
+          if (method === "clearStorageCache") return { ok: true, data: await requestStorageCleanup(await storageOptions(), () => window.webContents.session.clearCache()) };
+          if (method === "selectStorageInstallerFolder") {
+            const selection = await dialog.showOpenDialog(window, { title: "选择安装包文件夹", properties: ["openDirectory"] });
+            if (!selection.canceled && selection.filePaths[0]) {
+              const folder = selection.filePaths[0];
+              await service.platform.update(null, data => { data.storageInstallerDirectory = folder; });
+            }
+            return { ok: true, data: await storageReport(await storageOptions()) };
+          }
           if (feishuActions.has(method)) return { ok: true, data: await feishuActions.get(method)(input) };
+          if (method === "workflowPackages") return { ok: true, data: await workflowPackages.scan() };
+          if (method === "applyWorkflowPackage") return { ok: true, data: await workflowPackages.apply(input) };
+          if (method === "bindWorkflowPackagePaths") return { ok: true, data: await workflowPackages.bind(input) };
+          if (method === "openWorkflowPackageInbox") {
+            const error = await shell.openPath(await workflowPackages.directory(workflowPackages.inbox));
+            if (error) throw new Error(error);
+            return { ok: true, data: null };
+          }
+          if (method === "exportWorkflowPackage") {
+            const { filename, source } = await exportWorkflowPackage(service.platform, input.id);
+            const folder = await workflowPackages.directory(workflowPackages.outbox);
+            const selection = await dialog.showSaveDialog(window, {
+              title: "导出工作流", defaultPath: path.join(folder, filename),
+              filters: [{ name: "Autoloop 工作流包", extensions: [workflowPackageExtension.slice(1)] }],
+            });
+            if (selection.canceled || !selection.filePath) return { ok: true, data: null };
+            if (!selection.filePath.toLowerCase().endsWith(workflowPackageExtension)) throw new Error("请使用 .autoloop-workflow 文件名");
+            const { randomUUID } = await import("node:crypto");
+            const { replaceFile } = await import("../shared/atomic-file.mjs");
+            const temporary = path.join(path.dirname(selection.filePath), `.${randomUUID()}.tmp`);
+            try {
+              await fs.promises.writeFile(temporary, source, { flag: "wx", mode: 0o600 });
+              await replaceFile(temporary, selection.filePath);
+            } finally { await fs.promises.unlink(temporary).catch(() => {}); }
+            return { ok: true, data: path.basename(selection.filePath) };
+          }
           const methods = [
             "snapshot", "editStatus", "saveTool",
             "listWorkspaces", "saveLocalWorkspace", "removeLocalWorkspace",

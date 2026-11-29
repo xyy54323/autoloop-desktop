@@ -29,6 +29,7 @@ import { createWorkflow, validateWorkflow, generateWorkflowCode, nodeCode, messa
 import { tools, toolEnabled, routerTools } from "../shared/tools.mjs";
 import { workspaceAccessLabels } from "../shared/workspace-access.mjs";
 import { fillWorkspaceDirectory } from "./workspaces.js";
+import { showWorkflowPackageInbox } from "./workflow-package-ui.js";
 
 export function createPlatformUI({ call, escape: e, icon, toast, getView, navigate, nativeRefresh }) {
   const $ = selector => document.querySelector(selector);
@@ -628,6 +629,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         { id: "rename", label: "重命名", action: () => renameFromSidebar(id) },
         { id: "toggle", label: isWorkflowEnabled(item) ? "关闭" : "启用", action: () => switchWorkflow(id, !isWorkflowEnabled(item)) },
         { id: "move-workflow", label: "移动到文件夹", action: () => moveWorkflow(item) },
+        { id: "export-workflow", label: "导出工作流", action: async () => {
+          await flush({ force: selectedId === id });
+          await saveStoredWorkflow(id);
+          if (await call("exportWorkflowPackage", { id })) toast("已导出工作流包");
+        } },
         { id: "delete", label: "删除", danger: true, action: () => removeWorkflow(id) },
       ], onError: error => toast(error.message, true),
     });
@@ -734,7 +740,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     disposeEditor(); selectedId = null; workflow = null;
     $("#content").classList.remove("platform-view"); $("#document-title").textContent = "全部工作流";
     $("#toolbar-actions").innerHTML = "";
-    setPageContent(`<article class="document platform-document"><div class="eyebrow">WORKFLOWS</div><h1>工作流</h1><p class="platform-description">用节点描述步骤，用 State 传递数据，用连线决定下一步。</p><div class="workflow-create-row"><select id="workflow-preset" aria-label="工作流模板"><option value="single">单步 Agent 处理</option><option value="review">生成 → 检查</option><option value="approval">处理 → 人工确认</option><option value="code">纯 Python 数据处理</option></select><button class="button" id="create-from-preset">从模板创建</button><span class="runtime-badge ${runtime?.available ? "ready" : ""}">${runtime?.available ? `LangGraph ${e(runtime.version)}` : "LangGraph 未安装"}</span></div><div class="workflow-catalog">${data.workflows.map(item => {
+    setPageContent(`<article class="document platform-document"><div class="eyebrow">WORKFLOWS</div><h1>工作流</h1><p class="platform-description">用节点描述步骤，用 State 传递数据，用连线决定下一步。</p><div class="workflow-create-row"><select id="workflow-preset" aria-label="工作流模板"><option value="single">单步 Agent 处理</option><option value="review">生成 → 检查</option><option value="approval">处理 → 人工确认</option><option value="code">纯 Python 数据处理</option></select><button class="button" id="create-from-preset">从模板创建</button><button class="button" id="workflow-import">导入工作流</button><span class="runtime-badge ${runtime?.available ? "ready" : ""}">${runtime?.available ? `LangGraph ${e(runtime.version)}` : "LangGraph 未安装"}</span></div><div class="workflow-catalog">${data.workflows.map(item => {
       const enabled = isWorkflowEnabled(item);
       return `<article class="workflow-card" data-flow-card="${e(item.id)}"><button class="workflow-open" data-workflow="${e(item.id)}"><span class="workflow-card-top"><strong>${e(item.draft.name || "未命名工作流")}</strong></span><span class="small-note" title="${e(item.draft.description || "")}">${item.draft.description && item.draft.description !== item.draft.name ? e(item.draft.description) + " · " : ""}${item.draft.nodes.length} 个节点 · ${item.draft.fields.length} 个 State 字段${enabled && item.errors?.length ? " · 修改未生效" : ""}</span></button><form class="workflow-rename" hidden><input aria-label="新名称" maxlength="120"><button class="button" type="submit">保存</button><button class="button subtle" type="button" data-cancel-rename>取消</button></form><div class="workflow-card-actions"><button class="button subtle" data-rename-flow="${e(item.id)}">重命名</button><button class="workflow-switch" role="switch" aria-label="启用工作流 ${e(item.draft.name)}" aria-checked="${enabled}" title="${enabled ? "关闭" : "启用"}" data-toggle-flow="${e(item.id)}"><span aria-hidden="true"></span></button><button class="icon-button workflow-delete" data-delete-flow="${e(item.id)}" aria-label="删除工作流 ${e(item.draft.name)}" title="删除工作流">${icon("trash")}</button></div></article>`;
     }).join("") || '<div class="empty"><h2>创建你的第一个工作流</h2><p>从模板开始，再调整节点和数据字段。</p></div>'}</div></article>`);
@@ -742,8 +748,21 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     $("#content").querySelectorAll("[data-rename-flow]").forEach(button => button.onclick = () => editWorkflowName(button));
     $("#content").querySelectorAll("[data-toggle-flow]").forEach(button => button.onclick = () => act(() => switchWorkflow(button.dataset.toggleFlow, button.getAttribute("aria-checked") !== "true")));
     $("#create-from-preset").onclick = () => act(addWorkflow);
+    $("#workflow-import").onclick = () => showWorkflowPackageInbox({
+      call, escape: e, toast, openWorkflow: selectWorkflow, changed: syncWorkflowCatalog,
+    });
     $("#content").querySelectorAll("[data-workflow]").forEach(button => button.onclick = () => act(() => selectWorkflow(button.dataset.workflow)));
     sidebarBusy();
+  }
+  async function syncWorkflowCatalog() {
+    if (getView() !== "workflows" || selectedId || workflowActionBusy || deleting || sidebarRename ||
+        $("#content .workflow-rename:not([hidden])")) return;
+    const next = await call("getPlatform");
+    if (getView() !== "workflows" || selectedId || workflowActionBusy || deleting || sidebarRename ||
+        $("#content .workflow-rename:not([hidden])") || next.revision === data?.revision) return;
+    data = next;
+    renderOverview();
+    sidebar("workflows");
   }
   function renderIssues() {
     const box = $("#flow-issues"); if (!box || !workflow) return;
@@ -1814,7 +1833,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       } catch {}
       return;
     }
-    if (loading || deleting || getView() !== "workflows" || !selectedId) return;
+    if (loading || deleting || getView() !== "workflows") return;
+    if (!selectedId) {
+      try { await syncWorkflowCatalog(); } catch {}
+      return;
+    }
     try {
       const epoch = readEpoch, requestedId = selectedId;
       const next = await call("getPlatform");

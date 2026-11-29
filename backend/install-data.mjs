@@ -6,7 +6,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 export const dataMarker = ".autoloop-install-data";
-const schedulerFiles = ["config.json", "rules.json", "master.key", "secrets.env", "desk", "worker", "plugins", "backups", "logs", "try"];
+const schedulerFiles = ["config.json", "rules.json", "master.key", "secrets.env", "desk", "worker", "plugins", "backups", "logs", "try", "workflow-imports", "workflow-exports"];
 const profileFiles = ["Local Storage", "Session Storage", "Local State", "Preferences"];
 const skippedFiles = new Set(["LOCK", "lockfile", "tool-service.json"]);
 const exec = promisify(execFile);

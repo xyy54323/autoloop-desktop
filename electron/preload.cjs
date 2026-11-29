@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 const allowed = new Set([
   "undoText", "backgroundSettings",
   "snapshot", "editStatus", "saveTool",
+  "workflowPackages", "applyWorkflowPackage", "bindWorkflowPackagePaths", "openWorkflowPackageInbox", "exportWorkflowPackage",
+  "storageReport", "clearStorageCache", "selectStorageInstallerFolder",
   "listWorkspaces", "saveLocalWorkspace", "removeLocalWorkspace", "openWorkspaceFolder",
   "saveTask",
   "sendTestEvent",

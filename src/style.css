@@ -1429,6 +1429,16 @@ main {
 #workspace-existing-actions:not([hidden]) { display: flex; gap: 8px; }
 .workspace-picker .small-note { display: block; margin-top: 6px; overflow-wrap: anywhere; }
 .workspace-picker-button { white-space: nowrap; }
+.workflow-package-dialog { width: 620px; }
+.workflow-package-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.workflow-package-list { margin-top: 12px; max-height: 54vh; overflow: auto; }
+.workflow-package-item { display: grid; gap: 7px; padding: 12px 0; border-top: 1px solid var(--line); }
+.workflow-package-item > strong, .workflow-package-item > small { overflow-wrap: anywhere; }
+.workflow-package-item > small { color: var(--muted); }
+.workflow-package-dependencies .form-field { margin-block: 8px; }
+.storage-installer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; }
+.storage-installer small { color: var(--muted); overflow-wrap: anywhere; }
+.storage-installer .button { flex-shrink: 0; }
 .module-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .sidebar-rename { display: flex; flex: 1; min-width: 0; padding: 3px 7px; }
 .sidebar-rename input { min-width: 0; width: 100%; border: 1px solid #9aa99f; border-radius: 3px; background: #fff; font-size: 15px; padding: 2px 4px; }

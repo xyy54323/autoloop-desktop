@@ -2749,6 +2749,45 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "0 个已登记工作区");
   console.log("PASS workspace management, reference preview, and saved workspace selection in workflows and tasks");
 
+  const portableFlow = { ...createWorkflow("", "code"), name: "单文件流程验收" };
+  const packageFolder = path.join(home, "workflow-imports");
+  await mkdir(packageFolder, { recursive: true });
+  await writeFile(path.join(packageFolder, "验收.autoloop-workflow"), JSON.stringify({
+    format: "autoloop.workflow", schemaVersion: 1, root: portableFlow.id, workflows: [portableFlow], assets: [], dependencies: [],
+  }));
+  await page.locator('[data-view="workflows"]').click();
+  const importButton = page.locator("#workflow-import");
+  const backFromFlow = page.locator("#back-workflows");
+  await importButton.or(backFromFlow).first().waitFor();
+  if (await backFromFlow.isVisible()) await backFromFlow.click();
+  const imported = page.locator(`[data-workflow="${portableFlow.id}"]`);
+  await imported.waitFor();
+  assert.equal(await page.locator(`[data-toggle-flow="${portableFlow.id}"]`).getAttribute("aria-checked"), "false");
+  await importButton.click();
+  await page.locator("#workflow-package-dialog").getByText("已导入草稿", { exact: true }).waitFor();
+  await page.locator("#workflow-package-dialog").getByRole("button", { name: "打开草稿" }).click();
+  await page.waitForFunction(name => document.querySelector("#workflow-name")?.value === name, portableFlow.name);
+  const exported = path.join(home, "验收导出.autoloop-workflow");
+  await desktop.evaluate(({ dialog }, target) => {
+    globalThis.packageSaveDialog = dialog.showSaveDialog;
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
+  }, exported);
+  try {
+    await page.locator(`[data-flow-menu="${portableFlow.id}"]`).click();
+    await page.getByRole("menuitem", { name: "导出工作流" }).click();
+    for (let attempt = 0; attempt < 50 && !existsSync(exported); attempt++) await page.waitForTimeout(100);
+    assert.equal(JSON.parse(await readFile(exported, "utf8")).root, portableFlow.id);
+  } finally {
+    await desktop.evaluate(({ dialog }) => { dialog.showSaveDialog = globalThis.packageSaveDialog; });
+  }
+  await page.locator('[data-view="settings"]').click();
+  await page.locator("#open-storage").click();
+  await page.locator("#clear-storage-cache:enabled").waitFor();
+  assert.match(await page.locator('[data-bytes="runs"]').innerText(), /B$/);
+  await page.locator("#clear-storage-cache").click();
+  await page.locator("#storage-notice").getByText(/再次启动应用时清理剩余桌面缓存/).waitFor();
+  console.log("PASS automatic workflow draft import, native export and storage cleanup");
+
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await page.waitForFunction(

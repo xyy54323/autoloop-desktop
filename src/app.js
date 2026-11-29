@@ -30,6 +30,7 @@ import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
 import { createOverview } from "./overview.js";
 import { mountConnections } from "./connections.js";
 import { fillWorkspaceDirectory, mountWorkspaces } from "./workspaces.js";
+import { mountStoragePage } from "./storage-ui.js";
 import { mountTools } from "./tools-ui.js";
 import { approvalCommentLimit, approvalSession } from "../shared/approval-card.mjs";
 import { version } from "../package.json";
@@ -113,6 +114,7 @@ const viewNames = {
   workflows: "工作流",
   scheduler: "调度设置",
   settings: "设置",
+  storage: "存储",
   about: "关于",
   connections: "消息接入",
   workspaces: "工作区",
@@ -554,7 +556,7 @@ function renderConnection() {
 }
 
 function renderSidebar() {
-  const navView = view === "about" ? "settings" : view === "scheduler" ? "agents" : view;
+  const navView = ["about", "storage"].includes(view) ? "settings" : view === "scheduler" ? "agents" : view;
   $("#add-workflow-folder").hidden = view !== "workflows";
   const hideItems = ["overview", "settings", "connections", "tools", "workspaces"].includes(navView);
   $(".sidebar-list-region").hidden = hideItems;
@@ -1354,6 +1356,14 @@ function renderSettings() {
   $("#toolbar-actions").innerHTML = "";
   $("#document-title").textContent = viewNames[view];
   $("#status-left").textContent = "";
+  if (view === "storage") {
+    mountStoragePage({ call: (...args) => window.desk.call(...args), icon, toast, back: () => {
+      view = "settings";
+      render();
+      $("#open-storage").focus();
+    } });
+    return;
+  }
   if (view === "about") {
     const notes = releaseNotes[version];
     setPageContent(`<article class="document">
@@ -1408,10 +1418,16 @@ function renderSettings() {
         <input id="preference-background" type="checkbox" role="switch">
       </div>
     </section>
+    <button type="button" class="preference-row settings-link" id="open-storage">存储 ${icon("chevron")}</button>
     <button type="button" class="preference-row settings-link" id="open-about">关于 ${icon("chevron")}</button>
   </article>`);
   $("#open-about").onclick = () => {
     view = "about";
+    render();
+    $("#back-settings").focus();
+  };
+  $("#open-storage").onclick = () => {
+    view = "storage";
     render();
     $("#back-settings").focus();
   };
@@ -1447,7 +1463,7 @@ function render() {
   renderSidebar();
   renderConnection();
   $("#dirty-indicator").hidden = !dirty;
-  if (view === "settings" || view === "about") renderSettings();
+  if (["settings", "about", "storage"].includes(view)) renderSettings();
   if (view === "tools") {
     $("#toolbar-actions").innerHTML = "";
     $("#status-left").textContent = "";
