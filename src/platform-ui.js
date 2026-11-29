@@ -38,6 +38,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   let selectedNodes = new Set(), selectedEdges = new Set(), marquee = null;
   const editUndo = new WorkflowUndo();
   const modelLists = new Map();
+  let pendingAgentToggle = null;
   let activeRun = null, runDetail = null, loading = false, readEpoch = 0, deleting = false;
   let monitorEpoch = 0;
   let monitoring = false, autoFollow = true, awaitedNative = null, watchLoading = false, checkpointData = { checkpoints: [] }, checkpointSelected = null, checkpointError = "";
@@ -79,6 +80,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     }
   }
   const knownViews = ["agents", "workflows", "scheduler"];
+  const detectedAgents = snapshot => (snapshot?.agents || []).filter(agent => agentStatus(agent).discovered);
   const connected = () => (data?.agents || []).filter(isConnectedAgent);
   const agentOptions = current => connected().map(agent => `<option value="${e(agent.id)}" ${agent.id === current ? "selected" : ""}>${e(agent.name)}</option>`).join("");
   const stateOptions = current => (workflow?.fields || []).map(field => `<option value="${e(field.name)}" ${field.name === current ? "selected" : ""}>${e(field.name)} · ${e(FIELD_TYPES[field.type])}</option>`).join("");
@@ -347,7 +349,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         row.onkeydown = event => { if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); showWorkflowMenu(row.dataset.flowRow); } };
       });
     } else if (["agents", "scheduler"].includes(view)) {
-      $("#item-list").innerHTML = (data?.agents || []).filter(agent => agent.name.toLowerCase().includes(query)).map(agent => `<button class="list-item" data-external="${e(agent.id)}">${icon("agent")}<span class="item-title">${e(agent.name)}</span><span class="connection-dot ${isConnectedAgent(agent) ? "online" : ""}"></span></button>`).join("");
+      $("#item-list").innerHTML = detectedAgents(data).filter(agent => agent.name.toLowerCase().includes(query)).map(agent => `<button class="list-item" data-external="${e(agent.id)}">${icon("agent")}<span class="item-title">${e(agent.name)}</span><span class="connection-dot ${isConnectedAgent(agent) ? "online" : ""}"></span></button>`).join("");
       $("#item-list").querySelectorAll("[data-external]").forEach(button => button.onclick = () => { expandedAgent = button.dataset.external; if (getView() === "scheduler") navigate("agents"); else renderAgents(); });
     } else $("#item-list").innerHTML = '<div class="list-placeholder">Autoloop 触发与排队<br>调度 Agent 选择工作流<br>LangGraph 执行节点</div>';
     return true;
@@ -363,7 +365,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       if (getView() !== view) return;
       if (!runtime) runtime = await call("runtimeStatus");
       if (getView() !== view) return;
-      if (view === "agents") renderAgents();
+      if (view === "agents") renderAgents(true);
       if (view === "scheduler") renderRouter();
       if (view === "workflows") {
         if (!selectedId) { const id = Object.keys(workflowDrafts).sort((a,b) => (workflowDrafts[b].updatedAt || 0) - (workflowDrafts[a].updatedAt || 0)).find(id => data.workflows.some(item => item.id === id)); if (id) selectedId = id; }
@@ -378,11 +380,16 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   const grip = () => '<svg viewBox="0 0 12 18" aria-hidden="true"><g fill="currentColor" stroke="none"><circle cx="4" cy="5" r="1"/><circle cx="8" cy="5" r="1"/><circle cx="4" cy="9" r="1"/><circle cx="8" cy="9" r="1"/><circle cx="4" cy="13" r="1"/><circle cx="8" cy="13" r="1"/></g></svg>';
   async function saveAgentOrder(ids, focus) {
-    if (JSON.stringify(ids) === JSON.stringify(data.agents.map(agent => agent.id))) return;
+    if (JSON.stringify(ids) === JSON.stringify(detectedAgents(data).map(agent => agent.id))) return;
     try {
       await flush({ allowDraft: true });
       const fresh = await call("getPlatform");
-      data = await call("reorderAgents", { revision: fresh.revision, ids });
+      const visibleIds = new Set(detectedAgents(fresh).map(agent => agent.id));
+      if (ids.some(id => !visibleIds.has(id))) { data = fresh; return; }
+      const reordered = new Set(ids);
+      let index = 0;
+      const fullOrder = fresh.agents.map(agent => reordered.has(agent.id) ? ids[index++] : agent.id);
+      data = await call("reorderAgents", { revision: fresh.revision, ids: fullOrder });
     } finally {
       if (getView() === "agents") {
         renderAgents(); sidebar("agents");
@@ -423,7 +430,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       handle.onkeydown = event => {
         if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
         event.preventDefault();
-        const ids = data.agents.map(agent => agent.id), from = ids.indexOf(handle.dataset.dragAgent), to = from + (event.key === "ArrowUp" ? -1 : 1);
+        const ids = detectedAgents(data).map(agent => agent.id), from = ids.indexOf(handle.dataset.dragAgent), to = from + (event.key === "ArrowUp" ? -1 : 1);
         if (to < 0 || to >= ids.length) return;
         [ids[from], ids[to]] = [ids[to], ids[from]];
         act(() => saveAgentOrder(ids, handle.dataset.dragAgent));
@@ -441,50 +448,94 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     return '<option value="">沿用默认模型</option>' + list.map(model => `<option value="${e(model.id)}" ${model.id === value ? "selected" : ""}>${e(model.label)}</option>`).join("")
       + (value && !list.some(model => model.id === value) ? `<option value="${e(value)}" selected>${e(value)}（已保存）</option>` : "");
   }
-  function updateModelSelect(id) {
-    const select = $("#external-model"); if (getView() !== "agents" || select?.dataset.modelAgent !== id) return;
+  function modelCountText(id) {
+    const list = modelLists.get(id);
+    if (!list || (list.loading && !list.models)) return "正在读取模型…";
+    const count = list.models?.length || 0;
+    if (list.error) return count ? `已读取 ${count} 个本机模型（部分）` : "暂未读取到模型";
+    return `${count} 个本机模型`;
+  }
+  function updateModelUI(id) {
+    if (getView() !== "agents") return;
+    const summary = $(`[data-agent-model-count="${CSS.escape(id)}"]`);
+    if (summary) summary.textContent = modelCountText(id);
+    const select = $("#external-model"); if (select?.dataset.modelAgent !== id) return;
     const list = modelLists.get(id), value = select.value;
     select.innerHTML = modelOptions(id, value); select.disabled = Boolean(list?.loading);
     const help = $("#external-model-help");
-    help.textContent = list?.loading ? "正在读取模型…" : list?.models?.length ? "" : list?.error || "未读取到本机模型";
+    help.textContent = list?.loading ? "正在读取模型…" : list?.error || (list?.models?.length ? "" : "未读取到本机模型");
     help.hidden = !help.textContent;
   }
-  async function loadAgentModels(id) {
+  async function loadAgentModels(id, refresh) {
     const previous = modelLists.get(id);
-    if (previous?.loading) return;
-    const list = { ...previous, loading: true }; modelLists.set(id, list); updateModelSelect(id);
+    if (previous && (!refresh || previous.loading)) return;
+    const list = { ...previous, loading: true }; modelLists.set(id, list); updateModelUI(id);
     try { Object.assign(list, await call("agentModels", { id })); }
-    catch { list.error = "模型列表读取失败"; }
-    finally { list.loading = false; updateModelSelect(id); }
+    catch { Object.assign(list, { models: [], error: "模型列表读取失败" }); }
+    finally { list.loading = false; updateModelUI(id); }
   }
-  function renderAgents() {
+  async function toggleAgent(button) {
+    if (pendingAgentToggle) return;
+    const id = button.dataset.connectAgent;
+    const enabled = !data.agents.find(agent => agent.id === id).enabled;
+    const restoreFocus = document.activeElement === button;
+    const page = $(".external-list");
+    pendingAgentToggle = id;
+    button.setAttribute("aria-busy", "true");
+    page.querySelectorAll("[data-connect-agent]").forEach(toggle => { toggle.disabled = true; });
+    try {
+      await flush();
+      const fresh = await call("getPlatform");
+      const agent = settingsFor("external", id)?.input || fresh.agents.find(agent => agent.id === id);
+      data = await call("saveExternal", { revision: fresh.revision, ...agent, access: undefined, enabled, model: agent.model || "" });
+      delete settingsDrafts[`external:${id}`]; storeSettings();
+    } finally {
+      pendingAgentToggle = null;
+      if (getView() === "agents" && !loading) {
+        renderAgents(); sidebar("agents");
+        if (restoreFocus) $(`[data-connect-agent="${CSS.escape(id)}"]`)?.focus();
+      }
+    }
+    await nativeRefresh();
+  }
+  function renderAgents(refreshModels = false) {
     $("#content").classList.remove("platform-view");
     $("#document-title").textContent = "本机 Agent 接入";
     $("#toolbar-actions").innerHTML = saveControls();
-    setPageContent(`<article class="document platform-document"><div class="eyebrow">INTEGRATIONS</div><h1>Agent</h1>${agentTabs("agents")}<div class="external-list">${data.agents.map(agent => {
+    const agents = detectedAgents(data);
+    const expandedEntry = agents.find(agent => agent.id === expandedAgent);
+    if (!expandedEntry) expandedAgent = null;
+    setPageContent(`<article class="document platform-document"><div class="eyebrow">INTEGRATIONS</div><h1>Agent</h1>${agentTabs("agents")}<div class="external-list">${agents.map(agent => {
       const expanded = expandedAgent === agent.id;
       const draft = settingsFor("external", agent.id)?.input || agent;
       const state = agentStatus(agent);
-      return `<section class="external-item ${expanded ? "expanded" : ""}" data-agent-id="${e(agent.id)}"><div class="external-row"><button class="agent-drag-handle" data-drag-agent="${e(agent.id)}" aria-label="拖动排序 ${e(agent.name)}" title="拖动排序 · 上下方向键调整">${grip()}</button><button class="external-expand" data-expand-agent="${e(agent.id)}" aria-expanded="${expanded}"><span class="external-mark ${e(agent.id)}">${e(agent.abbreviation)}</span><span class="external-copy"><span class="external-name">${e(agent.name)} <span class="external-version">${e(agent.version || "")}${agent.sourceLabel ? ` · ${e(agent.sourceLabel)}` : ""}</span></span></span>${icon("chevron")}</button><button class="connection-toggle ${state.connected ? "enabled" : ""}" data-connect-agent="${e(agent.id)}" ${state.callable || agent.enabled ? "" : "disabled"}>${state.connected ? "已接入" : agent.enabled ? "取消接入" : "接入"}</button></div>${expanded ? `<div class="external-settings" data-agent-settings="${e(agent.id)}"><p class="agent-readiness">${e(agent.error || agentStatusText(agent))}</p>${(agent.evidence || []).length ? `<details class="agent-evidence"><summary>发现依据</summary>${agent.evidence.map(item => `<div><span>${e(item.label)}</span><code>${e(item.path)}</code></div>`).join("")}</details>` : ""}<div class="form-field"><label>CLI 启动文件</label><div class="input-action"><input id="external-program" value="${e(draft.program || "")}" placeholder="选择本机 CLI 文件"><button class="button" id="external-browse">浏览</button></div></div><div class="form-field"><label for="external-timeout">单次执行上限（分钟）</label><input id="external-timeout" type="number" min="1" max="180" value="${e(draft.timeout)}"></div><div class="form-field"><label for="external-model">模型</label><select id="external-model" data-model-agent="${e(agent.id)}">${modelOptions(agent.id, draft.model)}</select><div class="help" id="external-model-help" hidden></div></div></div>` : ""}</section>`;
-    }).join("")}</div></article>`);
+      const connection = state.connected ? "已接入" : agent.enabled ? "未接入（启动入口不可用）" : "未接入";
+      return `<section class="external-item ${expanded ? "expanded" : ""}" data-agent-id="${e(agent.id)}">
+        <div class="external-row">
+          <button class="agent-drag-handle" data-drag-agent="${e(agent.id)}" aria-label="拖动排序 ${e(agent.name)}" title="拖动排序 · 上下方向键调整">${grip()}</button>
+          <button class="external-expand" data-expand-agent="${e(agent.id)}" aria-expanded="${expanded}">
+            <span class="external-mark ${e(agent.id)}">${e(agent.abbreviation)}</span>
+            <span class="external-copy">
+              <span class="external-name">${e(agent.name)} <span class="external-version">${e(agent.version || "")}${agent.sourceLabel ? ` · ${e(agent.sourceLabel)}` : ""}</span></span>
+              <span class="external-status"><span class="connection-dot ${state.connected ? "online" : ""}" aria-hidden="true"></span>${connection} · <span data-agent-model-count="${e(agent.id)}">${modelCountText(agent.id)}</span></span>
+            </span>${icon("chevron")}
+          </button>
+          <button type="button" class="connection-switch" role="switch" aria-label="启用 ${e(agent.name)} 接入" aria-checked="${Boolean(agent.enabled)}" title="${e(agent.enabled ? "取消接入" : state.callable ? "接入" : agent.error || "启动入口不可用")}" data-connect-agent="${e(agent.id)}" ${pendingAgentToggle === agent.id ? 'aria-busy="true"' : ""} ${pendingAgentToggle || (!state.callable && !agent.enabled) ? "disabled" : ""}><span aria-hidden="true"></span></button>
+        </div>${expanded ? `<div class="external-settings" data-agent-settings="${e(agent.id)}"><p class="agent-readiness">${e(agent.error || agentStatusText(agent))}</p>${(agent.evidence || []).length ? `<details class="agent-evidence"><summary>发现依据</summary>${agent.evidence.map(item => `<div><span>${e(item.label)}</span><code>${e(item.path)}</code></div>`).join("")}</details>` : ""}<div class="form-field"><label>CLI 启动文件</label><div class="input-action"><input id="external-program" value="${e(draft.program || "")}" placeholder="选择本机 CLI 文件"><button class="button" id="external-browse">浏览</button></div></div><div class="form-field"><label for="external-timeout">单次执行上限（分钟）</label><input id="external-timeout" type="number" min="1" max="180" value="${e(draft.timeout)}"></div><div class="form-field"><label for="external-model">模型</label><select id="external-model" data-model-agent="${e(agent.id)}">${modelOptions(agent.id, draft.model)}</select><div class="help" id="external-model-help" hidden></div></div></div>` : ""}</section>`;
+    }).join("") || '<p class="platform-loading">暂未检测到本机 Agent</p>'}</div></article>`);
     bindAgentTabs(); bindManualSave();
     $("#content").querySelectorAll("[data-expand-agent]").forEach(button => button.onclick = () => act(async () => { await flush(); expandedAgent = expandedAgent === button.dataset.expandAgent ? null : button.dataset.expandAgent; renderAgents(); }));
-    $("#content").querySelectorAll("[data-connect-agent]").forEach(button => button.onclick = () => act(async () => {
-      await flush(); const id = button.dataset.connectAgent;
-      const agent = settingsFor("external", id)?.input || data.agents.find(agent => agent.id === id);
-      const fresh = await call("getPlatform");
-      data = await call("saveExternal", { revision: fresh.revision, ...agent, access: undefined, enabled: !agent.enabled, model: agent.model || "" });
-      delete settingsDrafts[`external:${id}`]; storeSettings(); renderAgents(); sidebar("agents"); await nativeRefresh();
-    }));
+    $("#content").querySelectorAll("[data-connect-agent]").forEach(button => button.onclick = () => act(() => toggleAgent(button)));
     bindAgentSorting();
     if (settingsFor("external", expandedAgent)) status("草稿已保留，未生效");
-    if (expandedAgent) {
-      const agent = data.agents.find(agent => agent.id === expandedAgent);
+    if (expandedEntry) {
+      const agent = expandedEntry;
       const capture = () => settingsChanged("external", { id: agent.id, enabled: agent.enabled, program: $("#external-program").value, timeout: $("#external-timeout").value, model: $("#external-model").value });
       $("#content").querySelectorAll(".external-settings input, .external-settings select").forEach(input => input.oninput = capture);
       $("#external-browse").onclick = () => act(async () => { const program = await call("pickAgent"); if (program) { $("#external-program").value = program; capture(); } });
-      loadAgentModels(expandedAgent);
+      updateModelUI(expandedAgent);
     }
+    agents.forEach(agent => loadAgentModels(agent.id, refreshModels));
   }
   function renderRouter() {
     $("#content").classList.remove("platform-view");
@@ -1738,8 +1789,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   async function poll() {
     if (getView() === "agents" && !loading) {
-      if ($(".external-settings")?.contains(document.activeElement)) return;
-      try { const next = await call("getPlatform"); if (getView() !== "agents") return; if (JSON.stringify(next.agents) !== JSON.stringify(data?.agents)) { data = next; renderAgents(); sidebar("agents"); } } catch {}
+      if (pendingAgentToggle || $(".external-settings")?.contains(document.activeElement)) return;
+      try {
+        const next = await call("getPlatform");
+        if (getView() !== "agents" || pendingAgentToggle || loading) return;
+        if (JSON.stringify(next.agents) !== JSON.stringify(data?.agents)) { data = next; renderAgents(true); sidebar("agents"); }
+      } catch {}
       return;
     }
     if (loading || deleting || getView() !== "workflows" || !selectedId) return;

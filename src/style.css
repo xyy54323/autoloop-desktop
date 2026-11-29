@@ -37,8 +37,8 @@
 .external-version { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 6px; }
 .external-status { font-size: 13px; line-height: 1.4; color: #566270; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .external-status .connection-dot { display: inline-block; margin-right: 8px; }
-.connection-toggle { flex-shrink: 0; border: 1px solid #cdd4db; border-radius: 6px; padding: 5px 14px; font-size: 14px; }
-.connection-toggle.enabled { color: #326044; background: #edf4ef; border-color: #d0e2d5; }
+.external-row [data-connect-agent] { margin-inline: 4px; }
+.external-row [data-connect-agent]:disabled:not([aria-busy]) { cursor: default; }
 .external-settings { border-top: 1px solid #e9ecef; padding: 16px 18px 0 38px; background: #fafbfc; }
 .input-action { display: flex; gap: 8px; align-items: stretch; }
 .input-action > input { min-width: 0; flex: 1; }
