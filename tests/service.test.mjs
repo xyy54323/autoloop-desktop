@@ -93,11 +93,10 @@ test("workspace management lists the existing Feishu registrations and resolves 
   assert.deepEqual(catalog.workspaces.map(({ id, feishu, references }) => [id, feishu, references.map(ref => ref.name)]), [
     [feishuId, true, ["本机工作流"]],
   ]);
-  assert.deepEqual(catalog.candidates.map(item => item.references.map(ref => ref.name)), [["本机任务", "本机工作流"]]);
   await assert.rejects(service.saveLocalWorkspace({ name: "重复", cwd: feishu, revision: catalog.revision }), /已登记/);
   const registered = await service.saveLocalWorkspace({ name: "本机项目", cwd: local, revision: catalog.revision });
   const entry = registered.workspaces.find(item => !item.feishu);
-  assert.equal(registered.candidates.length, 0);
+  assert.deepEqual(entry.references.map(ref => ref.name), ["本机任务", "本机工作流"]);
   assert.equal(await service.workspaceFolder(entry), local);
   await assert.rejects(service.removeLocalWorkspace({ id: entry.id, revision: catalog.revision }), /设置已更新/);
   const renamed = await service.saveLocalWorkspace({ ...entry, name: "新名称", revision: registered.revision });
@@ -105,7 +104,6 @@ test("workspace management lists the existing Feishu registrations and resolves 
   await writeFile(path.join(local, "project.txt"), "existing project file");
   const removed = await service.removeLocalWorkspace({ id: entry.id, revision: renamed.revision });
   assert.equal(removed.workspaces.length, 1);
-  assert.equal(removed.candidates[0].cwd, local);
   assert.equal(await readFile(path.join(local, "project.txt"), "utf8"), "existing project file");
   assert.equal(await readFile(rulesPath, "utf8"), source);
 });

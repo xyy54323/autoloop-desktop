@@ -51,12 +51,11 @@ export function mountWorkspaces({ call, escape, toast }) {
       <div class="confirm-actions"><button type="button" class="button" id="workspace-cancel">取消</button><button class="button primary" type="submit">保存</button></div>
     </form>
     <div class="workspace-rows" id="workspace-rows"></div>
-    <section id="workspace-candidates" hidden><h2>可登记目录</h2><div class="workspace-rows"></div></section>
   </article>`);
   const page = document.querySelector(".workspace-catalog");
   const get = selector => page.querySelector(selector);
   const form = get("#workspace-editor"), name = get("#workspace-name"), directory = get("#workspace-directory");
-  const rows = get("#workspace-rows"), candidates = get("#workspace-candidates");
+  const rows = get("#workspace-rows");
   let data, editing, busy = false, read = 0;
 
   const details = entry => `<p class="workspace-directory">${escape(entry.cwd)}</p>
@@ -73,10 +72,6 @@ export function mountWorkspaces({ call, escape, toast }) {
         <button type="button" class="button subtle" data-workspace-action="edit" data-workspace-index="${index}">编辑</button>
         <button type="button" class="button subtle" data-workspace-action="remove" data-workspace-index="${index}">移除登记</button>
       </div></div>`).join("") || '<p class="small-note">还没有登记的工作区。</p>';
-    candidates.hidden = data.candidates.length === 0;
-    candidates.querySelector(".workspace-rows").innerHTML = data.candidates.map((entry, index) => `<div class="workspace-row">
-      <div class="workspace-row-details">${details(entry)}</div><button type="button" class="button" data-workspace-candidate="${index}">登记</button>
-    </div>`).join("");
   }
   async function refresh() {
     if (busy || !page.isConnected) return;
@@ -88,11 +83,11 @@ export function mountWorkspaces({ call, escape, toast }) {
       if (!data && page.isConnected) get("#workspace-count").textContent = error.message;
     }
   }
-  function edit(entry, cwd = "") {
+  function edit(entry) {
     editing = entry;
     get("#workspace-editor-title").textContent = entry ? "编辑工作区" : "新增工作区";
-    name.value = entry?.name || cwd.split(/[\\/]/).filter(Boolean).at(-1) || "";
-    directory.value = entry?.cwd || cwd;
+    name.value = entry?.name || "";
+    directory.value = entry?.cwd || "";
     form.hidden = false;
     name.focus();
     name.select();
@@ -150,10 +145,6 @@ export function mountWorkspaces({ call, escape, toast }) {
       if (editing?.id === target.id) form.hidden = true;
       toast("已移除工作区登记");
     });
-  };
-  candidates.onclick = event => {
-    const button = event.target.closest("[data-workspace-candidate]");
-    if (button && !busy) edit(null, data.candidates[Number(button.dataset.workspaceCandidate)].cwd);
   };
   return refresh;
 }

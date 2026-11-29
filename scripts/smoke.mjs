@@ -2700,9 +2700,10 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
 
   await page.locator('[data-view="workspaces"]').click();
   await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "0 个已登记工作区");
-  const candidate = page.locator("#workspace-candidates .workspace-row").filter({ hasText: "每日笔记整理" });
-  await candidate.getByRole("button", { name: "登记", exact: true }).click();
+  assert.equal(await page.getByText("可登记目录", { exact: true }).count(), 0);
+  await page.locator("#workspace-add").click();
   await page.locator("#workspace-name").fill("本机项目");
+  await page.locator("#workspace-directory").fill(home);
   await page.locator("#workspace-editor button[type=submit]").click();
   await page.waitForFunction(() => document.querySelector("#workspace-count")?.textContent === "1 个已登记工作区");
   const workspace = page.locator("#workspace-rows .workspace-row").filter({ hasText: "本机项目" });
@@ -2720,13 +2721,13 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await page.locator("#run-workflow").click();
   await page.locator('[data-workspace-input="flow-run-cwd"]').click();
   await page.locator("dialog").getByRole("button", { name: "选择", exact: true }).click();
-  assert.equal(await page.locator("#flow-run-cwd").inputValue(), home);
+  await page.waitForFunction(cwd => document.querySelector("#flow-run-cwd")?.value === cwd, home);
   await page.locator("#close-flow-drawer").click();
   await page.locator('[data-view="tasks"]').click();
   await page.locator('[data-edit-task="每日笔记整理"]').click();
   await page.locator("#task-workspace-picker").click();
   await page.locator("dialog").getByRole("button", { name: "选择", exact: true }).click();
-  assert.equal(await page.locator("#task-cwd").inputValue(), home);
+  await page.waitForFunction(cwd => document.querySelector("#task-cwd")?.value === cwd, home);
   await page.locator('[data-view="workspaces"]').click();
   await workspace.getByRole("button", { name: "移除登记" }).click();
   assert.match(await page.locator("#app-confirm-message").innerText(), /每日笔记整理/);

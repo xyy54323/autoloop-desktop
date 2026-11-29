@@ -27,13 +27,11 @@ export async function listWorkspaces(desk) {
       return [{ id, name, cwd, feishu: true }];
     }),
   ];
-  const directories = new Map();
+  const directories = new Map(registered.map(item => [directoryKey(item.cwd), []]));
   function add(cwd, reference) {
     if (typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
-    const key = directoryKey(cwd);
-    if (!directories.has(key)) directories.set(key, { cwd, references: [] });
-    const references = directories.get(key).references;
-    if (!references.some(item => item.kind === reference.kind && item.id === reference.id))
+    const references = directories.get(directoryKey(cwd));
+    if (references && !references.some(item => item.kind === reference.kind && item.id === reference.id))
       references.push(reference);
   }
   for (const rule of rules.rules) {
@@ -45,11 +43,9 @@ export async function listWorkspaces(desk) {
     add(published?.cwd, reference);
     add(draft?.cwd, reference);
   }
-  const keys = new Set(registered.map(item => directoryKey(item.cwd)));
   return {
     revision: platform.revision,
-    workspaces: registered.map(item => ({ ...item, references: directories.get(directoryKey(item.cwd))?.references || [] })),
-    candidates: [...directories].filter(([key]) => !keys.has(key)).map(([, item]) => item),
+    workspaces: registered.map(item => ({ ...item, references: directories.get(directoryKey(item.cwd)) })),
   };
 }
 

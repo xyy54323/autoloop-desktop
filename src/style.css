@@ -1408,7 +1408,6 @@ main {
 .app-confirm .form-field:has(#organize-value) { margin: 14px 0; }
 .workspace-catalog .section-header { align-items: flex-start; }
 .workspace-catalog h2 { margin: 0 0 14px; font-size: 17px; }
-.workspace-catalog > section { margin-top: 24px; }
 .workspace-rows { border-top: 1px solid var(--line); }
 .workspace-row {
   display: flex;
