@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, stat, symlink } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,8 +10,12 @@ import { historyKey } from "../shared/history.mjs";
 const createdAt = "2026-11-16T03:00:00.000Z";
 const run = (id, state = "done", extra = {}) => ({ id, state, createdAt, rule: `task-${id}`, ...extra });
 async function fixture(t, runs = []) {
-  const home = await mkdtemp(path.join(tmpdir(), "autoloop-history-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const fixtureRoot = await mkdtemp(path.join(tmpdir(), "autoloop-history-"));
+  t.after(() => rm(fixtureRoot, { recursive: true, force: true }));
+  const data = path.join(fixtureRoot, "data");
+  const home = path.join(fixtureRoot, "data-alias");
+  await mkdir(data);
+  await symlink(data, home, process.platform === "win32" ? "junction" : "dir");
   await mkdir(path.join(home, "desk"));
   await writeFile(path.join(home, "config.json"), JSON.stringify({ url: "http://127.0.0.1:3350", owner: "fixture-only" }));
   await writeFile(path.join(home, "rules.json"), JSON.stringify({ rules: [], agents: {}, timezone: "Asia/Shanghai" }));
@@ -155,6 +159,21 @@ test("a changed cleanup preview and a pending checkpoint reference preserve the 
   assert.equal((await f.service.clearHistory()).cleanup.removedFolders, 0);
   assert(await stat(path.join(folder, "checkpoints.sqlite")));
   assert.equal((await f.service.getPlatform()).runs.length, 1);
+});
+
+test("a junction under the runs directory cannot expose its target to cleanup", async t => {
+  const f = await fixture(t, [run(1)]);
+  const output = path.join(f.home, "project");
+  await mkdir(output);
+  const marker = path.join(output, "run.json");
+  await writeFile(marker, JSON.stringify({ status: "done", createdAt, autoloopRun: 1 }));
+  const managed = path.join(f.home, "desk/runs");
+  await mkdir(managed);
+  await symlink(output, path.join(managed, "run-link"), process.platform === "win32" ? "junction" : "dir");
+  const result = await f.service.clearHistory();
+  assert.equal(result.cleanup.removedFolders, 0);
+  assert(await stat(marker));
+  assert.equal((await f.service.snapshot()).state.runs.length, 1);
 });
 
 test("clear preserves queued, running, unknown, pending questions and waiting workflows, including after they finish", async t => {

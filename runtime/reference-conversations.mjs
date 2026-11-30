@@ -38,7 +38,6 @@ const comparable = value => {
   // without Win32's extended-length prefix.
   return result.toLowerCase().replace(/^\\\\\?\\unc\\/, "\\\\").replace(/^\\\\\?\\(?=[a-z]:\\)/, "");
 };
-const sameDirectory = (value, cwd) => comparable(value) === cwd;
 const tidyTitle = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 100) : "";
 const asDate = value => {
   const time = typeof value === "number" ? (value < 1e11 ? value * 1000 : value) : Date.parse(value);
@@ -57,7 +56,19 @@ async function workspace(cwd) {
     throw new Error("请先选择工作目录。");
   const resolved = await realpath(cwd).catch(() => "");
   if (!resolved || !(await stat(resolved).catch(() => null))?.isDirectory()) throw new Error("工作目录不存在。");
-  return comparable(resolved);
+  const canonical = comparable(resolved);
+  const paths = [...new Set([canonical, comparable(cwd)])];
+  const comparisons = new Map();
+  return {
+    canonical,
+    paths,
+    matches(value) {
+      const key = comparable(value);
+      if (!key || paths.includes(key)) return Boolean(key);
+      if (!comparisons.has(key)) comparisons.set(key, realpath(value).then(dir => comparable(dir) === canonical, () => false));
+      return comparisons.get(key);
+    },
+  };
 }
 
 async function directory(file) {
@@ -143,9 +154,9 @@ export async function codexServer(launch, cwd, env, operation, timeout = 15000) 
 }
 
 const codexEntry = thread => entry("codex", thread.id, tidyTitle(thread.name) || tidyTitle(thread.title) || thread.preview, thread.updatedAt);
-const isCodexConversation = (thread, cwd) => sessionId.test(thread?.id || "") &&
-  sameDirectory(thread.cwd, cwd) && !thread.ephemeral && !thread.parentThreadId &&
-  !(thread.source && typeof thread.source === "object" && thread.source.subAgent);
+const isCodexConversation = async (thread, cwd) => sessionId.test(thread?.id || "") &&
+  !thread.ephemeral && !thread.parentThreadId &&
+  !(thread.source && typeof thread.source === "object" && thread.source.subAgent) && await cwd.matches(thread.cwd);
 // Older releases didn't mark their background sessions separately. The
 // adapter's first sentence identifies those records even in a shortened preview.
 const autoloopIntro = "本轮通过后台 codex exec 运行，不要假定桌面应用的浏览器连接已带到本轮。";
@@ -158,11 +169,12 @@ async function listCodex(call, cwd) {
   const cursors = new Set();
   do {
     const page = await call("thread/list", {
-      cwd, limit: 100, sortKey: "updated_at", modelProviders: [], cursor,
+      cwd: cwd.paths.length === 1 ? cwd.canonical : cwd.paths, limit: 100, sortKey: "updated_at", modelProviders: [], cursor,
       sourceKinds: ["cli", "vscode", "exec", "appServer"],
     });
-    entries.push(...(page?.data || []).filter(thread =>
-      isCodexConversation(thread, cwd) && !isAutoloopCodexRun(thread)).map(codexEntry));
+    const threads = await Promise.all((page?.data || []).map(async thread =>
+      await isCodexConversation(thread, cwd) && !isAutoloopCodexRun(thread) ? codexEntry(thread) : null));
+    entries.push(...threads.filter(Boolean));
     cursor = page?.nextCursor;
     if (cursors.has(cursor)) break;
     cursors.add(cursor);
@@ -172,7 +184,7 @@ async function listCodex(call, cwd) {
 
 async function readCodex(call, cwd, id) {
   const { thread } = await call("thread/read", { threadId: id, includeTurns: false });
-  if (!isCodexConversation(thread, cwd) || thread.id !== id) return null;
+  if (!await isCodexConversation(thread, cwd) || thread.id !== id) return null;
   let turns, truncated = false;
   try {
     const page = await call("thread/turns/list", { threadId: id, limit: 12, sortDirection: "desc", itemsView: "full" });
@@ -194,10 +206,10 @@ async function readCodex(call, cwd, id) {
 async function claudeFiles(projects, cwd, id) {
   // Claude stores transcripts under the encoded project name. The transcript's
   // own cwd is checked as well, since different paths can encode to the same name.
-  const slug = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+  const slugs = cwd.paths.map(value => value.replace(/[^a-zA-Z0-9]/g, "-").toLowerCase());
   const folders = (await directory(projects)).filter(folder => folder.isDirectory() &&
-    (folder.name.toLowerCase() === slug.toLowerCase() ||
-      (folder.name.length >= 180 && slug.toLowerCase().startsWith(folder.name.slice(0, 180).toLowerCase()))));
+    slugs.some(slug => folder.name.toLowerCase() === slug ||
+      (folder.name.length >= 180 && slug.startsWith(folder.name.slice(0, 180).toLowerCase()))));
   return (await Promise.all(folders.map(async folder => {
     const location = path.join(projects, folder.name);
     return (await directory(location))
@@ -219,7 +231,7 @@ async function claudeConversation(file, cwd, withMessages) {
     if (row?.sessionId !== id || row.isSidechain) continue;
     if (row.type === "custom-title") title = row.customTitle;
     if (row.type !== "user" && row.type !== "assistant") continue;
-    if (row.cwd && !sameDirectory(row.cwd, cwd)) continue;
+    if (row.cwd && !await cwd.matches(row.cwd)) continue;
     if (row.isCompactSummary || row.isVisibleInTranscriptOnly || row.isMeta || row.toolUseResult) continue;
     const text = partsText(row.message?.content);
     if (!text.trim() || text.startsWith("<local-command-")) continue;
@@ -246,14 +258,15 @@ async function dshIndex(home, cwd) {
     throw error;
   });
   const index = bytes ? json(bytes.toString("utf8")) : null;
-  const workspaces = Object.values(index?.tables?.workspaces || {}).filter(item => sameDirectory(item?.path, cwd));
+  const workspaces = (await Promise.all(Object.values(index?.tables?.workspaces || {}).map(async item =>
+    await cwd.matches(item?.path) ? item : null))).filter(Boolean);
   const ids = workspaces.flatMap(item => Array.isArray(item.sessionIds) ? item.sessionIds : []);
   // Headless sessions can exist in the workspace's log directory before the
   // desktop index registers them. Their metadata still has to match the cwd.
-  const folderName = "--" + cwd.replace(/[^a-zA-Z0-9_.-]+/g, "-") + "--";
+  const folderNames = new Set(cwd.paths.map(value => "--" + value.replace(/[^a-zA-Z0-9_.-]+/g, "-").toLowerCase() + "--"));
   const sessions = path.join(home, "sessions");
   for (const folder of await directory(sessions)) {
-    if (!folder.isDirectory() || folder.name.toLowerCase() !== folderName.toLowerCase()) continue;
+    if (!folder.isDirectory() || !folderNames.has(folder.name.toLowerCase())) continue;
     for (const file of await directory(path.join(sessions, folder.name)))
       if (file.isDirectory() && file.name.startsWith("session-")) ids.push(file.name);
   }
@@ -267,7 +280,7 @@ async function dshMetadata(home, id, cwd) {
     throw error;
   });
   const record = bytes && json(bytes.toString("utf8"))?.record;
-  if (!sameDirectory(record?.identity?.cwd, cwd) || record.rows?.sessionListMetadata?.val?.blank) return null;
+  if (!await cwd.matches(record?.identity?.cwd) || record.rows?.sessionListMetadata?.val?.blank) return null;
   return entry("dsh", id, record.rows?.title?.val || record.rows?.titleInput?.val?.first,
     record.rows?.sessionListMetadata?.val?.lastPromptAt || record.identity?.createdAt);
 }
@@ -294,7 +307,7 @@ async function readDsh(home, cwd, id) {
     const bytes = await readBounded(path.join(location, transcript.name));
     const source = (await decompress(bytes, { maxOutputLength: maxFile })).toString("utf8").split("\n");
     const header = json(source[0]);
-    if (header?.type !== "session" || header.id !== id || !sameDirectory(header.cwd, cwd)) continue;
+    if (header?.type !== "session" || header.id !== id || !await cwd.matches(header.cwd)) continue;
     const recent = recentMessages();
     for (const line of source.slice(1)) {
       const row = json(line);
@@ -310,7 +323,7 @@ export async function listReferenceConversations(cwd, { agents = [], env = proce
   const resolved = await workspace(cwd);
   const codex = agents.find(agent => agent.id === "codex" && agent.launch)?.launch;
   const results = await Promise.allSettled([
-    codex ? codexServer(codex, resolved, env, call => listCodex(call, resolved)) : [],
+    codex ? codexServer(codex, resolved.canonical, env, call => listCodex(call, resolved)) : [],
     listClaude(root("claude", env, home), resolved),
     listDsh(root("dsh", env, home), resolved),
   ]);
@@ -331,7 +344,7 @@ export async function readReferenceConversation(reference, cwd, { agents = [], e
   let record;
   if (source === "codex") {
     const launch = agents.find(agent => agent.id === "codex" && agent.launch)?.launch;
-    record = await codexServer(launch, resolved, env, call => readCodex(call, resolved, id));
+    record = await codexServer(launch, resolved.canonical, env, call => readCodex(call, resolved, id));
   } else if (source === "claude") {
     for (const file of await claudeFiles(path.join(location, "projects"), resolved, id)) {
       record = await claudeConversation(file, resolved, true);

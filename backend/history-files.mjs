@@ -82,12 +82,12 @@ async function workflowSessions(dir, sessions) {
   add(sessions, router?.session);
 }
 
-async function retainSessions(desk, rules, protectedIds) {
+async function retainSessions(home, rules, protectedIds) {
   for (const rule of rules.rules) {
     const reference = ruleConversation(rule, rules.agents);
     if (reference.startsWith("codex:")) add(protectedIds, reference.slice(6));
   }
-  const dir = path.join(desk.home, "desk", "agent-sessions");
+  const dir = path.join(home, "desk", "agent-sessions");
   const file = path.join(dir, "sessions.sqlite");
   if (!await plainDirectory(dir) || !(await info(file))?.isFile()) return;
   const db = new DatabaseSync(file, { readOnly: true, timeout: 2000 });
@@ -100,8 +100,11 @@ async function retainSessions(desk, rules, protectedIds) {
 export async function historyFiles(desk, { state, platform, selected }) {
   if (!selected.workflow.size && !selected.native.size)
     return { files: [], codex: { sessions: [] }, blocked: new Set() };
+  // A Windows install data path may use an 8.3 alias or a junction. Resolve
+  // the trusted root once. Each managed child must still resolve to itself.
+  const home = await realpath(desk.home);
   const activeSources = new Set();
-  const pendingDir = path.join(desk.home, "desk", "task-followups");
+  const pendingDir = path.join(home, "desk", "task-followups");
   if (await plainDirectory(pendingDir)) {
     for (const entry of await entries(pendingDir)) {
       if (!entry.isFile() || !/^[0-9a-f]{40}\.json$/i.test(entry.name)) continue;
@@ -120,9 +123,9 @@ export async function historyFiles(desk, { state, platform, selected }) {
   ].filter(dir => typeof dir === "string" && path.isAbsolute(dir));
   const protectedDirs = new Set(await Promise.all(workspaces.map(async dir => await realpath(dir).catch(() => path.resolve(dir)))));
   const protectedIds = new Set(), files = [], blocked = new Set();
-  const flowDir = path.join(desk.home, "desk", "runs");
-  const workerDir = path.join(desk.home, "worker", "runs");
-  await retainSessions(desk, rules, protectedIds);
+  const flowDir = path.join(home, "desk", "runs");
+  const workerDir = path.join(home, "worker", "runs");
+  await retainSessions(home, rules, protectedIds);
   const knownFlows = new Map(platform.runs.map(run => [run.id, run]));
   const scans = [];
   let completeSessionScan = true;

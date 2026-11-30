@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
@@ -18,6 +18,7 @@ async function fixtures(t) {
   const home = await mkdtemp(path.join(tmpdir(), "autoloop-reference-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const cwd = path.join(home, "workspace");
+  const canonical = path.join(home, "project-data");
   const other = path.join(home, "other");
   const claude = path.join(home, "claude");
   const dsh = path.join(home, "dsh");
@@ -26,7 +27,8 @@ async function fixtures(t) {
   const folder = "--" + cwd.replace(/[^a-zA-Z0-9_.-]+/g, "-") + "--";
   const headless = path.join(dsh, "sessions", folder, "session-dsh-headless");
   const metadata = path.join(dsh, "storages", "session_projcache", "sessions");
-  await Promise.all([cwd, other, projects, session, headless, metadata].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([canonical, other, projects, session, headless, metadata].map(dir => mkdir(dir, { recursive: true })));
+  await symlink(canonical, cwd, process.platform === "win32" ? "junction" : "dir");
   const user = (sessionId, text, workdir = cwd) =>
     ({ sessionId, type: "user", cwd: workdir, message: { content: text } });
   const claudeText = jsonl([
