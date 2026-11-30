@@ -197,7 +197,7 @@ export class DeskService {
         .map(([id, source]) => ({ id, name: id === "local" ? "本机测试" : source.name || id })),
       testEventSource: localConfig.source?.key ? localConfig.source.name : null,
       state: visible.state,
-      history,
+      history: visible.history,
       connectionError,
       platform: visible.platform,
     };
@@ -636,6 +636,7 @@ export class DeskService {
   }
   deleteHistory(input) { return this.history.mutate(input); }
   clearHistory(input = {}) { return this.history.mutate(input, true); }
+  historyCleanupPreview(input) { return this.history.preview(input); }
   scanAgents() { return this.platform.scan(); }
   async referenceConversations(input) {
     const { agents } = await this.platform.read();

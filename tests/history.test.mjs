@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, stat } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DeskService } from "../backend/service.mjs";
@@ -34,24 +35,126 @@ async function fixture(t, runs = []) {
   return { home, state, service, options, calls, flow };
 }
 
-test("deleting history persists across service restart, synchronizes linked flow, and preserves logs and usage", async t => {
+test("deleting history removes linked run files while preserving usage and the rule", async t => {
   const f = await fixture(t, [run(1), run(2)]);
   const folder = await f.flow("linked", 1);
-  const log = await readFile(path.join(folder, "run.json"), "utf8");
+  const worker = path.join(f.home, "worker/runs/1-1");
+  await mkdir(worker, { recursive: true });
+  await writeFile(path.join(worker, "stdout-0.log"), "a log");
+  await writeFile(path.join(folder, "checkpoints.sqlite"), "a checkpoint");
   const beforeRules = await readFile(path.join(f.home, "rules.json"), "utf8");
-  await f.service.deleteHistory({ kind: "native", id: 1, createdAt });
+  const selection = { kind: "native", id: 1, createdAt };
+  const preview = await f.service.historyCleanupPreview(selection);
+  assert.equal(preview.folders, 2);
+  assert(preview.bytes > 0);
+  assert(await stat(folder));
+  await f.service.deleteHistory({ ...selection, token: preview.token });
   const reopened = new DeskService(f.options);
   const snapshot = await reopened.snapshot();
   assert.deepEqual(snapshot.state.runs.map(run => run.id), [2]);
   assert.deepEqual(snapshot.platform.runs, []);
   assert.deepEqual(snapshot.state.spending, f.state.spending);
-  assert.equal(await readFile(path.join(folder, "run.json"), "utf8"), log);
+  await assert.rejects(stat(folder), { code: "ENOENT" });
+  await assert.rejects(stat(worker), { code: "ENOENT" });
   assert.equal(await readFile(path.join(f.home, "rules.json"), "utf8"), beforeRules);
   await reopened.deleteHistory({ kind: "native", id: 1, createdAt });
   f.state.cards.push({ rule: "task-1" });
   assert.deepEqual((await reopened.snapshot()).state.runs.map(run => run.id), [2], "a later question on the same rule cannot resurrect deleted history");
   f.state.runs[0].createdAt = "2026-11-17T03:00:00.000Z";
   assert((await reopened.snapshot()).state.runs.some(run => run.id === 1), "a reused id with another creation time is a new record");
+});
+
+test("clearing legacy hidden history deletes only isolated Codex sessions through the provider", async t => {
+  const f = await fixture(t, [run(1), run(2, "claimed")]);
+  const hidden = await f.flow("hidden-by-old-version", 1);
+  const active = await f.flow("active-run", 2, "running");
+  const topic = path.join(f.home, "published-paper.md");
+  await writeFile(topic, "project output");
+  await writeFile(f.service.history.file, JSON.stringify({ version: 1, native: [historyKey(run(1))],
+    workflow: [historyKey({ id: "hidden-by-old-version", createdAt })] }));
+  const codex = path.join(f.home, "codex");
+  const sessions = path.join(codex, "sessions");
+  await mkdir(sessions, { recursive: true });
+  const intro = "本轮通过后台 codex exec 运行，不要假定桌面应用的浏览器连接已带到本轮。";
+  const ids = [1, 2, 3, 4].map(i => `00000000-1111-2222-3333-00000000000${i}`);
+  const paths = {};
+  const db = new DatabaseSync(path.join(codex, "state_5.sqlite"));
+  db.exec(`CREATE TABLE threads (id TEXT, rollout_path TEXT, name TEXT, source TEXT,
+    preview TEXT, first_user_message TEXT, attached_thread_parent_id TEXT);
+    CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);`);
+  const insert = db.prepare("INSERT INTO threads VALUES (?,?,?,?,?,?,NULL)");
+  for (const [index, id] of ids.entries()) {
+    paths[id] = path.join(sessions, id + ".jsonl");
+    await writeFile(paths[id], "transcript");
+    insert.run(id, paths[id], index === 2 ? "A manual chat" : null, "exec", intro, intro);
+  }
+  db.prepare("INSERT INTO thread_spawn_edges VALUES (?,?)").run(ids[3], "another-thread");
+  db.close();
+  for (const [folder, list] of [[hidden, ids], [active, [ids[1]]]]) {
+    const parent = path.join(folder, "agent-traces");
+    await mkdir(parent);
+    await writeFile(path.join(parent, "agent.jsonl"), list.map(id =>
+      JSON.stringify({ agent: "codex", event: { type: "thread.started", thread_id: id } })).join("\n"));
+  }
+  const launcher = path.join(f.home, "codex-fixture.mjs");
+  const deletion = path.join(f.home, "deletion.log");
+  const locked = path.join(f.home, "session-locked");
+  await writeFile(launcher, `
+    import { createInterface } from "node:readline";
+    import { existsSync } from "node:fs";
+    import { appendFile, unlink } from "node:fs/promises";
+    const files = ${JSON.stringify(paths)};
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (!id) continue;
+      const chosen = params?.threadId;
+      if (method === "thread/delete") {
+        if (existsSync(${JSON.stringify(locked)})) {
+          console.log(JSON.stringify({ id, error: { code: -32600 } }));
+          continue;
+        }
+        await appendFile(${JSON.stringify(deletion)}, chosen + "\\n");
+        await unlink(files[chosen]);
+      }
+      const result = method === "thread/read" ? { thread: { id: chosen, source: "exec", preview: ${JSON.stringify(intro)} } } : {};
+      console.log(JSON.stringify({ id, result }));
+    }
+  `);
+  await writeFile(path.join(f.home, "desk/platform.json"), JSON.stringify({ version: 1, workflows: [], router: {},
+    agents: [{ id: "codex", launch: { executable: process.execPath, args: [launcher], env: { CODEX_HOME: codex } } }] }));
+  assert.equal((await f.service.snapshot()).history.hasHiddenFiles, true);
+  const preview = await f.service.historyCleanupPreview({ clear: true });
+  assert.equal(preview.sessions, 1);
+  assert(await stat(paths[ids[0]]));
+  await writeFile(locked, "");
+  const partial = await f.service.clearHistory({ token: preview.token });
+  assert.equal(partial.cleanup.failedSessions, 1);
+  assert(await stat(hidden));
+  await rm(locked);
+  const result = await f.service.clearHistory({ token: preview.token });
+  assert.equal(result.cleanup.removedSessions, 1);
+  assert.equal((await readFile(deletion, "utf8")).trim(), ids[0]);
+  await assert.rejects(stat(paths[ids[0]]), { code: "ENOENT" });
+  for (const id of ids.slice(1)) assert(await stat(paths[id]));
+  assert(await stat(active));
+  assert(await stat(topic));
+  await assert.rejects(stat(hidden), { code: "ENOENT" });
+  assert.equal((await f.service.snapshot()).history.hasHiddenFiles, false);
+});
+
+test("a changed cleanup preview and a pending checkpoint reference preserve the run files", async t => {
+  const f = await fixture(t, [run(1)]);
+  const folder = await f.flow("checkpoint-owner", 1);
+  const input = { kind: "workflow", id: "checkpoint-owner", createdAt };
+  const preview = await f.service.historyCleanupPreview(input);
+  await writeFile(path.join(folder, "checkpoints.sqlite"), "checkpoint changed");
+  await assert.rejects(f.service.deleteHistory({ ...input, token: preview.token }), /重新确认/);
+  await mkdir(path.join(f.home, "desk/task-followups"));
+  await writeFile(path.join(f.home, "desk/task-followups", "a".repeat(40) + ".json"),
+    JSON.stringify({ retryOf: "checkpoint-owner" }));
+  assert.equal((await f.service.clearHistory()).cleanup.removedFolders, 0);
+  assert(await stat(path.join(folder, "checkpoints.sqlite")));
+  assert.equal((await f.service.getPlatform()).runs.length, 1);
 });
 
 test("clear preserves queued, running, unknown, pending questions and waiting workflows, including after they finish", async t => {

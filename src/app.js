@@ -23,6 +23,7 @@ import { eventTrigger, sameEventTrigger, taskEventWhen } from "../shared/task-ev
 import { feishuEvent, feishuSource } from "../shared/feishu.mjs";
 import { createPlatformUI } from "./platform-ui.js";
 import { confirmAction } from "./dialog.js";
+import { confirmHistoryCleanup, historyCleanupMessage } from "./history-cleanup.js";
 import { openContextMenu, closeContextMenu } from "./context-menu.js";
 import { renderRunRow } from "./run-row.js";
 import { historyKey, nativeFinished } from "../shared/history.mjs";
@@ -1175,10 +1176,11 @@ function renderHistory() {
   if (selectedRun) return renderRecord();
   const runs = allRuns();
   $("#document-title").textContent = "全部记录";
-  $("#toolbar-actions").innerHTML = `<button class="button danger" id="clear-history" ${db.state && (runs.some(run => run.canDelete) || hasMore) ? "" : "disabled"}>${icon("trash")}清空记录</button>`;
+  $("#toolbar-actions").innerHTML = `<button class="button danger" id="clear-history" ${db.state && (runs.some(run => run.canDelete) || hasMore || db.history?.hasHiddenFiles) ? "" : "disabled"}>${icon("trash")}清空记录</button>`;
   $("#clear-history").onclick = () => action(async () => {
-    if (!await confirmAction({ title: "清空运行记录", message: "清空所有已结束的运行记录？运行中、排队中及待确认的记录会保留。底层执行日志保留。", confirmLabel: "清空", danger: true })) return;
-    await applyHistoryRemoval(await window.desk.call("clearHistory"));
+    const result = await confirmHistoryCleanup((...args) => window.desk.call(...args), { clear: true }, "清空运行记录", "清空", $("#clear-history"));
+    if (result?.empty) toast("没有可清理的记录");
+    else if (result) await applyHistoryRemoval(result);
   });
   $("#status-left").textContent = `已加载 ${runs.length} 条记录`;
     setPageContent(`<article class="document"><div class="eyebrow">ACTIVITY</div><div class="section-header"><h1>运行记录</h1><span class="number">${String(runs.length).padStart(2, "0")}</span></div>${runs.length ? `<div class="history-cards">${runs.map((run) => {
@@ -1214,16 +1216,17 @@ async function applyHistoryRemoval(result) {
   hasMore = db.state?.hasMore ?? false;
   renderConnection();
   if (view === "history") renderHistory();
-  toast(result.removed.native.length || result.removed.workflow.length ? "运行记录已清理" : "没有可清理的记录");
+  toast(historyCleanupMessage(result), Boolean(result.cleanup.failed));
 }
 
 function bindHistoryDeletion(root) {
   root.querySelectorAll("[data-delete-history]").forEach(button => {
     button.onclick = () => action(async () => {
-      if (!await confirmAction({ title: "删除运行记录", message: "删除这条运行记录？底层执行日志保留。", confirmLabel: "删除", danger: true })) return;
-      await applyHistoryRemoval(await window.desk.call("deleteHistory", {
+      const result = await confirmHistoryCleanup((...args) => window.desk.call(...args), {
         kind: button.dataset.deleteHistory, id: Number(button.dataset.historyId), createdAt: button.dataset.historyCreatedAt,
-      }));
+      }, "删除运行记录", "删除", button);
+      if (result?.empty) toast("没有可清理的记录");
+      else if (result) await applyHistoryRemoval(result);
     });
   });
 }

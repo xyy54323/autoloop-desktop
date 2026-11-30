@@ -94,7 +94,7 @@ function recentMessages() {
   };
 }
 
-async function codexServer(launch, cwd, env, operation) {
+export async function codexServer(launch, cwd, env, operation, timeout = 15000) {
   if (!launch?.executable) throw new Error("Codex 的本机启动入口不可用。");
   const child = spawn(launch.executable, [...(launch.args || []), "app-server"], {
     cwd, windowsHide: true, env: { ...env, ...launch.env }, stdio: ["pipe", "pipe", "ignore"],
@@ -127,7 +127,7 @@ async function codexServer(launch, cwd, env, operation) {
     pending.set(++id, { resolve, reject });
     write({ id, method, params });
   });
-  const timer = setTimeout(() => { fail(); child.kill(); }, 15000);
+  const timer = setTimeout(() => { fail(); child.kill(); }, timeout);
   try {
     await call("initialize", { clientInfo: { name: "autoloop", title: "Autoloop", version: "1" } });
     write({ method: "initialized" });
@@ -149,7 +149,7 @@ const isCodexConversation = (thread, cwd) => sessionId.test(thread?.id || "") &&
 // Older releases didn't mark their background sessions separately. The
 // adapter's first sentence identifies those records even in a shortened preview.
 const autoloopIntro = "本轮通过后台 codex exec 运行，不要假定桌面应用的浏览器连接已带到本轮。";
-const isAutoloopCodexRun = thread => [thread.preview, thread.title].some(text =>
+export const isAutoloopCodexRun = thread => [thread.preview, thread.title].some(text =>
   typeof text === "string" && text.trimStart().startsWith(autoloopIntro));
 
 async function listCodex(call, cwd) {

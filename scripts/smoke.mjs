@@ -1500,7 +1500,7 @@ try {
   await page.locator(`[data-delete-history="workflow"][data-history-id="${flowRunId}"]`).click();
   await page.locator("[data-confirm-accept]").click();
   await page.waitForSelector(`[data-flow-run="${flowRunId}"]`, { state: "detached" });
-  assert(await readFile(path.join(home, "desk/runs", flowRunId, "run.json"), "utf8"));
+  await assert.rejects(readFile(path.join(home, "desk/runs", flowRunId, "run.json"), "utf8"), { code: "ENOENT" });
   const nextFlowRun = "00000000-0000-4000-8000-000000000002";
   await mkdir(path.join(home, "desk/runs", nextFlowRun));
   await writeFile(path.join(home, "desk/runs", nextFlowRun, "run.json"), JSON.stringify({ workflowId: initialFlow.id, workflow: initialFlow, status: "done", createdAt: now, updatedAt: now, summary: "清空验收" }));
@@ -1533,7 +1533,7 @@ try {
   await page.waitForSelector('[data-run="90"]');
   assert.equal(await page.locator(".history-row").count(), 2);
   assert.equal(runs.length, 6, "clearing UI history must preserve scheduler runs");
-  console.log("PASS history delete/cancel, detail deletion, workflow delete/clear, protected runs, reload persistence and retained logs");
+  console.log("PASS history delete/cancel, detail deletion, workflow file cleanup, protected runs and reload persistence");
   await page.locator('[data-view="tasks"]').click();
   await page.waitForSelector("#task-name");
 

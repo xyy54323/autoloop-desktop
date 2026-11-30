@@ -19,6 +19,7 @@ import { moduleFields, resolveWorkflowModules } from "../shared/workflow-modules
 import { agentStatus, agentStatusText, canCallAgent, isConnectedAgent } from "../shared/agents.mjs";
 import { orderedTraceIds, renderTerminal, traceIdsForNode, traceOutcome, traceSession } from "./run-inspector.js";
 import { confirmAction } from "./dialog.js";
+import { confirmHistoryCleanup, historyCleanupMessage } from "./history-cleanup.js";
 import { renderRunRow } from "./run-row.js";
 import { EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
@@ -1811,8 +1812,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if (!$("#clear-flow-history")) actions.insertAdjacentHTML("afterbegin", `<button class="button danger" id="clear-flow-history" ${data.online ? "" : "disabled"}>清空记录</button>`);
     $("#clear-flow-history").disabled = !data.online;
     $("#clear-flow-history").onclick = () => act(async () => {
-      if (!await confirmAction({ title: "清空执行记录", message: "清空这个工作流所有已结束的执行记录？运行中及待确认的记录会保留。底层执行日志保留。", confirmLabel: "清空", danger: true })) return;
-      await removeRunHistory(await call("clearHistory", { workflowId: selectedId }));
+      const result = await confirmHistoryCleanup(call, { clear: true, workflowId: selectedId }, "清空执行记录", "清空", $("#clear-flow-history"));
+      if (result?.empty) toast("没有可清理的记录");
+      else if (result) await removeRunHistory(result);
     });
     $("#flow-primary").innerHTML = `<div class="flow-runs">${runs.map(run => renderRunRow({
       workflow: true, id: run.id, name: run.name, summary: runIssue(run) || run.summary || runName(run),
@@ -1822,8 +1824,9 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       statusClass: ({ done: "completed", failed: "failed", cancelled: "stopped", waiting: "waiting", paused: "waiting", queued: "waiting" })[runStatus(run)] || "running",
     }, e, icon)).join("") || '<div class="empty"><h2>尚无执行记录</h2><p>点击右上角运行，观察节点进度和 State。</p></div>'}</div>`;
     $("#flow-primary").querySelectorAll("[data-delete-history]").forEach(button => button.onclick = () => act(async () => {
-      if (!await confirmAction({ title: "删除执行记录", message: "删除这条执行记录？底层执行日志保留。", confirmLabel: "删除", danger: true })) return;
-      await removeRunHistory(await call("deleteHistory", { kind: "workflow", id: button.dataset.historyId, createdAt: button.dataset.historyCreatedAt }));
+      const result = await confirmHistoryCleanup(call, { kind: "workflow", id: button.dataset.historyId, createdAt: button.dataset.historyCreatedAt }, "删除执行记录", "删除", button);
+      if (result?.empty) toast("没有可清理的记录");
+      else if (result) await removeRunHistory(result);
     }));
     $("#flow-primary").querySelectorAll("[data-flow-run]").forEach(button => button.onclick = () => act(async () => { await chooseRun(button.dataset.flowRun); drawer = { type: "run-detail" }; renderDrawer(); }));
   }
@@ -1834,7 +1837,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     data = await call("getPlatform");
     if (getView() === "workflows" && selectedId === requestedId) renderWorkflow();
     await nativeRefresh();
-    toast(result.removed.native.length || result.removed.workflow.length ? "运行记录已清理" : "没有可清理的记录");
+    toast(historyCleanupMessage(result), Boolean(result.cleanup.failed));
   }
   async function poll() {
     if (getView() === "agents" && !loading) {

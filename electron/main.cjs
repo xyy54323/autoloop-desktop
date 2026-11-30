@@ -257,7 +257,7 @@ else {
             "resolve",
             "stop",
             "runDetails",
-            "deleteHistory", "clearHistory",
+            "historyCleanupPreview", "deleteHistory", "clearHistory",
             "getPlatform", "agentModels", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "organizeWorkflows", "setWorkflowEnabled", "deleteWorkflow", "workflowDeletionPreview", "workflowCode", "runWorkflow", "workflowRun", "workflowCheckpoints", "runtimeStatus",
           ];
           if (method === "pickFolder") {
