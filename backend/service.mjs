@@ -29,6 +29,7 @@ import { pendingWorkflowApproval, workflowApprovalText } from "./workflow-approv
 import { backupConfiguration } from "./config-backups.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { listWorkspaces, removeLocalWorkspace, saveLocalWorkspace, workspaceDirectory } from "./workspaces.mjs";
+import { listReferenceConversations, ruleConversation, validConversationReference } from "../runtime/reference-conversations.mjs";
 
 const exec = promisify(execFile);
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -204,7 +205,9 @@ export class DeskService {
 
   taskSettings(rule, agents) {
     const access = this.platform.workspaceAccessOf(rule, agents);
-    return { ...rule, workflowId: this.platform.workflowOf(rule, agents), ...(access && { workspaceAccess: access }) };
+    const referenceConversation = ruleConversation(rule, agents);
+    return { ...rule, workflowId: this.platform.workflowOf(rule, agents), ...(access && { workspaceAccess: access }),
+      ...(referenceConversation && { referenceConversation }) };
   }
 
   mutate(revision, change) {
@@ -268,6 +271,9 @@ export class DeskService {
       const prompt = text(input.prompt, "任务内容");
       if (input.workspaceAccess !== undefined && !workspaceAccess(input.workspaceAccess))
         throw new Error("请选择有效的工作区权限。");
+      const reference = input.referenceConversation ?? (existing?.cwd === cwd ? ruleConversation(existing, rules.agents) : "");
+      if (reference !== "" && (!input.workflowId || input.testId || !validConversationReference(reference)))
+        throw new Error("请选择有效的参考对话。");
       let to = input.agent;
       if (input.workflowId) {
         const platform = await this.platform.read();
@@ -283,6 +289,7 @@ export class DeskService {
         if (!input.initialState) delete initialState.input;
         const access = input.workspaceAccess ?? this.platform.workspaceAccessOf(existing, rules.agents);
         rules.agents[to] = this.platform.bridgeAgent(input.workflowId, worker, prompt, initialState, input.testId, access);
+        if (reference) rules.agents[to].command.push("--reference-conversation", reference);
       }
       let when;
       const previousTrigger = eventTrigger(existing?.when);
@@ -630,6 +637,10 @@ export class DeskService {
   deleteHistory(input) { return this.history.mutate(input); }
   clearHistory(input = {}) { return this.history.mutate(input, true); }
   scanAgents() { return this.platform.scan(); }
+  async referenceConversations(input) {
+    const { agents } = await this.platform.read();
+    return listReferenceConversations(input?.cwd, { agents });
+  }
   agentModels(input) { return readAgentModels(input?.id); }
   reorderAgents(input) { return this.platform.reorderAgents(input); }
   saveExternal(input) { return this.platform.saveExternal(input); }

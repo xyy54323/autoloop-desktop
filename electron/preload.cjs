@@ -5,7 +5,7 @@ const allowed = new Set([
   "workflowPackages", "applyWorkflowPackage", "bindWorkflowPackagePaths", "openWorkflowPackageInbox", "exportWorkflowPackage",
   "storageReport", "clearStorageCache", "selectStorageInstallerFolder",
   "listWorkspaces", "saveLocalWorkspace", "removeLocalWorkspace", "openWorkspaceFolder",
-  "saveTask",
+  "saveTask", "referenceConversations",
   "sendTestEvent",
   "feishuStatus", "feishuConnect", "feishuDisconnect", "feishuPair", "feishuPrivateAccess",
   "feishuStartRegistration", "feishuOpenRegisteredBot",

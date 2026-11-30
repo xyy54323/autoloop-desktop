@@ -266,6 +266,7 @@ function captureTaskInput() {
     agent: $("#task-agent")?.value || currentTask()?.to || db.agents[0]?.id,
     workflowId: $("#task-workflow")?.value || undefined,
     cwd: $("#task-cwd").value,
+    referenceConversation: $("#task-workflow")?.value ? $("#task-reference-conversation").value : "",
     workspaceAccess: $("#task-workflow")?.value ? $("#task-workspace-access").value || undefined : undefined,
     prompt: editor.state.doc.toString(),
     schedule: $("#task-custom-cron").checked
@@ -358,6 +359,7 @@ function savedTriggerMatches(target, input) {
 function taskFieldsMatch(target, input) {
   return (input.workflowId ? target.workflowId === input.workflowId : target.to === input.agent) &&
     (input.workspaceAccess === undefined || target.workspaceAccess === input.workspaceAccess) &&
+    (target.referenceConversation || "") === (input.referenceConversation || "") &&
     target.cwd === input.cwd.trim() && target.prompt === input.prompt.trim() &&
     Boolean(target.resume) === Boolean(input.resume) && savedTriggerMatches(target, input);
 }
@@ -824,6 +826,7 @@ function renderTask() {
     <div class="metadata">
       <div class="meta-row"><span class="meta-label">${icon("workflow")}工作流</span><div class="meta-control"><select id="task-workflow" aria-label="执行工作流">${task && !task.workflowId ? `<option value="">原有直接执行 · ${escape(db.agents.find(agent => agent.id === task.to)?.name || task.to)}</option>` : ""}${unavailableOption}<option value="auto">按调度设置选择</option>${workflows.filter(isWorkflowEnabled).map(item => `<option value="${escape(item.id)}">${escape(item.published.name)}</option>`).join("")}</select><span class="small-note" id="access-note"></span></div></div>
       <div class="meta-row"><span class="meta-label">${icon("folder")}工作目录</span><div class="meta-control"><input class="folder-input" id="task-cwd" aria-label="工作目录" placeholder="选择任务使用的文件夹" value="${escape(fields?.cwd ?? task?.cwd ?? "")}"><button type="button" class="button subtle workspace-picker-button" id="task-workspace-picker">选工作区</button><button class="icon-button" id="pick-folder" aria-label="选择文件夹" title="选择文件夹">${icon("folder")}</button></div></div>
+      <div class="meta-row" id="task-reference-row" hidden><label class="meta-label" for="task-reference-conversation">参考对话</label><div class="meta-control"><select id="task-reference-conversation" aria-describedby="task-reference-note"><option value="">不使用参考对话</option></select><span class="small-note" id="task-reference-note" aria-live="polite"></span></div></div>
       <div class="meta-row" id="task-workspace-access-row"><label class="meta-label" for="task-workspace-access">工作区权限</label><div class="meta-control"><select id="task-workspace-access">${task && !task.workspaceAccess ? '<option value="">沿用 Agent 设置</option>' : ""}${Object.entries(workspaceAccessLabels).map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select><span class="small-note" id="task-workspace-access-note" hidden>可访问本机账号可访问的其他目录</span></div></div>
       <div class="meta-row schedule-row"><span class="meta-label">${icon("clock")}触发方式</span><div class="meta-control schedule-controls"><select id="task-schedule" aria-label="触发方式"><option value="manual">手动运行</option><option value="event">收到事件时</option><optgroup label="定时运行"><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="hourly">每小时</option></optgroup></select><span id="custom-schedule-label" hidden>高级定时</span><select id="task-weekday" aria-label="星期" hidden>${[1, 2, 3, 4, 5, 6, 0].map((day, index) => `<option value="${day}">星期${["一", "二", "三", "四", "五", "六", "日"][index]}</option>`).join("")}</select><select id="task-monthday" aria-label="每月日期" hidden>${Array.from({ length: 31 }, (_, day) => `<option value="${day + 1}">${day + 1} 号</option>`).join("")}</select><input id="task-time" type="time" aria-label="执行时刻" value="${schedule.time}" hidden><select id="task-minute" aria-label="每小时的分钟" hidden>${Array.from({ length: 60 }, (_, minute) => `<option value="${minute}">${String(minute).padStart(2, "0")}</option>`).join("")}</select><span id="minute-unit" hidden>分</span><span class="small-note" id="timezone" hidden>${db.timezone === "Asia/Shanghai" ? "北京时间" : escape(db.timezone)}</span></div></div>
       <div id="task-event-fields" hidden>
@@ -925,6 +928,48 @@ function renderTask() {
       ],
     }),
   });
+  const directoryInput = $("#task-cwd");
+  const referenceSelect = $("#task-reference-conversation");
+  const referenceNote = $("#task-reference-note");
+  const referenceRow = $("#task-reference-row");
+  const savedReference = fields?.referenceConversation ?? task?.referenceConversation;
+  if (savedReference) referenceSelect.add(new Option("已选参考对话", savedReference, false, true));
+  let referenceDirectory = directoryInput.value.trim(), referenceTimer, referenceRequest = 0;
+  const loadReferences = (delay = 0) => {
+    clearTimeout(referenceTimer);
+    const request = ++referenceRequest;
+    const cwd = directoryInput.value.trim();
+    const hasWorkflow = Boolean($("#task-workflow").value);
+    if (referenceDirectory !== cwd || !hasWorkflow) referenceSelect.length = 1;
+    referenceDirectory = cwd;
+    referenceRow.hidden = !hasWorkflow;
+    referenceSelect.disabled = true;
+    referenceNote.textContent = cwd ? "正在读取工作区对话…" : "选择工作区后可挑选历史对话。";
+    if (!cwd || !hasWorkflow) return;
+    referenceTimer = setTimeout(async () => {
+      if (!referenceSelect.isConnected) return;
+      let result;
+      try { result = await window.desk.call("referenceConversations", { cwd }); }
+      catch { result = null; }
+      if (!referenceSelect.isConnected || request !== referenceRequest) return;
+      const selected = referenceSelect.value;
+      referenceSelect.length = 1;
+      const conversations = result?.conversations || [];
+      for (const item of conversations) {
+        const date = item.updatedAt ? ` · ${new Date(item.updatedAt).toLocaleDateString("zh-CN")}` : "";
+        referenceSelect.add(new Option(`${item.title} · ${item.source}${date}`, item.id));
+      }
+      if (selected && !conversations.some(item => item.id === selected))
+        referenceSelect.add(new Option("已选对话暂不可用", selected));
+      referenceSelect.value = selected;
+      referenceSelect.disabled = referenceSelect.length === 1;
+      referenceNote.textContent = !result ? "无法读取这个工作目录的对话。"
+        : result.failed.length ? `部分对话无法读取（${result.failed.join("、")}）。`
+        : conversations.length ? "所选对话的近期文字将随任务交给工作流。"
+        : "此目录暂无可读取的历史对话。";
+    }, delay);
+  };
+  loadReferences();
   const titleInput = $("#task-name");
   titleInput.addEventListener("compositionstart", () => { titleInput.dataset.composing = "true"; });
   titleInput.addEventListener("compositionend", () => {
@@ -940,6 +985,8 @@ function renderTask() {
   for (const input of $(".task-form").querySelectorAll("input, select"))
     input.addEventListener("input", () => {
       if (input.id === "task-event-source") $("#task-event-types").value = input.value === feishuSource ? feishuEvent : "";
+      if (input === directoryInput) loadReferences(250);
+      if (input.id === "task-workflow" && referenceRow.hidden === Boolean(input.value)) loadReferences();
       setDirty(true, input === titleInput);
       updateSchedule();
       updateAccess();
@@ -947,9 +994,9 @@ function renderTask() {
   $("#pick-folder").onclick = () =>
     action(async () => {
       const folder = await window.desk.call("pickFolder");
-      if (folder) {
-        $("#task-cwd").value = folder;
-        setDirty();
+      if (folder && directoryInput.isConnected) {
+        directoryInput.value = folder;
+        directoryInput.dispatchEvent(new Event("input"));
       }
     });
   $("#task-workspace-picker").onclick = () => action(() => fillWorkspaceDirectory($("#task-cwd"), (...args) => window.desk.call(...args)));

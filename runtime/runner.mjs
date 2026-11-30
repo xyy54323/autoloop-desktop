@@ -16,6 +16,7 @@ import { workflowFollowup, workspaceIdentity } from "./task-followup.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { taskOf } from "../shared/task-identity.mjs";
 import { checkpointResume, retryCheckpoint } from "../shared/workflow-retry.mjs";
+import { addReferenceToWorkflow, readReferenceConversation } from "./reference-conversations.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const output = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -105,6 +106,7 @@ export async function runFlow(options, hooks = {}) {
           agents: latest ? settings.agents : previous.agents,
           ...(followup.retryLatest && { resumedWithLatest: true }),
           filterAgentContext: previous.filterAgentContext, input: previous.input, initialState: previous.initialState,
+          referenceConversation: previous.referenceConversation,
           state: previous.state, nodes, edges: previous.edges, dispatch: previous.dispatch,
         });
       }
@@ -186,6 +188,11 @@ export async function runFlow(options, hooks = {}) {
           detail: run.input, userRequest: run.input,
         }];
       }
+      await save();
+    }
+    if (!run.followupId && !run.testId && !run.referenceConversation && options["reference-conversation"]) {
+      const record = await readReferenceConversation(options["reference-conversation"], run.cwd, { agents: run.agents });
+      addReferenceToWorkflow(run, record);
       await save();
     }
     run.autoloopRun = Number(process.env.AGENT_AUTOLOOP_RUN) || run.autoloopRun;
@@ -280,6 +287,10 @@ export async function runFlow(options, hooks = {}) {
     run.status = "done"; run.node = ""; run.interrupt = null;
     const resultState = { ...run.state };
     if (request.sharedContext) delete resultState.messages;
+    if (run.referenceConversation) {
+      if (resultState.input === run.initialState.input) resultState.input = run.input;
+      if (resultState.reference_conversation === run.initialState.reference_conversation) delete resultState.reference_conversation;
+    }
     run.summary = typeof run.state.output === "string" && run.state.output.trim() ? run.state.output : JSON.stringify(resultState, null, 2);
     return finish(run.summary);
   } catch (error) {

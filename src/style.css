@@ -1540,6 +1540,7 @@ main {
 .task-form .meta-label { width: auto; margin-bottom: 7px; font-size: 14px; }
 .task-form .meta-control { width: 100%; min-width: 0; gap: 8px; flex-wrap: wrap; }
 .task-form .meta-control select, .task-form .folder-input { border: 1px solid var(--line); border-radius: 5px; padding: 6px 9px; margin: 0; background: #fff; }
+#task-reference-conversation { max-width: 100%; }
 .task-form #task-workflow { width: 100%; }
 .task-form #access-note:empty { display: none; }
 .task-form .schedule-help, .task-form .schedule-advanced { margin-left: 0; }

@@ -245,7 +245,7 @@ else {
           const methods = [
             "snapshot", "editStatus", "saveTool",
             "listWorkspaces", "saveLocalWorkspace", "removeLocalWorkspace",
-            "saveTask",
+            "saveTask", "referenceConversations",
             "sendTestEvent",
             "continueTask",
             "retryWorkflow",
