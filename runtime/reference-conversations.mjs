@@ -33,7 +33,10 @@ const root = (source, env, home) => {
 const comparable = value => {
   if (typeof value !== "string" || !path.isAbsolute(value)) return "";
   const result = path.resolve(value);
-  return process.platform === "win32" ? result.toLowerCase() : result;
+  if (process.platform !== "win32") return result;
+  // Node, Codex and several Windows tools can report the same path with or
+  // without Win32's extended-length prefix.
+  return result.toLowerCase().replace(/^\\\\\?\\unc\\/, "\\\\").replace(/^\\\\\?\\(?=[a-z]:\\)/, "");
 };
 const sameDirectory = (value, cwd) => comparable(value) === cwd;
 const tidyTitle = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 100) : "";
@@ -149,7 +152,10 @@ async function listCodex(call, cwd) {
   let cursor;
   const cursors = new Set();
   do {
-    const page = await call("thread/list", { cwd, limit: 100, sortKey: "updated_at", modelProviders: [], cursor });
+    const page = await call("thread/list", {
+      cwd, limit: 100, sortKey: "updated_at", modelProviders: [], cursor,
+      sourceKinds: ["cli", "vscode", "exec", "appServer"],
+    });
     entries.push(...(page?.data || []).filter(thread => isCodexConversation(thread, cwd)).map(codexEntry));
     cursor = page?.nextCursor;
     if (cursors.has(cursor)) break;
@@ -235,7 +241,17 @@ async function dshIndex(home, cwd) {
   });
   const index = bytes ? json(bytes.toString("utf8")) : null;
   const workspaces = Object.values(index?.tables?.workspaces || {}).filter(item => sameDirectory(item?.path, cwd));
-  return [...new Set(workspaces.flatMap(item => Array.isArray(item.sessionIds) ? item.sessionIds : []))]
+  const ids = workspaces.flatMap(item => Array.isArray(item.sessionIds) ? item.sessionIds : []);
+  // Headless sessions can exist in the workspace's log directory before the
+  // desktop index registers them. Their metadata still has to match the cwd.
+  const folderName = "--" + cwd.replace(/[^a-zA-Z0-9_.-]+/g, "-") + "--";
+  const sessions = path.join(home, "sessions");
+  for (const folder of await directory(sessions)) {
+    if (!folder.isDirectory() || folder.name.toLowerCase() !== folderName.toLowerCase()) continue;
+    for (const file of await directory(path.join(sessions, folder.name)))
+      if (file.isDirectory() && file.name.startsWith("session-")) ids.push(file.name);
+  }
+  return [...new Set(ids)]
     .filter(id => typeof id === "string" && sessionId.test(id));
 }
 

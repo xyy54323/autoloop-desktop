@@ -23,8 +23,10 @@ async function fixtures(t) {
   const dsh = path.join(home, "dsh");
   const projects = path.join(claude, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
   const session = path.join(dsh, "sessions", "project", "session-dsh-example");
+  const folder = "--" + cwd.replace(/[^a-zA-Z0-9_.-]+/g, "-") + "--";
+  const headless = path.join(dsh, "sessions", folder, "session-dsh-headless");
   const metadata = path.join(dsh, "storages", "session_projcache", "sessions");
-  await Promise.all([cwd, other, projects, session, metadata].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([cwd, other, projects, session, headless, metadata].map(dir => mkdir(dir, { recursive: true })));
   const user = (sessionId, text, workdir = cwd) =>
     ({ sessionId, type: "user", cwd: workdir, message: { content: text } });
   const claudeText = jsonl([
@@ -49,14 +51,25 @@ async function fixtures(t) {
     { type: "user/message", data: { content: [{ type: "text", text: "对比两个方案" }] } },
     { type: "assistant/message", data: { message: { content: [{ type: "text", text: "选择第二个" }] } } },
   ])));
+  await writeFile(path.join(metadata, "session-dsh-headless.json"), JSON.stringify({
+    record: { identity: { cwd }, rows: { title: { val: "Harness 后台会话" } } },
+  }));
+  await writeFile(path.join(headless, "session.v4.jsonl.zstd"), zstdCompressSync(jsonl([
+    { type: "session", id: "session-dsh-headless", cwd },
+    { type: "user/message", data: { content: "后台会话的要求" } },
+    { type: "assistant/message", data: { message: { content: "后台会话的结果" } } },
+  ])));
   const launch = path.join(home, "codex-fixture.mjs");
   await writeFile(launch, `
 import readline from "node:readline";
-const thread = { id: "codex-example", cwd: ${JSON.stringify(cwd)}, name: "Codex 方案" };
+const thread = { id: "codex-example", cwd: ${JSON.stringify(path.toNamespacedPath(cwd))}, name: "Codex 方案", source: "exec" };
 for await (const line of readline.createInterface({ input: process.stdin })) {
-  const { id, method } = JSON.parse(line);
+  const { id, method, params } = JSON.parse(line);
   if (!id) continue;
-  const result = method === "thread/list" ? { data: [thread, { ...thread, id: "other-codex", cwd: ${JSON.stringify(other)} }] }
+  const result = method === "thread/list" ? { data: [
+      ...(params.sourceKinds?.includes("exec") ? [thread] : []),
+      { ...thread, id: "other-codex", source: "cli", cwd: ${JSON.stringify(other)} },
+    ] }
     : method === "thread/read" ? { thread }
     : method === "thread/turns/list" ? { data: [{ items: [
         { type: "userMessage", content: [{ type: "text", text: "Codex 历史问题" }] },
@@ -75,7 +88,8 @@ test("the history picker lists all supported sources for the selected workspace 
   const f = await fixtures(t);
   const { conversations, failed } = await listReferenceConversations(f.cwd, f);
   assert.deepEqual(failed, []);
-  assert.deepEqual(new Set(conversations.map(row => row.title)), new Set(["Codex 方案", "确认方案", "Harness 方案"]));
+  assert.deepEqual(new Set(conversations.map(row => row.title)),
+    new Set(["Codex 方案", "确认方案", "Harness 方案", "Harness 后台会话"]));
   assert(!conversations.some(row => "messages" in row));
   for (const row of conversations) {
     const imported = await readReferenceConversation(row.id, f.cwd, f);
