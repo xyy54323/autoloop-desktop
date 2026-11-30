@@ -142,10 +142,15 @@ async function codexServer(launch, cwd, env, operation) {
   }
 }
 
-const codexEntry = thread => entry("codex", thread.id, thread.name || thread.preview, thread.updatedAt);
+const codexEntry = thread => entry("codex", thread.id, tidyTitle(thread.name) || tidyTitle(thread.title) || thread.preview, thread.updatedAt);
 const isCodexConversation = (thread, cwd) => sessionId.test(thread?.id || "") &&
   sameDirectory(thread.cwd, cwd) && !thread.ephemeral && !thread.parentThreadId &&
   !(thread.source && typeof thread.source === "object" && thread.source.subAgent);
+// Older releases didn't mark their background sessions separately. The
+// adapter's first sentence identifies those records even in a shortened preview.
+const autoloopIntro = "本轮通过后台 codex exec 运行，不要假定桌面应用的浏览器连接已带到本轮。";
+const isAutoloopCodexRun = thread => [thread.preview, thread.title].some(text =>
+  typeof text === "string" && text.trimStart().startsWith(autoloopIntro));
 
 async function listCodex(call, cwd) {
   const entries = [];
@@ -156,7 +161,8 @@ async function listCodex(call, cwd) {
       cwd, limit: 100, sortKey: "updated_at", modelProviders: [], cursor,
       sourceKinds: ["cli", "vscode", "exec", "appServer"],
     });
-    entries.push(...(page?.data || []).filter(thread => isCodexConversation(thread, cwd)).map(codexEntry));
+    entries.push(...(page?.data || []).filter(thread =>
+      isCodexConversation(thread, cwd) && !isAutoloopCodexRun(thread)).map(codexEntry));
     cursor = page?.nextCursor;
     if (cursors.has(cursor)) break;
     cursors.add(cursor);

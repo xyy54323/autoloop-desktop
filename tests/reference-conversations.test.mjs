@@ -62,15 +62,19 @@ async function fixtures(t) {
   const launch = path.join(home, "codex-fixture.mjs");
   await writeFile(launch, `
 import readline from "node:readline";
-const thread = { id: "codex-example", cwd: ${JSON.stringify(path.toNamespacedPath(cwd))}, name: "Codex 方案", source: "exec" };
+const thread = { id: "codex-example", cwd: ${JSON.stringify(path.toNamespacedPath(cwd))},
+  name: "Codex 方案", preview: "原对话第一条用户消息", source: "exec" };
+const second = { ...thread, id: "second-codex", name: " ", title: "另一个 Codex 对话", source: "vscode" };
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (!id) continue;
   const result = method === "thread/list" ? { data: [
-      ...(params.sourceKinds?.includes("exec") ? [thread] : []),
+      ...(params.sourceKinds?.includes("exec") ? [thread, { ...thread, id: "autoloop-run",
+        name: "", preview: "本轮通过后台 codex exec 运行，不要假定桌面应用的浏览器连接已带到本轮。"}] : []),
+      second,
       { ...thread, id: "other-codex", source: "cli", cwd: ${JSON.stringify(other)} },
     ] }
-    : method === "thread/read" ? { thread }
+    : method === "thread/read" ? { thread: params.threadId === second.id ? second : thread }
     : method === "thread/turns/list" ? { data: [{ items: [
         { type: "userMessage", content: [{ type: "text", text: "Codex 历史问题" }] },
         { type: "reasoning", text: "private reasoning" },
@@ -89,7 +93,9 @@ test("the history picker lists all supported sources for the selected workspace 
   const { conversations, failed } = await listReferenceConversations(f.cwd, f);
   assert.deepEqual(failed, []);
   assert.deepEqual(new Set(conversations.map(row => row.title)),
-    new Set(["Codex 方案", "确认方案", "Harness 方案", "Harness 后台会话"]));
+    new Set(["Codex 方案", "另一个 Codex 对话", "确认方案", "Harness 方案", "Harness 后台会话"]));
+  assert.deepEqual(conversations.filter(row => row.source === "Codex").map(row => row.id),
+    ["codex:codex-example", "codex:second-codex"]);
   assert(!conversations.some(row => "messages" in row));
   for (const row of conversations) {
     const imported = await readReferenceConversation(row.id, f.cwd, f);
