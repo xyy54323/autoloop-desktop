@@ -64,7 +64,7 @@ export class History {
     const addWorkflow = run => {
       if (!canDeleteWorkflow(run, state)) return false;
       const parent = state.runs.find(item => item.id === run.autoloopRun);
-      if (parent && !addNative(parent)) return false;
+      if (parent && !canDeleteNative(parent, state, flows)) return false;
       if (flows.some(flow => flow.autoloopRun && flow.autoloopRun === run.autoloopRun && !canDeleteWorkflow(flow, state))) return false;
       selected.workflow.add(historyKey(run));
       return true;
@@ -76,6 +76,12 @@ export class History {
       const run = (input.kind === "native" ? state.runs : flows).find(run => run.id === input.id && run.createdAt === input.createdAt);
       if (!run) throw new Error("运行记录不存在或已更新，请刷新列表");
       if (!(input.kind === "native" ? addNative(run) : addWorkflow(run))) throw new Error("运行中、排队中或待确认的记录不能删除");
+    }
+    for (const run of state.runs) {
+      if (purgedNative.has(historyKey(run)) || selected.native.has(historyKey(run))) continue;
+      const linked = flows.filter(flow => flow.autoloopRun === run.id);
+      if (linked.length && linked.every(flow => selected.workflow.has(historyKey(flow))) && canDeleteNative(run, state, flows))
+        selected.native.add(historyKey(run));
     }
     const plan = await historyFiles(this.desk, { state, platform, selected });
     const token = createHash("sha256").update(JSON.stringify([

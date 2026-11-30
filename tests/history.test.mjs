@@ -203,6 +203,23 @@ test("workflow-scoped clear and single flow deletion synchronize only the associ
   assert.equal((await f.service.history.read()).native.length, 3);
 });
 
+test("workflow-scoped cleanup preserves other workflows and their shared scheduler logs", async t => {
+  const f = await fixture(t, [run(1)]);
+  const first = await f.flow("first-workflow", 1, "done", "flow-a");
+  const second = await f.flow("second-workflow", 1, "done", "flow-b");
+  const worker = path.join(f.home, "worker/runs/1-1");
+  await mkdir(worker, { recursive: true });
+  await writeFile(path.join(worker, "stdout-0.log"), "shared worker log");
+  await f.service.clearHistory({ workflowId: "flow-a" });
+  await assert.rejects(stat(first), { code: "ENOENT" });
+  assert(await stat(second));
+  assert(await stat(worker));
+  assert.deepEqual((await f.service.snapshot()).state.runs.map(run => run.id), [1]);
+  await f.service.deleteHistory({ kind: "workflow", id: "second-workflow", createdAt });
+  await assert.rejects(stat(second), { code: "ENOENT" });
+  await assert.rejects(stat(worker), { code: "ENOENT" });
+});
+
 test("concurrent deletions merge, stale identities and invalid input fail, and offline cleanup writes nothing", async t => {
   const f = await fixture(t, [run(1), run(2)]);
   await Promise.all([1, 2].map(id => f.service.deleteHistory({ kind: "native", id, createdAt })));
