@@ -43,6 +43,12 @@ node core/bin/agent-autoloop.ts init --command "node --version" --no-service
 
 运行 `node core/bin/agent-autoloop.ts up` 启动调度，然后在另一个同样设置了 `AUTOLOOP_DESK_CORE` 的终端运行 `npm start`。测试使用 `npm test`，Windows 安装包由 GitHub Actions 构建。
 
+## 项目交接
+
+- **飞书凭据恢复。** 飞书配置保存在数据目录的 `desk/feishu.json`，凭据由 Electron `safeStorage` 加密。重装 Windows 或迁移数据后，如果旧凭据无法解密，打开「消息接入 → 飞书」的开关重新扫码。新应用写入前会备份旧配置。飞书应用凭据仍可用时，Autoloop 会自动重新生成无法读取的本机调度密钥。
+- **DeepSeek Harness 启动检查。** 安装检测会优先使用当前发现的桌面入口，找不到可用入口时会再检查已经保存的路径。可用 `--version` 核验该路径指向的 CLI，再在「Agent」查看是否显示「已接入」。扫描会保留启用状态、模型和超时设置。
+- **验证与发布。** 运行 `npm test`。如需覆盖工作流运行测试，将 `AUTOLOOP_DESK_PYTHON` 指向已安装 `runtime/requirements.txt` 依赖的 Python。发布前同步更新 `package.json`、`package-lock.json` 和 `src/release-notes.json`。提交后将与版本一致的 `v<版本>` 标签推到 GitHub。等待 Windows 构建通过安装验证，再下载正式包并按 SHA-256 校验，升级到原安装目录。[GitHub Releases](https://github.com/xyy54323/autoloop-desktop/releases/latest)
+
 ## 许可证
 
 桌面端使用 [MIT](LICENSE)。`core/` 来自 [Agent Autoloop](https://github.com/KKKKhazix/agent-autoloop)，保留[上游许可证](core/LICENSE)。
