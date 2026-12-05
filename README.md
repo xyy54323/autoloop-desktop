@@ -23,7 +23,7 @@ Autoloop 是一个 Windows 桌面自动化工具。你可以把 Agent、Python �
 
 - 在「工作流」新建流程，添加 Agent、Python、条件分支或确认节点。用 State 字段在节点之间传数据。
 - 用「运行测试」检查草稿。正式任务需要选已启用的工作流；可以手动运行、定时运行或按事件触发。
-- 可选接入飞书。在「消息接入 → 飞书」扫码配置，随后用同一飞书账号查看进度、处理确认和接收结果。
+- 可选接入飞书。在「消息接入 → 飞书」扫码配置，随后用同一飞书账号发布任务、查看进度、处理确认和接收结果。要带文件，在飞书桌面端打开一张新的「任务发布」卡片，点击「上传附件」，选好文件并等到上传确认，再回到卡片提交。
 
 ## 数据和权限
 
@@ -46,6 +46,8 @@ node core/bin/agent-autoloop.ts init --command "node --version" --no-service
 ## 项目交接
 
 - **飞书凭据恢复。** 飞书配置保存在数据目录的 `desk/feishu.json`，凭据由 Electron `safeStorage` 加密。重装 Windows 或迁移数据后，如果旧凭据无法解密，打开「消息接入 → 飞书」的开关重新扫码。新应用写入前会备份旧配置。飞书应用凭据仍可用时，Autoloop 会自动重新生成无法读取的本机调度密钥。
+- **飞书任务附件。** 每张新任务卡片有独立的上传链接。可在提交前上传或移除附件，最多 5 个文件，每个最多 20 MB。文件保存在数据目录的 `desk/feishu-attachments`，该任务的触发事件会携带附件名称、本机路径与字节数。工作流可定义类型为 `list` 的 `attachments` 字段直接接收附件清单。验收时可打开两张任务卡片，确认上传只影响其中一张，提交后该卡片的链接失效。
+- **附件上传地址。** 默认上传页供运行 Autoloop 的同一台电脑上的飞书桌面端使用，服务监听 `127.0.0.1:53657`。手机或其他电脑需要访问时，可将可达的 HTTPS 入口通过反向代理转发 `/feishu-upload/` 到该端口，在启动 Autoloop 前设置 `AUTOLOOP_FEISHU_UPLOAD_ORIGIN` 为该 HTTPS 源，然后重新打开任务卡片。端口可通过 `AUTOLOOP_FEISHU_UPLOAD_PORT` 调整。
 - **DeepSeek Harness 启动检查。** 安装检测会优先使用当前发现的桌面入口，找不到可用入口时会再检查已经保存的路径。可用 `--version` 核验该路径指向的 CLI，再在「Agent」查看是否显示「已接入」。扫描会保留启用状态、可用模型和超时设置。
 - **Agent 模型选择。** 模型下拉框使用本机配置读取结果。扫描和保存时会清理已从列表移除的选项，恢复为「沿用默认模型」。模型配置暂时缺失或读取不完整时，保留之前的选择。排查时，可先从 Agent 的本机配置中移除所选模型，再打开设置确认下拉框和保存值都已更新。
 - **验证与发布。** 运行 `npm test`。如需覆盖工作流运行测试，将 `AUTOLOOP_DESK_PYTHON` 指向已安装 `runtime/requirements.txt` 依赖的 Python。发布前同步更新 `package.json`、`package-lock.json` 和 `src/release-notes.json`。提交后将与版本一致的 `v<版本>` 标签推到 GitHub。等待 Windows 构建通过安装验证，再下载正式包并按 SHA-256 校验，升级到原安装目录。[GitHub Releases](https://github.com/xyy54323/autoloop-desktop/releases/latest)

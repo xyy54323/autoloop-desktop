@@ -14,6 +14,7 @@ if (expectedVersion) assert.equal(packageInfo.version, expectedVersion, "安装�
 const required = [
   "Autoloop.exe",
   "resources/app/backend/service.mjs",
+  "resources/app/backend/feishu-upload.html",
   "resources/app/dist/index.html",
   "resources/app/electron/autoloop.ico",
   "resources/app/shared/agent-failure.mjs",

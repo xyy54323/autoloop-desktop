@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>上传任务附件 · Autoloop</title>
+  <style>
+    :root { color-scheme: light; font: 15px/1.55 system-ui, "Microsoft YaHei", sans-serif; color: #263535; background: #f7f8f7; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 520px; margin: 0 auto; padding: 34px 22px; }
+    h1 { font-size: 25px; margin: 0 0 6px; }
+    p { margin: 0 0 18px; color: #536362; }
+    button { font: inherit; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: default; }
+    #pick { padding: 8px 16px; border: 1px solid #375b58; border-radius: 7px; background: #375b58; color: white; }
+    #files { list-style: none; margin: 18px 0 0; padding: 0; }
+    #files:empty { display: none; }
+    li { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 12px; background: white; border: 1px solid #d9e2e0; }
+    li + li { border-top: 0; }
+    li:first-child { border-radius: 7px 7px 0 0; }
+    li:last-child { border-radius: 0 0 7px 7px; }
+    li:only-child { border-radius: 7px; }
+    .name { overflow-wrap: anywhere; }
+    small { display: block; color: #536362; }
+    .remove { border: 0; background: transparent; color: #375b58; flex: none; }
+    #status { margin-top: 14px; }
+    #status[data-error="true"] { color: #9c382e; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>上传任务附件</h1>
+    <p>每项任务最多 5 个文件，单个文件最多 20 MB。</p>
+    <button id="pick" type="button" disabled>选择文件</button>
+    <input id="picker" type="file" multiple hidden>
+    <ul id="files" aria-label="已上传附件"></ul>
+    <p id="status" role="status">正在读取附件…</p>
+  </main>
+  <script nonce="PAGE_SCRIPT_NONCE">
+    const api = location.pathname + "/files";
+    const pick = document.getElementById("pick");
+    const picker = document.getElementById("picker");
+    const list = document.getElementById("files");
+    const status = document.getElementById("status");
+    let files = [], busy = true, closed = false;
+
+    function announce(text, error = false) {
+      status.textContent = text;
+      status.dataset.error = String(error);
+    }
+
+    async function request(url, options = {}) {
+      const response = await fetch(url, options);
+      const result = await response.json();
+      if (response.status === 404) closed = true;
+      if (!response.ok) throw new Error(result.error);
+      return result.files;
+    }
+
+    function render() {
+      pick.disabled = busy || closed || files.length >= 5;
+      list.replaceChildren(...files.map(file => {
+        const item = document.createElement("li");
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = file.name;
+        const size = document.createElement("small");
+        size.textContent = file.size < 1024 ? file.size + " 字节" : Math.ceil(file.size / 1024) + " KB";
+        name.append(size);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "remove";
+        button.textContent = "移除";
+        button.setAttribute("aria-label", "移除 " + file.name);
+        button.disabled = busy || closed;
+        button.onclick = () => operate(async () => {
+          files = await request(api + "/" + file.id, { method: "DELETE", headers: { "X-Autoloop-Upload": "1" } });
+        });
+        item.append(name, button);
+        return item;
+      }));
+    }
+
+    async function operate(work) {
+      busy = true;
+      render();
+      try {
+        await work();
+        announce(files.length ? "附件已关联。返回飞书任务卡片后点击「提交任务」。" : "选择文件后将自动上传。");
+      } catch (error) {
+        announce(error instanceof TypeError ? "无法连接 Autoloop，请确认桌面端正在运行。" : error.message, true);
+      } finally {
+        busy = false;
+        render();
+      }
+    }
+
+    pick.onclick = () => picker.click();
+    picker.onchange = () => {
+      const chosen = Array.from(picker.files);
+      picker.value = "";
+      if (!chosen.length) return;
+      void operate(async () => {
+        if (chosen.length + files.length > 5) throw new Error("一项任务最多上传 5 个附件。");
+        for (const file of chosen) {
+          if (file.size > 20 * 1024 * 1024) throw new Error(file.name + " 超过 20 MB。");
+          announce("正在上传 " + file.name + "…");
+          files = await request(api, {
+            method: "POST",
+            headers: { "X-Autoloop-Upload": "1", "X-Autoloop-Filename": encodeURIComponent(file.name) },
+            body: file,
+          });
+          render();
+        }
+      });
+    };
+    void operate(async () => { files = await request(api); });
+  </script>
+</body>
+</html>

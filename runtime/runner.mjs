@@ -24,6 +24,15 @@ const totalUsage = (previous = {}, update = {}) => Object.fromEntries([...new Se
 async function atomic(file, data) { const temporary = `${file}.${randomUUID()}.tmp`; try { await writeFile(temporary, JSON.stringify(data, null, 2), { mode: 0o600 }); await replaceFile(temporary, file); } finally { await unlink(temporary).catch(() => {}); } }
 const receipt = (summary, ask) => `${summary}${ask ? `\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] })}\n\`\`\`` : ""}`;
 
+function feishuAttachments(home, files) {
+  if (!Array.isArray(files) || !files.length) return [];
+  const directory = path.resolve(home, "desk", "feishu-attachments");
+  if (files.some(file => typeof file?.name !== "string" || typeof file.path !== "string" || !path.isAbsolute(file.path) ||
+    path.relative(directory, path.dirname(file.path)) || !Number.isSafeInteger(file.size) || file.size < 0))
+    throw new Error("飞书任务的附件信息无效。");
+  return files;
+}
+
 export async function runFlow(options, hooks = {}) {
   const emit = hooks.emit || output;
   const callAgent = hooks.callAgent || executeAgent;
@@ -127,6 +136,8 @@ export async function runFlow(options, hooks = {}) {
           const selectedAccess = workspaceAccess(dispatch.workspaceAccess);
           if (selectedAccess && !test) run.workspaceAccess = selectedAccess;
           cardRequest.detail = dispatch.text;
+          const attachments = feishuAttachments(options.home, dispatch.attachments);
+          if (attachments.length) cardRequest.attachments = attachments;
         }
         run.input = cardRequest.detail;
       }
@@ -180,6 +191,11 @@ export async function runFlow(options, hooks = {}) {
       }
       if (run.events?.length && run.workflow.fields.some(field => field.name === "events" && field.type === "list")) {
         run.initialState.events = run.events;
+      }
+      const attachments = run.events?.find(event => event.source === feishuSource && event.attachments)?.attachments;
+      if (attachments && run.initialState.attachments === undefined &&
+          run.workflow.fields.some(field => field.name === "attachments" && field.type === "list")) {
+        run.initialState.attachments = attachments;
       }
       if (run.followupId && run.workflow.fields.some(field => field.name === "events" && field.type === "list")) {
         run.initialState.events = [{

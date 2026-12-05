@@ -5,6 +5,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { FeishuConnection } from "../backend/feishu.mjs";
+import { feishuUploadLinks } from "../backend/feishu-upload.mjs";
+import { feishuDispatchPrefix } from "../shared/feishu.mjs";
 
 const credentials = {
   client_id: "cli_registrationfixture",
@@ -33,7 +35,7 @@ async function setup(t) {
   const registration = {};
   const transport = { attempts: [], menuSettings: [], publishAttempts: 0, privateCards: [], chatCards: [] };
   const options = {
-    desk, secureStorage,
+    desk, secureStorage, uploadPort: 0, uploadOrigin: "",
     registerApp: input => new Promise((resolve, reject) => {
       registration.input = input;
       registration.resolve = resolve;
@@ -66,10 +68,103 @@ async function setup(t) {
   connection.pollSoon = () => {};
   t.after(async () => {
     connection.close();
+    await connection.closeUploads();
     await rm(home, { recursive: true, force: true });
   });
   return { connection, registration, transport, options };
 }
+
+test("task card uploads survive a desktop restart and attach only to the submitted card", async t => {
+  const { connection, options } = await setup(t);
+  const workspace = { id: "e4e6d81a-8450-40d8-9ec0-94c59d6c5464", name: "工作区", cwd: options.desk.home };
+  const workflow = { id: "attachment-flow", name: "处理附件", cwd: workspace.cwd };
+  options.desk.feishuWorkspaces = async () => [workspace];
+  options.desk.platform.read = async () => ({ workflows: [{ id: workflow.id, enabled: true, published: workflow }] });
+  await connection.loaded;
+  await connection.save({
+    enabled: true, owner: "ou_scanner", chat: "oc_scanner", appId: credentials.client_id,
+    appSecret: connection.encrypt(credentials.client_secret), sourceKey: connection.encrypt("fixture_source_key"), deliveries: [],
+  });
+  await connection.startSaved();
+  const forms = [];
+  connection.transport.sendCard = async (_chat, card) => {
+    const id = `om_task_${forms.length + 1}`;
+    forms.push({ id, card });
+    return { message_id: id };
+  };
+  await connection.sendTaskForm({ menuEventId: "attachment-card-a" });
+  await connection.sendTaskForm({ menuEventId: "attachment-card-b" });
+  await connection.sendTaskForm({ menuEventId: "attachment-card-a" });
+  assert.equal(forms.length, 2);
+  function uploadUrl(form) {
+    const button = form.card.body.elements.find(element => element.text?.content === "上传附件");
+    const behavior = button.behaviors[0];
+    assert.equal(behavior.type, "open_url");
+    assert.equal(behavior.android_url, "lark://msgcard/unsupported_action");
+    const link = new URL(behavior.pc_url);
+    assert.equal(link.searchParams.get("mode"), "sidebar-semi");
+    return new URL(link.searchParams.get("url"));
+  }
+  const [first, second] = forms.map(uploadUrl);
+  assert.equal(first.hostname, "127.0.0.1");
+  assert.notEqual(first.pathname, second.pathname);
+  const endpoint = page => page.href + "/files";
+  const send = (page, name, body, origin = page.origin) => fetch(endpoint(page), {
+    method: "POST", headers: { Origin: origin, "X-Autoloop-Upload": "1", "X-Autoloop-Filename": encodeURIComponent(name) }, body,
+  });
+  const page = await fetch(first);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /选择文件/);
+  assert.equal((await send(first, "bad.txt", "wrong origin", "https://invalid.example")).status, 403);
+  const saved = await send(first, "../资料.txt", "用于任务一的内容");
+  assert.equal(saved.status, 201);
+  const [file] = (await saved.json()).files;
+  assert.equal(file.name, "资料.txt");
+  assert.deepEqual((await (await fetch(endpoint(second))).json()).files, []);
+  const throwaway = await send(second, "临时文件.txt", "second card");
+  const [secondFile] = (await throwaway.json()).files;
+  const removed = await fetch(`${endpoint(second)}/${secondFile.id}`, {
+    method: "DELETE", headers: { Origin: second.origin, "X-Autoloop-Upload": "1" },
+  });
+  assert.deepEqual((await removed.json()).files, []);
+
+  connection.close();
+  await connection.closeUploads();
+  const restarted = new FeishuConnection({ ...options, uploadPort: Number(first.port) });
+  restarted.pollSoon = () => {};
+  t.after(async () => { restarted.close(); await restarted.closeUploads(); });
+  await restarted.startSaved();
+  await restarted.taskUploadServer();
+  assert.deepEqual((await (await fetch(endpoint(first))).json()).files, [file]);
+
+  const submit = form => restarted.cardAction({
+    operator: { open_id: "ou_scanner" },
+    context: { open_chat_id: "oc_scanner", open_message_id: form.id },
+    action: {
+      tag: "button",
+      value: form.card.body.elements[0].elements.find(element => element.name === "submit_task").behaviors[0].value,
+      form_value: { task: "读取材料", workflow: workflow.id, workspace_access: "edit" },
+    },
+  }, restarted.generation);
+  assert.match((await submit(forms[0])).toast.content, /已关联 1 个附件/);
+  assert.equal((await send(first, "late.txt", "too late")).status, 404);
+  assert.equal((await submit(forms[1])).toast.type, "success");
+  const [withFile, withoutFiles] = restarted.settings.deliveries.map(item =>
+    JSON.parse(item.dispatchDetail.slice(feishuDispatchPrefix.length)));
+  assert.equal(withFile.attachments.length, 1);
+  assert.equal(withFile.attachments[0].name, "资料.txt");
+  assert.equal(path.dirname(withFile.attachments[0].path), path.join(options.desk.home, "desk", "feishu-attachments"));
+  assert.equal(await readFile(withFile.attachments[0].path, "utf8"), "用于任务一的内容");
+  assert.equal(withoutFiles.attachments, undefined);
+});
+
+test("mobile upload links use the reachable HTTPS origin when configured", () => {
+  const links = feishuUploadLinks("http://127.0.0.1:53657", "https://upload.example", "fixture");
+  for (const client of ["default_url", "pc_url", "android_url", "ios_url"])
+    assert.equal(new URL(links[client]).searchParams.get("url"), "https://upload.example/feishu-upload/fixture");
+  assert.equal(new URL(links.pc_url).searchParams.get("mode"), "sidebar-semi");
+  assert.equal(new URL(links.android_url).searchParams.get("mode"), "window");
+});
 
 async function waitForStatus(connection, matches) {
   for (let i = 0; i < 100; i++) {

@@ -21,6 +21,8 @@ import { taskIntent, taskNumber, taskOf } from "../shared/task-identity.mjs";
 import { feishuWorkspaceAccess, workspaceAccess, workspaceAccessLabels } from "../shared/workspace-access.mjs";
 import { workflowFailure } from "../shared/workflow-retry.mjs";
 import { transformMarkdownProse } from "./feishu-markdown.mjs";
+import { FeishuUploadError, maxTaskAttachments, removeTaskAttachment, saveTaskAttachment,
+  startFeishuUpload, taskAttachmentPath } from "./feishu-upload.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
 const cardUpdateLifetime = 14 * lifetime;
@@ -136,13 +138,16 @@ export function privateMessage(event) {
 }
 
 export class FeishuConnection {
-  constructor({ desk, secureStorage, createTransport, capture, recognize = recognizeFeishuImages, renderGraph = renderWorkflowGraph, registerApp = registerFeishuApp }) {
+  constructor({ desk, secureStorage, createTransport, capture, recognize = recognizeFeishuImages, renderGraph = renderWorkflowGraph,
+    registerApp = registerFeishuApp, uploadPort = Number(process.env.AUTOLOOP_FEISHU_UPLOAD_PORT || 53657),
+    uploadOrigin = process.env.AUTOLOOP_FEISHU_UPLOAD_ORIGIN }) {
     this.desk = desk;
     this.secureStorage = secureStorage;
     this.capture = capture;
     this.recognize = recognize;
     this.renderGraph = renderGraph;
     this.registerApp = registerApp;
+    this.uploadSettings = { port: uploadPort, publicOrigin: uploadOrigin };
     this.createTransport = createTransport ?? (async options => (await import("./feishu-transport.mjs")).feishuTransport(options));
     this.file = path.join(desk.home, "desk", "feishu.json");
     this.operations = Promise.resolve();
@@ -337,7 +342,7 @@ export class FeishuConnection {
       this.cancelRegistration();
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, registeredByQr: undefined, registeredOwner: undefined, menuSetup: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, retryCards: null, continuationChoice: null }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, registeredByQr: undefined, registeredOwner: undefined, menuSetup: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, taskUploads: null, retryCards: null, continuationChoice: null }),
       };
       if (input.personalApp === true && !settings.registeredByQr && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
@@ -358,6 +363,8 @@ export class FeishuConnection {
           return;
         }
         await this.open(this.settings, secret, false);
+        if (Object.values(this.settings.taskUploads || {}).some(upload => !upload.submitted && Date.now() - upload.issuedAt < lifetime))
+          void this.taskUploadServer().catch(() => {});
       } catch {
         this.phase = "failed";
         this.problem = "无法恢复飞书连接，请在消息接入重新连接。";
@@ -504,7 +511,7 @@ export class FeishuConnection {
     }
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
-      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, retryCards: null, continuationChoice: null }) });
+      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, taskUploads: null, retryCards: null, continuationChoice: null }) });
       this.pairing = null;
       this.pollSoon();
       return;
@@ -792,6 +799,60 @@ export class FeishuConnection {
     return sent;
   }
 
+  taskUploadServer() {
+    this.uploadServer ||= startFeishuUpload({
+      ...this.uploadSettings,
+      files: token => this.activeTaskUpload(token)?.[1].files,
+      addFile: (token, name, bytes) => this.queue(() => this.addTaskAttachment(token, name, bytes)),
+      removeFile: (token, id) => this.queue(() => this.removeTaskAttachment(token, id)),
+    }).catch(error => {
+      this.uploadServer = null;
+      throw error;
+    });
+    return this.uploadServer;
+  }
+
+  closeUploads() {
+    const server = this.uploadServer;
+    this.uploadServer = null;
+    return server?.then(upload => upload.close()).catch(() => {});
+  }
+
+  activeTaskUpload(token) {
+    if (!this.transport || !this.settings.enabled) return;
+    return Object.entries(this.settings.taskUploads || {}).find(([, draft]) => draft.token === token &&
+      isFeishuMessageId(draft.messageId) && !draft.submitted && Date.now() - draft.issuedAt < lifetime &&
+      draft.owner === this.settings.owner && draft.chat === this.settings.chat);
+  }
+
+  async addTaskAttachment(token, name, bytes) {
+    const entry = this.activeTaskUpload(token);
+    if (!entry) throw new FeishuUploadError(404, "上传链接无效、已过期或任务已提交。");
+    const [key, draft] = entry;
+    if (draft.files.length >= maxTaskAttachments) throw new FeishuUploadError(409, "一项任务最多上传 5 个附件。");
+    const file = await saveTaskAttachment(this.desk.home, name, bytes);
+    const files = [...draft.files, file];
+    try {
+      await this.save({ ...this.settings, taskUploads: { ...this.settings.taskUploads, [key]: { ...draft, files } } });
+    } catch (error) {
+      await removeTaskAttachment(this.desk.home, file);
+      throw error;
+    }
+    return files;
+  }
+
+  async removeTaskAttachment(token, id) {
+    const entry = this.activeTaskUpload(token);
+    if (!entry) throw new FeishuUploadError(404, "上传链接无效、已过期或任务已提交。");
+    const [key, draft] = entry;
+    const file = draft.files.find(item => item.id === id);
+    if (!file) return draft.files;
+    const files = draft.files.filter(item => item !== file);
+    await this.save({ ...this.settings, taskUploads: { ...this.settings.taskUploads, [key]: { ...draft, files } } });
+    await removeTaskAttachment(this.desk.home, file);
+    return files;
+  }
+
   async sendTaskForm({ replyId, menuEventId }) {
     const { transport } = this;
     const { appId, chat, taskMenuEvents = [] } = this.settings;
@@ -804,14 +865,29 @@ export class FeishuConnection {
       const workflows = platform.workflows.filter(isWorkflowEnabled).map(({ published }) => ({
         id: published.id, name: published.name, defaultWorkspaceId: defaultFeishuWorkspace(workspaces, published.cwd)?.id,
       }));
-      const form = taskCard(workspaces, Date.now(), workflows);
-      if (replyId) await transport.reply(replyId, "", stableId(`task-card:${replyId}`), form);
-      else {
-        const sent = await this.sendMenuCard(transport, form, eventKey || randomUUID());
-        if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务卡片编号");
-        if (eventKey) await this.save({ ...this.settings, taskMenuEvents: [...taskMenuEvents, eventKey].slice(-100) });
-      }
-      this.problem = "";
+      const key = eventKey || (replyId ? stableId(`task-card:${replyId}`) : randomUUID());
+      const now = Date.now();
+      const drafts = Object.fromEntries(Object.entries(this.settings.taskUploads || {})
+        .filter(([, draft]) => now - draft.issuedAt < lifetime));
+      const server = workspaces.length ? await this.taskUploadServer().catch(() => null) : null;
+      if (transport !== this.transport) return;
+      const draft = server && (drafts[key] || {
+        token: randomBytes(32).toString("base64url"), issuedAt: now, files: [],
+      });
+      if (draft && !drafts[key])
+        await this.save({ ...this.settings, taskUploads: { ...drafts, [key]: draft } });
+      const form = taskCard(workspaces, draft?.issuedAt ?? now, workflows, draft ? server.links(draft.token) : undefined);
+      const sent = replyId ? await transport.reply(replyId, "", key, form) : await this.sendMenuCard(transport, form, key);
+      if ((draft || !replyId) && !isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务卡片编号");
+      if ((draft && !draft.messageId) || eventKey)
+        await this.save({
+          ...this.settings,
+          ...(draft && !draft.messageId && { taskUploads: { ...drafts, [key]: {
+            ...draft, messageId: sent.message_id, owner: this.settings.owner, chat: this.settings.chat,
+          } } }),
+          ...(eventKey && { taskMenuEvents: [...taskMenuEvents, eventKey].slice(-100) }),
+        });
+      this.problem = workspaces.length && !server ? "附件上传服务暂时无法启动。请检查本机端口或上传域名配置。" : "";
     } catch (error) {
       this.problem = error.code === "FEISHU_ACCESS_POLICY" ? error.message : "飞书任务卡片发送失败，请检查机器人发送消息权限后重试。";
     }
@@ -969,8 +1045,14 @@ export class FeishuConnection {
     if (selectedAccess != null && !workspaceAccess(selectedAccess))
       return cardToast("error", "请选择有效的工作区权限。");
     const access = selectedAccess ?? workspace.workspaceAccess ?? "edit";
-    const dispatchDetail = feishuDispatchDetail(workflow?.id, text, { workspaceAccess: access });
-    if (dispatchDetail === null) return cardToast("error", taskTooLong);
+    const upload = Object.entries(this.settings.taskUploads || {}).find(([, draft]) =>
+      draft.messageId === id && draft.issuedAt === issuedAt && draft.owner === this.settings.owner && draft.chat === this.settings.chat);
+    if (action.value.attachmentUpload && !upload) return cardToast("error", "附件会话已失效，请重新打开「任务发布」。");
+    const attachments = upload?.[1].files.map(file => ({
+      name: file.name, size: file.size, path: taskAttachmentPath(this.desk.home, file),
+    }));
+    const dispatchDetail = feishuDispatchDetail(workflow?.id, text, { workspaceAccess: access, attachments });
+    if (dispatchDetail === null) return cardToast("error", attachments?.length ? "任务内容和附件路径合计过长，请缩短任务描述。" : taskTooLong);
     if (!workflow && (platform.router.mode !== "agent" || !platform.agents.some(agent => agent.id === platform.router.agentId && isConnectedAgent(agent))))
       return cardToast("error", "请先在 Autoloop 的「Agent → 调度设置」选定调度 Agent。");
     const now = Date.now();
@@ -981,9 +1063,14 @@ export class FeishuConnection {
       id, text, task: text, uuid: randomUUID(), at: now, workspace, workspaceAccess: access, dispatchDetail,
       trackProgress: true, ...(workflow && { workflow: { id: workflow.id, name: workflow.name } }),
     });
-    await this.save({ ...this.settings, deliveries });
+    await this.save({
+      ...this.settings, deliveries,
+      ...(upload && { taskUploads: { ...this.settings.taskUploads, [upload[0]]: { ...upload[1], submitted: true } } }),
+    });
     this.pollSoon();
-    return cardToast("success", "任务已提交，完成后会在这里收到结果。");
+    return cardToast("success", attachments?.length
+      ? `任务已提交，已关联 ${attachments.length} 个附件。`
+      : "任务已提交，完成后会在这里收到结果。");
   }
 
   async acceptTaskPermission(event, generation, appId, expired) {

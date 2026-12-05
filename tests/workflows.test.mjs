@@ -11,6 +11,7 @@ import { executeAgent } from "../runtime/agent-call.mjs";
 import { resolveLaunch } from "../backend/external-agents.mjs";
 import { DeskService } from "../backend/service.mjs";
 import { statusCard } from "../backend/feishu-cards.mjs";
+import { feishuDispatchDetail, feishuSource, feishuWorkspaceEvent } from "../shared/feishu.mjs";
 import { syncFeishuApprovals } from "../backend/feishu-approvals.mjs";
 import { taskRunResult } from "../backend/feishu-run-results.mjs";
 import { addExecutionApproval, prepareBasicDevelopment } from "../scripts/basic-development-approval.mjs";
@@ -624,6 +625,32 @@ test("Harness receives a long workflow prompt byte-for-byte on stdin", async t =
     agent: { ...f.agent, launch: { executable: process.execPath, args: [fake] } } };
   assert.equal((await executeAgent(job)).text, createHash("sha256").update(prompt).digest("hex"));
 });
+test("a Feishu card attachment is readable through the workflow attachment field", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.home, "desk", "feishu-attachments");
+  await mkdir(directory);
+  const attachment = { name: "资料.txt", path: path.join(directory, "fixture-资料.txt"), size: Buffer.byteLength("附件内容") };
+  await writeFile(attachment.path, "附件内容");
+  f.workflow.fields.push({ name: "attachments", type: "list", default: [], reducer: "replace" });
+  f.workflow.nodes[0].code = 'from pathlib import Path\nreturn {"output": Path(state["attachments"][0]["path"]).read_text(encoding="utf-8")}';
+  await f.save();
+  const context = path.join(f.home, "feishu-context.json");
+  await writeFile(context, JSON.stringify({
+    answers: [],
+    events: [{
+      source: feishuSource, type: feishuWorkspaceEvent("e4e6d81a-8450-40d8-9ec0-94c59d6c5464"),
+      detail: feishuDispatchDetail(f.workflow.id, "读取附件", { workspaceAccess: "edit", attachments: [attachment] }),
+    }],
+  }));
+  const result = await f.invoke({ workflow: "auto", context });
+  assert.equal(result.error, undefined);
+  assert.equal(result.text, "附件内容");
+  const record = JSON.parse(await readFile(path.join(f.home, "desk/runs/flow-test/run.json")));
+  assert.deepEqual(record.initialState.attachments, [attachment]);
+  assert.deepEqual(record.events[0].attachments, [attachment]);
+  assert.equal(record.input, "读取附件");
+});
+
 test("real LangGraph runs generated Python and checkpoints the result", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   f.settings.router.mode = "agent"; await f.save();
