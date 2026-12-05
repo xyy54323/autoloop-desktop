@@ -75,7 +75,7 @@ async function setup(t) {
 
 
 async function taskCardFixture(t, matchAttachments) {
-  const { connection, options } = await setup(t);
+  const { connection, options, transport } = await setup(t);
   connection.matchAttachments = matchAttachments;
   const workspace = { id: "e4e6d81a-8450-40d8-9ec0-94c59d6c5464", name: "工作区", cwd: options.desk.home };
   const workflow = { id: "attachment-flow", name: "处理附件", cwd: workspace.cwd };
@@ -128,7 +128,7 @@ async function taskCardFixture(t, matchAttachments) {
     const planned = connection.settings.deliveries.find(item => item.id === form.id);
     return planned && JSON.parse(planned.dispatchDetail.slice(feishuDispatchPrefix.length));
   };
-  return { connection, options, forms, receive, submit, plan, replies, downloaded, workspace, workflow };
+  return { connection, options, transport, forms, receive, submit, plan, replies, downloaded, workspace, workflow };
 }
 
 test("task submission matches native files without changing the selected workflow or using the newest card", async t => {
@@ -161,6 +161,7 @@ test("task submission matches native files without changing the selected workflo
   const automatic = await plan(forms[1]);
   assert.equal(automatic.workflowId, undefined);
   assert.deepEqual(automatic.attachments.map(file => file.name), ["手册.pdf"]);
+  assert(automatic.routerHistory.some(turn => turn.text.includes("根据报价单.xlsx做比价")));
   assert.deepEqual(matches.map(match => match.files.map(file => file.name)), [["报价单.xlsx", "手册.pdf"], ["手册.pdf"]]);
   assert(matches.every(match => match.files.every(file => Object.keys(file).sort().join(",") === "id,name")));
   assert.deepEqual(downloaded, ["om_quote", "om_guide"]);
@@ -174,6 +175,29 @@ test("task submission matches native files without changing the selected workflo
   assert.deepEqual(restarted.settings.taskFiles.map(file => file.usedBy), forms.map(form => form.id));
 });
 
+test("asking what this is uses the only shared video without asking for a filename", async t => {
+  const matchedTasks = [];
+  const { connection, forms, receive, submit, plan, replies, downloaded, workflow } =
+    await taskCardFixture(t, async ({ task }) => {
+      matchedTasks.push(task);
+      return task.includes("天气") ? { ids: [] } : { uncertain: true };
+    });
+  await connection.sendTaskForm({ menuEventId: "older-video-card" });
+  await connection.sendTaskForm({ menuEventId: "weather-card" });
+  await receive("om_video", "wx_camera_1795615845148.mp4");
+  assert.equal((await submit(forms[1], "查询明天的天气")).toast.type, "success");
+  assert.equal((await plan(forms[1])).attachments, undefined);
+  assert.deepEqual(downloaded, []);
+
+  assert.equal((await submit(forms[0], "这个是什么？")).toast.type, "success");
+  const result = await plan(forms[0]);
+  assert.equal(result.workflowId, workflow.id);
+  assert.deepEqual(result.attachments.map(file => file.name), ["wx_camera_1795615845148.mp4"]);
+  assert.equal(await readFile(result.attachments[0].path, "utf8"), "om_video");
+  assert.deepEqual(matchedTasks, ["查询明天的天气"]);
+  assert.deepEqual(replies, []);
+});
+
 test("ambiguous same-name attachments prompt only on ambiguity and allow explicit resubmission", async t => {
   let options;
   const { connection, forms, receive, submit, plan, replies, downloaded } =
@@ -182,14 +206,14 @@ test("ambiguous same-name attachments prompt only on ambiguity and allow explici
   await receive("om_first", "报价单.xlsx");
   await receive("om_second", "报价单.xlsx");
   const [form] = forms;
-  assert.equal((await submit(form, "根据报价单比价")).toast.type, "success");
+  assert.equal((await submit(form, "这个是什么？")).toast.type, "success");
   assert.equal(await plan(form), undefined);
   assert.deepEqual(downloaded, []);
   assert.equal(connection.settings.taskForms[form.id].submitted, false);
   await connection.poll();
   assert.equal(replies.length, 1);
   assert.equal(replies[0].id, form.id);
-  assert.match(replies[0].text, /附件编号/);
+  assert.match(replies[0].text, /你想用哪份/);
   assert(replies[0].text.includes(options[1].id));
 
   assert.equal((await submit(form, `根据报价单比价。附件编号 ${options[1].id}`)).toast.type, "success");
@@ -214,17 +238,62 @@ test("a file explicitly replying to a task card stays with that card", async t =
   assert.deepEqual(downloaded, ["om_targeted"]);
 });
 
+test("a chat reply continues the same card and attachment after a desktop restart", async t => {
+  let matcherHistory;
+  const { connection, options, forms, receive, submit, plan, replies } =
+    await taskCardFixture(t, async ({ conversation }) => {
+      matcherHistory = conversation;
+      return { uncertain: true };
+    });
+  await connection.save({ ...connection.settings, conversation: [{ role: "user", text: "我在检查新买的设备" }] });
+  await connection.sendTaskForm({ menuEventId: "shared-context-card" });
+  await receive("om_device", "wx_camera_fixture.mp4");
+  assert.equal((await submit(forms[0], "识别设备的型号")).toast.type, "success");
+  assert.equal(await plan(forms[0]), undefined);
+  assert(matcherHistory.some(turn => turn.text === "我在检查新买的设备"));
+  await connection.poll();
+  assert.match(replies[0].text, /你想用哪份/);
+  connection.close();
+  const restarted = new FeishuConnection(options);
+  restarted.pollSoon = () => {};
+  t.after(() => restarted.close());
+  await restarted.startSaved();
+  const downloaded = [];
+  restarted.transport.downloadFile = async id => { downloaded.push(id); return Buffer.from("fixture-video"); };
+  const reply = privateEvent("ou_scanner", "scoped_reply", "就这个文件提交就行");
+  reply.message.chat_id = "oc_scanner";
+  await restarted.receive(reply, restarted.generation);
+  restarted.planNextMessage();
+  for (let attempt = 0; restarted.planning && attempt < 100; attempt++) await setTimeout(10);
+  await restarted.planNextTaskAttachments();
+  const record = restarted.settings.deliveries.find(item => item.id === forms[0].id);
+  const detail = JSON.parse(record.dispatchDetail.slice(feishuDispatchPrefix.length));
+  assert.equal(detail.text, "识别设备的型号");
+  assert.equal(detail.workflowId, "attachment-flow");
+  assert.deepEqual(detail.attachments.map(file => file.name), ["wx_camera_fixture.mp4"]);
+  assert.deepEqual(downloaded, ["om_device"]);
+  assert(restarted.settings.conversation.some(turn => turn.text === "就这个文件提交就行"));
+  assert(restarted.settings.conversation.some(turn => turn.text.includes("识别设备的型号")));
+  assert(restarted.settings.conversation.some(turn => turn.text.includes("你想用哪份")));
+  await restarted.receive(reply, restarted.generation);
+  assert.equal(restarted.settings.deliveries.filter(item => item.id === forms[0].id).length, 1);
+});
+
 test("attachment matching uses the configured Agent and rejects IDs outside the inbox", async t => {
   const { options } = await setup(t);
   options.desk.platform.read = async () => ({
     router: { mode: "agent", agentId: "codex" },
     agents: [{ id: "codex", enabled: true, installed: true, access: "full", timeout: 30 }],
   });
-  const input = { desk: options.desk, task: "分析报价单", files: [{ id: "AB123456", name: "报价单.xlsx" }], limit: 1 };
+  const input = {
+    desk: options.desk, task: "分析报价单", files: [{ id: "AB123456", name: "报价单.xlsx" }], limit: 1,
+    conversation: [{ role: "user", text: "先核对每家供应商的报价" }],
+  };
   const run = text => async job => {
     assert.equal(job.agent.id, "codex");
     assert.equal(job.agent.access, "read");
     assert.match(job.prompt, /报价单\.xlsx/);
+    assert.match(job.prompt, /先核对每家供应商的报价/);
     return { text };
   };
   assert.deepEqual(await matchFeishuAttachments(input, run('{"status":"matched","ids":["AB123456"]}')), { ids: ["AB123456"] });
@@ -284,7 +353,7 @@ test("Feishu QR creates an app with bot permissions and processes only the scann
   assert.equal(connected.registration, null);
   assert.equal(connected.hasSecret, true);
   assert.equal(connected.needsQrVerification, false);
-  assert.deepEqual(transport.menuSettings[0].map(menu => menu.name), ["任务进度", "任务发布"]);
+  assert.deepEqual(transport.menuSettings[0].map(menu => menu.name), ["任务进度", "任务发布", "新会话"]);
   assert.equal(transport.publishAttempts, 1);
   assert(!JSON.stringify(connected).includes(credentials.client_secret));
   assert.deepEqual(transport.attempts, [[credentials.client_id, credentials.client_secret]]);
@@ -461,4 +530,47 @@ test("the scanner can click the first native menu without sending a private mess
   await connection.receiveBotMenu(menu("ou_scanner", progress, "second_click"), connection.generation);
   assert.equal(transport.chatCards.length, 1);
   assert.equal(transport.chatCards[0].chat, "oc_scanner");
+});
+
+test("only the bound user's new conversation menu resets chat, attachments and pending questions", async t => {
+  const { connection, options, transport, forms, receive, submit, plan } =
+    await taskCardFixture(t, async () => ({ uncertain: true }));
+  await connection.save({ ...connection.settings, registeredByQr: true });
+  await connection.sendTaskForm({ menuEventId: "previous-context-card" });
+  await receive("om_previous_file", "previous.pdf");
+  assert.equal((await submit(forms[0], "请分析资料")).toast.type, "success");
+  assert.equal(await plan(forms[0]), undefined);
+  await connection.poll();
+  const old = connection.settings.conversation;
+  const event = owner => ({
+    header: { app_id: credentials.client_id, event_id: "reset-1" },
+    event: { event_key: "autoloop_new_conversation", operator: { operator_id: { open_id: owner } } },
+  });
+  await connection.receiveBotMenu(event("ou_elsewhere"), connection.generation);
+  assert.deepEqual(connection.settings.conversation, old);
+  const typed = privateEvent("ou_scanner", "typed_reset", "新会话");
+  typed.message.chat_id = "oc_scanner";
+  await connection.receive(typed, connection.generation);
+  assert(connection.settings.conversation.length > old.length);
+  await connection.receiveBotMenu(event("ou_scanner"), connection.generation);
+  const contextId = connection.settings.contextId;
+  assert(contextId);
+  assert.deepEqual(connection.settings.conversation, []);
+  assert.deepEqual(connection.settings.taskFiles, []);
+  assert.equal((await submit(forms[0], "请分析资料")).toast.type, "error");
+  const user = privateEvent("ou_scanner", "new-context", "这是新的问题");
+  user.message.chat_id = "oc_scanner";
+  user.message.create_time = String(connection.settings.contextStartedAt + 1);
+  await connection.receive(user, connection.generation);
+  await connection.receiveBotMenu(event("ou_scanner"), connection.generation);
+  assert.equal(connection.settings.conversation[0].text, "这是新的问题");
+  connection.close();
+  const restarted = new FeishuConnection(options);
+  restarted.pollSoon = () => {};
+  t.after(() => restarted.close());
+  await restarted.startSaved();
+  assert.equal(restarted.settings.contextId, contextId);
+  assert.equal(restarted.settings.conversation[0].text, "这是新的问题");
+  assert.equal(restarted.settings.menuVersion, 2);
+  assert.deepEqual(transport.menuSettings[0].map(item => item.name), ["任务进度", "任务发布", "新会话"]);
 });

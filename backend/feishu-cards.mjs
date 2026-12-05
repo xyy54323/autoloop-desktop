@@ -199,6 +199,10 @@ export function taskPermissionCard({ requestId, task, workspace, workflow }) {
   ]);
 }
 
+export function newConversationCard() {
+  return card("新会话", "blue", [paragraph("接下来会使用新的对话上下文。")]);
+}
+
 function continuationForm(legacy = false) {
   const submit = { action: "continue_task" };
   const selectAccess = { action: "select_continuation_access" };

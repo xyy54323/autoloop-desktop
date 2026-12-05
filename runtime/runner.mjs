@@ -133,6 +133,8 @@ export async function runFlow(options, hooks = {}) {
             run.workflowId = dispatch.workflowId;
             selectedByFeishu = true;
           }
+          if (!selectedByFeishu && Array.isArray(dispatch.routerHistory))
+            run.feishuRouterHistory = dispatch.routerHistory;
           const selectedAccess = workspaceAccess(dispatch.workspaceAccess);
           if (selectedAccess && !test) run.workspaceAccess = selectedAccess;
           cardRequest.detail = dispatch.text;
@@ -157,7 +159,9 @@ export async function runFlow(options, hooks = {}) {
           const agent = run.agents.find(agent => agent.id === run.router.agentId && isConnectedAgent(agent));
           if (!agent) throw new Error("调度 Agent 未接入，请在调度设置中选择外部 Agent");
           const catalog = run.catalog.map(workflow => ({ id: workflow.id, name: workflow.name, description: workflow.description || "" }));
-          const prompt = `${run.router.instruction}\n你只负责分配，不执行任务，不调用工具。不允许修改目录、读取文件或执行业务。\n只能从候选清单选择一个 id。只输出 JSON：{"workflow_id":"候选 id","reason":"原因"}。\n候选清单：${JSON.stringify(catalog)}\n待分配任务：${JSON.stringify(run.input)}`;
+          const history = run.feishuRouterHistory?.length
+            ? `\n飞书私聊上下文（仅用于理解本次任务）：${JSON.stringify(run.feishuRouterHistory)}` : "";
+          const prompt = `${run.router.instruction}\n你只负责分配，不执行任务，不调用工具。不允许修改目录、读取文件或执行业务。\n只能从候选清单选择一个 id。只输出 JSON：{"workflow_id":"候选 id","reason":"原因"}。\n候选清单：${JSON.stringify(catalog)}${history}\n待分配任务：${JSON.stringify(run.input)}`;
           const result = await callAgent({ agent: { ...agent, access: "read" }, core: options.core, cwd: run.cwd, prompt, cacheFile: path.join(directory, "router-agent.json") });
           Object.assign(usage, totalUsage(usage, result.usage));
           const object = result.text.match(/\{[\s\S]*\}/)?.[0];

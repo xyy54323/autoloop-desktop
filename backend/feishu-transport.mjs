@@ -128,8 +128,8 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onB
     },
     publishMenus() {
       return send(`/application/v7/applications/${encodeURIComponent(appId)}/publish`, {
-        remark: "扫码接入 Autoloop，启用原生任务菜单",
-        changelog: "新增任务进度与任务发布菜单",
+        remark: "Autoloop 原生菜单",
+        changelog: "任务进度、任务发布和新会话",
         mobile_default_ability: "bot", pc_default_ability: "bot",
       }, "POST");
     },

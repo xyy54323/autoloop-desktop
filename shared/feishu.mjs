@@ -6,12 +6,25 @@ export const feishuWorkspaceEvent = id => `workspace.${id}`;
 export const feishuDispatchPrefix = "autoloop:feishu-dispatch\n";
 export const feishuEventDetailLimit = 4000;
 
-export function feishuDispatchDetail(workflowId, text, { userRequest, imageNotes, workspaceAccess, attachments } = {}) {
-  const detail = feishuDispatchPrefix + JSON.stringify({
+export function feishuDispatchDetail(workflowId, text, { userRequest, imageNotes, workspaceAccess, attachments, routerHistory } = {}) {
+  const dispatch = {
     workflowId, text, ...(userRequest && { userRequest }), ...(imageNotes && { imageNotes }),
     ...(workspaceAccess && { workspaceAccess }), ...(attachments?.length && { attachments }),
-  });
-  return Array.from(detail).length <= feishuEventDetailLimit ? detail : null;
+  };
+  let detail = feishuDispatchPrefix + JSON.stringify(dispatch);
+  if (Array.from(detail).length > feishuEventDetailLimit) return null;
+  if (!workflowId && routerHistory?.length) {
+    const history = [];
+    for (const turn of routerHistory.slice(-12).reverse()) {
+      if (!turn.text?.trim()) continue;
+      const truncated = { role: turn.role, text: Array.from(turn.text).slice(0, 350).join("") };
+      const candidate = feishuDispatchPrefix + JSON.stringify({ ...dispatch, routerHistory: [truncated, ...history] });
+      if (Array.from(candidate).length > feishuEventDetailLimit) break;
+      history.unshift(truncated);
+      detail = candidate;
+    }
+  }
+  return detail;
 }
 
 export function feishuWorkspace(rule) {
