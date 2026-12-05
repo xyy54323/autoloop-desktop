@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { constants, copyFile, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { feishuDispatchDetail, feishuEvent, feishuEventDetailLimit, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
@@ -47,6 +47,7 @@ const registrationErrors = {
   expired_token: "二维码已过期。重新打开开关获取新二维码。",
   unsupported_brand: "请用飞书账号扫码。当前接入仅支持飞书。",
 };
+const unreadableCredential = "本机无法解密已保存的飞书凭据。请重新打开开关，用飞书扫码接入。";
 const stableId = value => createHash("sha256").update(value).digest("hex").slice(0, 40);
 const trackedTask = item => Boolean((item.direct || item.trackProgress) && item.workspace && !item.response && !item.permissionChoice);
 const imageReadError = error => ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_IMAGE", "DSH_IMAGE_MODEL"].includes(error.code)
@@ -205,7 +206,11 @@ export class FeishuConnection {
   }
 
   encrypt(value) { return this.secureStorage.encryptString(value).toString("base64"); }
-  decrypt(value) { return this.secureStorage.decryptString(Buffer.from(value, "base64")); }
+  readCredential(value) {
+    if (!value) return "";
+    try { return this.secureStorage.decryptString(Buffer.from(value, "base64")); }
+    catch { return ""; }
+  }
 
   assertStorage() {
     if (!this.secureStorage.isEncryptionAvailable() || this.secureStorage.getSelectedStorageBackend?.() === "basic_text")
@@ -217,13 +222,18 @@ export class FeishuConnection {
     return this.queue(async () => {
       this.assertStorage();
       if (this.settings.appSecret || this.registration) return this.status();
-      const attempt = { controller: new AbortController(), view: { phase: "requesting" } };
-      this.registration = attempt;
-      this.phase = "disconnected";
-      this.problem = "";
-      void this.register(attempt);
-      return this.status();
+      return this.beginRegistration();
     });
+  }
+
+  beginRegistration(replacing = false) {
+    if (this.registration) return this.status();
+    const attempt = { controller: new AbortController(), view: { phase: "requesting" }, replacing };
+    this.registration = attempt;
+    this.phase = "disconnected";
+    this.problem = replacing ? "旧凭据在当前系统上无法读取。扫码会创建新的飞书应用，旧接入记录会备份到本机。" : "";
+    void this.register(attempt);
+    return this.status();
   }
 
   cancelRegistration() {
@@ -285,8 +295,12 @@ export class FeishuConnection {
       if (this.registration !== attempt) return;
       const { client_id: appId, client_secret: secret, user_info: user } = credentials;
       attempt.view = { phase: "connecting" };
+      if (attempt.replacing) await copyFile(this.file, `${this.file}.${randomUUID()}.bak`, constants.COPYFILE_EXCL);
+      const previous = attempt.replacing && appId !== this.settings.appId
+        ? { sourceKey: this.settings.sourceKey, deliveries: [] }
+        : this.settings;
       const settings = {
-        ...this.settings, appId, appSecret: this.encrypt(secret), registeredByQr: true, menuSetup: "configure",
+        ...previous, appId, appSecret: this.encrypt(secret), registeredByQr: true, menuSetup: "configure",
         registeredOwner: validOpenId(user?.open_id) ? user.open_id : undefined,
       };
       await this.save({ ...settings, enabled: false });
@@ -318,7 +332,8 @@ export class FeishuConnection {
       if (!supplied && !(sameApp && this.settings.appSecret)) throw new Error("请填写 App Secret。");
       if (!sameApp && (this.settings.deliveries.some(item => !item.doneAt) || this.settings.resultPages?.length))
         throw new Error("请等待当前飞书任务回复后再换应用。");
-      const secret = supplied || this.decrypt(this.settings.appSecret);
+      const secret = supplied || this.readCredential(this.settings.appSecret);
+      if (!secret) return this.beginRegistration(true);
       this.cancelRegistration();
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
@@ -336,7 +351,13 @@ export class FeishuConnection {
       if (!this.settings.enabled) return;
       try {
         this.assertStorage();
-        await this.open(this.settings, this.decrypt(this.settings.appSecret), false);
+        const secret = this.readCredential(this.settings.appSecret);
+        if (!secret) {
+          this.phase = "failed";
+          this.problem = unreadableCredential;
+          return;
+        }
+        await this.open(this.settings, secret, false);
       } catch {
         this.phase = "failed";
         this.problem = "无法恢复飞书连接，请在消息接入重新连接。";
@@ -362,9 +383,11 @@ export class FeishuConnection {
       if (verify) await transport.verify();
       let { rules, revision } = await this.desk.configuration();
       if (rules.sources[feishuSource]?.adapter) throw new Error("本机飞书事件来源已被其他接入使用。");
-      if (!settings.sourceKey) {
+      let sourceKey = this.readCredential(settings.sourceKey);
+      if (!sourceKey) {
         await this.desk.request("/v1/state");
-        settings = { ...settings, sourceKey: this.encrypt(await this.desk.createFeishuSourceKey()) };
+        sourceKey = await this.desk.createFeishuSourceKey();
+        settings = { ...settings, sourceKey: this.encrypt(sourceKey) };
         // Save the key even if a concurrent edit delays source registration.
         await this.save({ ...settings, enabled: false });
         ({ rules, revision } = await this.desk.configuration());
@@ -373,7 +396,6 @@ export class FeishuConnection {
         await this.desk.mutate(revision, draft => { draft.sources[feishuSource] = { name: "飞书" }; });
       }
       settings = await this.finishMenuSetup(transport, settings);
-      const sourceKey = this.decrypt(settings.sourceKey);
       await this.save(settings);
       this.close();
       this.generation = generation;

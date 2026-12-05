@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -140,6 +140,65 @@ test("turning off Feishu aborts scanning and discards a late result before savin
   assert.equal((await connection.status()).hasSecret, false);
   assert.deepEqual(transport.attempts, []);
   await assert.rejects(readFile(connection.file), { code: "ENOENT" });
+});
+
+test("an unreadable saved app can be replaced by QR while preserving the prior configuration in a backup", async t => {
+  const { connection, options, registration, transport } = await setup(t);
+  const oldCiphertext = Buffer.from("old-windows-key").toString("base64");
+  const decrypt = options.secureStorage.decryptString;
+  options.secureStorage.decryptString = buffer => {
+    if (buffer.toString("base64") === oldCiphertext) throw new Error("ciphertext belongs to a different system");
+    return decrypt(buffer);
+  };
+  const old = {
+    enabled: true, appId: "cli_previousfixture", appSecret: oldCiphertext, sourceKey: oldCiphertext,
+    owner: "ou_previous", chat: "oc_previous", deliveries: [{ doneAt: Date.now() }],
+  };
+  let issuedKeys = 0;
+  options.desk.createFeishuSourceKey = async () => { issuedKeys++; return "current_source_key"; };
+  await connection.loaded;
+  await connection.save(old);
+  await connection.startSaved();
+  assert.match((await connection.status()).problem, /无法解密已保存的飞书凭据/);
+  await connection.disconnect();
+  const previousContents = await readFile(connection.file, "utf8");
+  await connection.connect();
+  await waitForStatus(connection, status => status.registration?.phase === "scan");
+  await connection.disconnect();
+  assert.equal(await readFile(connection.file, "utf8"), previousContents);
+  assert.equal((await readdir(path.dirname(connection.file))).length, 1);
+
+  await connection.connect();
+  await waitForStatus(connection, status => status.registration?.phase === "scan");
+  registration.resolve(credentials);
+  await waitForStatus(connection, status => status.phase === "connected");
+  assert.deepEqual(transport.attempts, [[credentials.client_id, credentials.client_secret]]);
+  assert.equal(connection.settings.owner, undefined);
+  assert.deepEqual(connection.settings.deliveries, []);
+  assert.equal(connection.sourceKey, "current_source_key");
+  assert.equal(issuedKeys, 1);
+  const backup = (await readdir(path.dirname(connection.file))).find(name => name.endsWith(".bak"));
+  assert(backup);
+  assert.equal(await readFile(path.join(path.dirname(connection.file), backup), "utf8"), previousContents);
+});
+
+test("a valid saved Feishu app replaces an unreadable scheduler key without a new registration", async t => {
+  const { connection, options, transport } = await setup(t);
+  const decrypt = options.secureStorage.decryptString;
+  options.secureStorage.decryptString = buffer => {
+    if (buffer.toString() === "unreadable") throw new Error("old key");
+    return decrypt(buffer);
+  };
+  await connection.loaded;
+  await connection.save({
+    enabled: true, appId: credentials.client_id, appSecret: connection.encrypt(credentials.client_secret),
+    sourceKey: Buffer.from("unreadable").toString("base64"), deliveries: [], owner: "ou_scanner",
+  });
+  await connection.startSaved();
+  assert.equal((await connection.status()).phase, "connected");
+  assert.equal(connection.settings.owner, "ou_scanner");
+  assert.equal(connection.sourceKey, "fixture_source_key");
+  assert.deepEqual(transport.attempts, [[credentials.client_id, credentials.client_secret]]);
 });
 
 test("expired QR is removed, and a server connection failure after creation keeps credentials for retry", async t => {

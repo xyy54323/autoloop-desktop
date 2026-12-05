@@ -125,7 +125,10 @@ export async function detectAgents({ saved = [], node = "node", home = homedir()
   return Promise.all(agentDefinitions(saved).map(async definition => {
     const previous = saved.find(agent => agent.id === definition.id) || {};
     const managed = ["desktop", "extension"].includes(previous.source);
-    const options = [...(!managed && previous.program ? [{ program: previous.program, source: previous.source || "cli", sourceLabel: previous.sourceLabel || "" }] : []), ...candidates[definition.id]];
+    const savedProgram = previous.program
+      ? [{ program: previous.program, source: previous.source || "cli", sourceLabel: previous.sourceLabel || "" }]
+      : [];
+    const options = managed ? [...candidates[definition.id], ...savedProgram] : [...savedProgram, ...candidates[definition.id]];
     const seen = new Set(); let selected = null, inspected = null, firstError = "";
     for (const item of options) {
       if (seen.has(item.program)) continue; seen.add(item.program);

@@ -69,6 +69,21 @@ test("CLI probing falls back to a working Desktop cache while GUI launchers are 
   assert.equal((await inspectProgram("claude", gui, { probe: async () => { throw new Error("should not run"); } })).callable, false);
 });
 
+test("a saved Desktop Agent entry is probed when its installation cannot be rediscovered", async t => {
+  const home = await mkdtemp(path.join(tmpdir(), "autoloop-saved-desktop-agent-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const program = path.join(home, "harness.cjs");
+  await writeFile(program, "console.log('0.2.2-rc.3');");
+  const saved = [{ id: "dsh", enabled: true, source: "desktop", program, model: "fixture-model", timeout: 60 }];
+  const agents = await detectAgents({ home, environment: {}, systemPaths: false, node: process.execPath, saved });
+  const harness = agents.find(agent => agent.id === "dsh");
+  assert(isConnectedAgent(harness));
+  assert.equal(harness.program, program);
+  assert.equal(harness.version, "0.2.2-rc.3");
+  assert.equal(harness.model, saved[0].model);
+  assert.equal(harness.timeout, saved[0].timeout);
+});
+
 test("manual entry is version checked, and discovery alone cannot grant routing or execution access", async t => {
   const home = await mkdtemp(path.join(tmpdir(), "autoloop-agent-manual-"));
   t.after(() => rm(home, { recursive: true, force: true }));
