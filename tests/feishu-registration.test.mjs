@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { FeishuConnection } from "../backend/feishu.mjs";
+import { matchFeishuAttachments } from "../backend/feishu-dispatch.mjs";
 import { feishuDispatchPrefix } from "../shared/feishu.mjs";
 
 const credentials = {
@@ -72,12 +73,17 @@ async function setup(t) {
   return { connection, registration, transport, options };
 }
 
-test("native Feishu files are saved before the original task card is quoted and survive a restart", async t => {
+
+async function taskCardFixture(t, matchAttachments) {
   const { connection, options } = await setup(t);
+  connection.matchAttachments = matchAttachments;
   const workspace = { id: "e4e6d81a-8450-40d8-9ec0-94c59d6c5464", name: "工作区", cwd: options.desk.home };
   const workflow = { id: "attachment-flow", name: "处理附件", cwd: workspace.cwd };
   options.desk.feishuWorkspaces = async () => [workspace];
-  options.desk.platform.read = async () => ({ workflows: [{ id: workflow.id, enabled: true, published: workflow }] });
+  options.desk.platform.read = async () => ({
+    workflows: [{ id: workflow.id, enabled: true, published: workflow }],
+    router: { mode: "agent", agentId: "codex" }, agents: [{ id: "codex", enabled: true, installed: true }],
+  });
   await connection.loaded;
   await connection.save({
     enabled: true, owner: "ou_scanner", chat: "oc_scanner", appId: credentials.client_id,
@@ -91,92 +97,138 @@ test("native Feishu files are saved before the original task card is quoted and 
     return { message_id: id };
   };
   const replies = [];
+  connection.transport.reply = async (id, text) => { replies.push({ id, text }); return { message_id: "om_response" }; };
   const downloaded = [];
-  connection.transport.reply = async (id, text, uuid, card) => {
-    const messageId = `om_reply_${replies.length + 1}`;
-    if (text.includes("已关联")) {
-      const saved = JSON.parse(await readFile(connection.file, "utf8"));
-      assert.ok(saved.taskForms[id].files.length);
-      assert.equal(saved.deliveries.find(item => item.uuid === uuid)?.attachmentReplyTo, id);
-    }
-    replies.push({ id, text, card, messageId });
-    return { message_id: messageId };
-  };
   connection.transport.downloadFile = async (id, key) => {
     downloaded.push(id);
     assert.equal(key, "file_v2_fixture");
     return Buffer.from(id);
   };
-  const receive = (id, parent, owner = "ou_scanner", chat = "oc_scanner") => connection.receive({
+  const receive = (id, file_name, parent, owner = "ou_scanner", chat = "oc_scanner") => connection.receive({
     sender: { sender_type: "user", sender_id: { open_id: owner } },
     message: {
       chat_type: "p2p", message_type: "file", chat_id: chat, message_id: id, parent_id: parent,
-      create_time: String(Date.now()), content: JSON.stringify({ file_key: "file_v2_fixture", file_name: "../资料.txt" }),
+      create_time: String(Date.now()), content: JSON.stringify({ file_key: "file_v2_fixture", file_name }),
     },
   }, connection.generation);
-  const callback = (target, id, value, form_value) => target.cardAction({
+  const submit = (form, task, selected = workflow.id) => connection.cardAction({
     operator: { open_id: "ou_scanner" },
-    context: { open_chat_id: "oc_scanner", open_message_id: id },
-    action: { tag: "button", value, form_value },
-  }, target.generation);
-  const submit = (target, form) => callback(target, form.id,
-    form.card.body.elements[0].elements.find(element => element.name === "submit_task").behaviors[0].value,
-    { task: "读取材料", workflow: workflow.id, workspace_access: "edit" });
+    context: { open_chat_id: "oc_scanner", open_message_id: form.id },
+    action: {
+      tag: "button",
+      value: form.card.body.elements[0].elements.find(element => element.name === "submit_task").behaviors[0].value,
+      form_value: { task, workflow: selected, workspace_access: "edit" },
+    },
+  }, connection.generation);
+  const plan = async form => {
+    const item = connection.settings.deliveries.find(item => item.id === form.id);
+    assert(item?.attachmentCheckAt);
+    await setTimeout(Math.max(0, item.attachmentCheckAt - Date.now()) + 5);
+    await connection.planNextTaskAttachments();
+    const planned = connection.settings.deliveries.find(item => item.id === form.id);
+    return planned && JSON.parse(planned.dispatchDetail.slice(feishuDispatchPrefix.length));
+  };
+  return { connection, options, forms, receive, submit, plan, replies, downloaded, workspace, workflow };
+}
 
-  await receive("om_before_card");
-  await connection.poll();
-  assert.match(replies.at(-1).text, /请先在当前私聊打开/);
-
+test("task submission matches native files without changing the selected workflow or using the newest card", async t => {
+  const matches = [];
+  const { connection, options, forms, receive, submit, plan, replies, downloaded, workflow } =
+    await taskCardFixture(t, async ({ task, files }) => {
+      matches.push({ task, files });
+      return { ids: files.filter(file => task.includes(file.name)).map(file => file.id) };
+    });
   await connection.sendTaskForm({ menuEventId: "attachment-card-a" });
-  assert.match(forms[0].card.body.elements[1].text.content, /＋ → 文件/);
-  assert.doesNotMatch(JSON.stringify(forms[0].card), /open_url|127\.0\.0\.1/);
-  await receive("om_other_user", undefined, "ou_other");
-  await receive("om_other_chat", undefined, "ou_scanner", "oc_other");
-  await receive("om_single");
-  assert.match((await submit(connection, forms[0])).toast.content, /正在关联/);
-  await connection.poll();
-  assert.equal(replies.at(-1).id, forms[0].id);
-  assert.match(replies.at(-1).text, /资料.txt.*已关联.*1 个附件/);
-
   await connection.sendTaskForm({ menuEventId: "attachment-card-b" });
   await connection.sendTaskForm({ menuEventId: "attachment-card-a" });
   assert.equal(forms.length, 2);
-
-  await receive("om_ambiguous");
-  await connection.poll();
-  const choice = replies.at(-1);
-  assert.equal(choice.id, "om_ambiguous");
-  const buttons = choice.card.body.elements.filter(element => element.tag === "button");
-  assert.equal(buttons.length, 2);
-  assert.deepEqual(downloaded, ["om_single"]);
-  const selectFirst = buttons.map(button => button.behaviors[0].value).find(value => value.cardId === forms[0].id);
-  assert.match((await callback(connection, "om_wrong_choice", selectFirst)).toast.content, /选择已结束/);
-  assert.match((await callback(connection, choice.messageId, selectFirst)).toast.content, /已收到选择/);
-  await connection.poll();
-  assert.equal(replies.at(-1).id, forms[0].id);
-  assert.match(replies.at(-1).text, /2 个附件/);
-
-  await receive("om_quoted", forms[0].id);
-  await receive("om_quoted", forms[0].id);
-  await connection.poll();
-  assert.equal(replies.at(-1).id, forms[0].id);
-  assert.match(replies.at(-1).text, /3 个附件/);
-  assert.deepEqual(downloaded, ["om_single", "om_ambiguous", "om_quoted"]);
+  assert.equal(forms[0].card.body.elements.length, 1);
+  assert.doesNotMatch(JSON.stringify(forms[0].card), /open_url|＋ → 文件|等待确认/);
+  await receive("om_quote", "../报价单.xlsx");
+  await receive("om_quote", "../报价单.xlsx");
+  await receive("om_guide", "手册.pdf");
+  await receive("om_other_user", "其他.txt", undefined, "ou_other");
+  await receive("om_other_chat", "其他.txt", undefined, "ou_scanner", "oc_other");
+  assert.deepEqual(connection.settings.taskFiles.map(file => file.name), ["报价单.xlsx", "手册.pdf"]);
+  assert.deepEqual(downloaded, []);
+  assert.deepEqual(replies, []);
+  assert.equal((await submit(forms[0], "根据报价单.xlsx做比价")).toast.type, "success");
+  const selected = await plan(forms[0]);
+  assert.equal(selected.workflowId, workflow.id);
+  assert.deepEqual(selected.attachments.map(file => file.name), ["报价单.xlsx"]);
+  assert.equal(await readFile(selected.attachments[0].path, "utf8"), "om_quote");
+  assert.equal((await submit(forms[1], "归纳手册.pdf的主要条款", "auto")).toast.type, "success");
+  const automatic = await plan(forms[1]);
+  assert.equal(automatic.workflowId, undefined);
+  assert.deepEqual(automatic.attachments.map(file => file.name), ["手册.pdf"]);
+  assert.deepEqual(matches.map(match => match.files.map(file => file.name)), [["报价单.xlsx", "手册.pdf"], ["手册.pdf"]]);
+  assert(matches.every(match => match.files.every(file => Object.keys(file).sort().join(",") === "id,name")));
+  assert.deepEqual(downloaded, ["om_quote", "om_guide"]);
+  assert.deepEqual(replies, []);
 
   connection.close();
   const restarted = new FeishuConnection(options);
   restarted.pollSoon = () => {};
   t.after(() => restarted.close());
   await restarted.startSaved();
-  assert.match((await submit(restarted, forms[0])).toast.content, /已关联 3 个附件/);
-  assert.equal((await submit(restarted, forms[1])).toast.type, "success");
-  const [withFile, withoutFiles] = restarted.settings.deliveries.filter(item => item.dispatchDetail).map(item =>
-    JSON.parse(item.dispatchDetail.slice(feishuDispatchPrefix.length)));
-  assert.equal(withFile.attachments.length, 3);
-  assert.equal(withFile.attachments[0].name, "资料.txt");
-  assert.equal(path.dirname(withFile.attachments[0].path), path.join(options.desk.home, "desk", "feishu-attachments"));
-  assert.equal(await readFile(withFile.attachments[0].path, "utf8"), "om_single");
-  assert.equal(withoutFiles.attachments, undefined);
+  assert.deepEqual(restarted.settings.taskFiles.map(file => file.usedBy), forms.map(form => form.id));
+});
+
+test("ambiguous same-name attachments prompt only on ambiguity and allow explicit resubmission", async t => {
+  let options;
+  const { connection, forms, receive, submit, plan, replies, downloaded } =
+    await taskCardFixture(t, async ({ files }) => { options = files; return { ids: [files[0].id] }; });
+  await connection.sendTaskForm({ menuEventId: "attachment-ambiguous" });
+  await receive("om_first", "报价单.xlsx");
+  await receive("om_second", "报价单.xlsx");
+  const [form] = forms;
+  assert.equal((await submit(form, "根据报价单比价")).toast.type, "success");
+  assert.equal(await plan(form), undefined);
+  assert.deepEqual(downloaded, []);
+  assert.equal(connection.settings.taskForms[form.id].submitted, false);
+  await connection.poll();
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].id, form.id);
+  assert.match(replies[0].text, /附件编号/);
+  assert(replies[0].text.includes(options[1].id));
+
+  assert.equal((await submit(form, `根据报价单比价。附件编号 ${options[1].id}`)).toast.type, "success");
+  const planResult = await plan(form);
+  assert.deepEqual(planResult.attachments.map(file => file.name), ["报价单.xlsx"]);
+  assert.deepEqual(downloaded, ["om_second"]);
+  assert.equal(replies.length, 1);
+});
+
+test("a file explicitly replying to a task card stays with that card", async t => {
+  const { connection, forms, receive, submit, plan, downloaded } = await taskCardFixture(t, async () => {
+    throw new Error("quoted files do not require semantic matching");
+  });
+  await connection.sendTaskForm({ menuEventId: "quoted-card-a" });
+  await connection.sendTaskForm({ menuEventId: "quoted-card-b" });
+  await receive("om_targeted", "文件.txt", forms[0].id);
+  assert.equal((await submit(forms[1], "处理另一个任务")).toast.type, "success");
+  assert.equal((await plan(forms[1])).attachments, undefined);
+  assert.deepEqual(downloaded, []);
+  assert.equal((await submit(forms[0], "读取文件")).toast.type, "success");
+  assert.deepEqual((await plan(forms[0])).attachments.map(file => file.name), ["文件.txt"]);
+  assert.deepEqual(downloaded, ["om_targeted"]);
+});
+
+test("attachment matching uses the configured Agent and rejects IDs outside the inbox", async t => {
+  const { options } = await setup(t);
+  options.desk.platform.read = async () => ({
+    router: { mode: "agent", agentId: "codex" },
+    agents: [{ id: "codex", enabled: true, installed: true, access: "full", timeout: 30 }],
+  });
+  const input = { desk: options.desk, task: "分析报价单", files: [{ id: "AB123456", name: "报价单.xlsx" }], limit: 1 };
+  const run = text => async job => {
+    assert.equal(job.agent.id, "codex");
+    assert.equal(job.agent.access, "read");
+    assert.match(job.prompt, /报价单\.xlsx/);
+    return { text };
+  };
+  assert.deepEqual(await matchFeishuAttachments(input, run('{"status":"matched","ids":["AB123456"]}')), { ids: ["AB123456"] });
+  await assert.rejects(matchFeishuAttachments(input, run('{"status":"matched","ids":["AB999999"]}')), /无效的附件匹配结果/);
 });
 
 test("update keeps existing task attachments and drops the previous upload tokens", async t => {

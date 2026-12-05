@@ -5,8 +5,8 @@ import { replaceFile } from "../shared/atomic-file.mjs";
 import { feishuDispatchDetail, feishuEvent, feishuEventDetailLimit, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
-import { cardInputLimit, markdownResultNotice, markdownResultPosts, paginateResult, resultCard, statusCard, taskAttachmentChoiceCard, taskCard, taskPermissionCard, taskProgressCard } from "./feishu-cards.mjs";
-import { chooseFeishuAction, defaultFeishuWorkspace, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
+import { cardInputLimit, markdownResultNotice, markdownResultPosts, paginateResult, resultCard, statusCard, taskCard, taskPermissionCard, taskProgressCard } from "./feishu-cards.mjs";
+import { chooseFeishuAction, defaultFeishuWorkspace, matchFeishuAttachments, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
 import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
 import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
 import { recognizeFeishuImages } from "./feishu-vision.mjs";
@@ -25,6 +25,7 @@ import { attachmentName, maxTaskAttachments, removeTaskAttachment, saveTaskAttac
   taskAttachmentPath, validFileKey } from "./feishu-attachments.mjs";
 
 const lifetime = 24 * 60 * 60 * 1000;
+const attachmentArrivalDelay = 1500;
 const cardUpdateLifetime = 14 * lifetime;
 const graphRetryDelays = [30000, 120000, 300000];
 const finished = new Set(["done", "nothing", "failed", "cancelled"]);
@@ -51,8 +52,7 @@ const registrationErrors = {
 };
 const unreadableCredential = "本机无法解密已保存的飞书凭据。请重新打开开关，用飞书扫码接入。";
 const stableId = value => createHash("sha256").update(value).digest("hex").slice(0, 40);
-const cardLabel = key => stableId(key).slice(0, 6).toUpperCase();
-const activeTaskForm = (form, now = Date.now()) => form && !form.legacy && !form.submitted && now - form.issuedAt < lifetime;
+const attachmentNumber = id => stableId(id).slice(0, 8).toUpperCase();
 const attachmentReadError = error => ["FEISHU_RESOURCE_PERMISSION", "FEISHU_ACCESS_POLICY", "FEISHU_FILE_SIZE"].includes(error.code)
   ? error.message : "暂时无法读取飞书文件，请重新发送。";
 const trackedTask = item => Boolean((item.direct || item.trackProgress) && item.workspace && !item.response && !item.permissionChoice);
@@ -151,13 +151,14 @@ export function privateMessage(event) {
 
 export class FeishuConnection {
   constructor({ desk, secureStorage, createTransport, capture, recognize = recognizeFeishuImages, renderGraph = renderWorkflowGraph,
-    registerApp = registerFeishuApp }) {
+    registerApp = registerFeishuApp, matchAttachments = matchFeishuAttachments }) {
     this.desk = desk;
     this.secureStorage = secureStorage;
     this.capture = capture;
     this.recognize = recognize;
     this.renderGraph = renderGraph;
     this.registerApp = registerApp;
+    this.matchAttachments = matchAttachments;
     this.createTransport = createTransport ?? (async options => (await import("./feishu-transport.mjs")).feishuTransport(options));
     this.file = path.join(desk.home, "desk", "feishu.json");
     this.operations = Promise.resolve();
@@ -188,6 +189,17 @@ export class FeishuConnection {
         };
         delete data.taskUploads;
       }
+      const taskFiles = data.taskFiles || [];
+      for (const item of data.deliveries) {
+        if (item.attachmentReplyTo && !item.doneAt) item.doneAt = Date.now();
+        if (!item.taskAttachment) continue;
+        const { name, key, cardId } = item.taskAttachment;
+        if (!item.doneAt && Date.now() - item.at < lifetime && !taskFiles.some(file => file.id === item.id))
+          taskFiles.push({ id: item.id, name, key, cardId, at: item.at });
+        delete item.taskAttachment;
+        item.doneAt ||= Date.now();
+      }
+      if (taskFiles.length) data.taskFiles = taskFiles;
       this.settings = data;
     } catch (error) {
       if (error.code === "ENOENT") return;
@@ -362,7 +374,7 @@ export class FeishuConnection {
       this.cancelRegistration();
       const settings = {
         ...this.settings, enabled: true, appId: id, appSecret: this.encrypt(secret),
-        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, registeredByQr: undefined, registeredOwner: undefined, menuSetup: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, taskForms: null, retryCards: null, continuationChoice: null }),
+        ...(sameApp ? {} : { owner: null, chat: null, privateAccessSince: undefined, registeredByQr: undefined, registeredOwner: undefined, menuSetup: undefined, conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, taskForms: null, taskFiles: [], retryCards: null, continuationChoice: null }),
       };
       if (input.personalApp === true && !settings.registeredByQr && !settings.owner && !settings.privateAccessSince)
         settings.privateAccessSince = Date.now();
@@ -529,7 +541,7 @@ export class FeishuConnection {
     }
     if (text === this.pairing?.code && this.pairing.until > Date.now()) {
       const sameChat = owner === this.settings.owner && chat === this.settings.chat;
-      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, taskForms: null, retryCards: null, continuationChoice: null }) });
+      await this.save({ ...this.settings, owner, chat, ...(sameChat ? {} : { conversation: [], deliveries: [], approvals: {}, lastImages: null, windowChoices: null, progressView: null, runResults: null, resultPages: null, taskCards: null, taskForms: null, taskFiles: [], retryCards: null, continuationChoice: null }) });
       this.pairing = null;
       this.pollSoon();
       return;
@@ -673,7 +685,7 @@ export class FeishuConnection {
         if (continuation) return this.acceptContinuationForm(event, generation, appId, () => expired);
         if (stop) return this.acceptStop(event, generation, appId, () => expired);
         if (taskControl) return this.acceptTaskControl(event, generation, appId, kind === "pause_task" ? "pause" : "resume", () => expired);
-        if (kind === "select_task_attachment") return this.selectTaskAttachment(event, generation, appId);
+        if (kind === "select_task_attachment") return cardToast("info", "附件现在会在提交任务时匹配。");
         if (kind === "retry_workflow") return this.acceptRetry(event, generation, appId);
         if (kind === "confirm_task_permission") return this.acceptTaskPermission(event, generation, appId, () => expired);
         return this.acceptCard(event, generation, appId, () => expired);
@@ -683,8 +695,7 @@ export class FeishuConnection {
         "暂时无法确认补充要求是否已提交，请重试。" : stop ?
         "暂时无法确认停止请求，请查看运行状态。" : taskControl ?
         "暂时无法确认任务状态，请重试。" : kind === "retry_workflow" ?
-        "暂时无法确认重试是否已提交，请稍后再试。" : kind === "select_task_attachment" ?
-        "暂时无法确认附件关联，请稍后重试。" : "任务未提交，请在 Autoloop 检查工作区配置。"))]);
+        "暂时无法确认重试是否已提交，请稍后再试。" : "任务未提交，请在 Autoloop 检查工作区配置。"))]);
     } finally {
       clearTimeout(timer);
     }
@@ -820,99 +831,125 @@ export class FeishuConnection {
     return sent;
   }
 
+
   async receiveTaskAttachment({ id, parent, root, timestamp, file }) {
     const now = Date.now();
-    const forms = this.settings.taskForms || {};
-    const deliveries = recentDeliveries(this.settings.deliveries, now);
-    if (deliveries.some(item => item.id === id) ||
-        Object.values(forms).some(form => form.files.some(saved => saved.messageId === id))) return;
-    if (deliveries.filter(item => !item.doneAt).length >= 50) {
-      this.problem = "待处理的飞书消息已满，请稍后重发附件。";
-      await this.transport.reply(id, "待处理的飞书消息已满，请稍后重发附件。", stableId(`attachment-busy:${id}`));
-      return;
-    }
-    const referenced = [parent, root].find(messageId => isFeishuMessageId(messageId) && forms[messageId]);
-    const candidates = Object.entries(forms).filter(([, form]) => form.issuedAt <= timestamp && activeTaskForm(form, now)).reverse();
-    const item = { id, at: now, uuid: stableId(`task-attachment:${id}`) };
-    if (referenced) {
-      if (activeTaskForm(forms[referenced], now)) item.taskAttachment = { ...file, cardId: referenced };
-      else item.response = "引用的任务卡片已提交、已过期或来自旧版，请重新打开「任务发布」。";
-    } else if (!candidates.length) {
-      item.response = "请先在当前私聊打开「任务发布」，再用「＋ → 文件」发送附件。";
-    } else if (candidates.length === 1 && !parent && !root) {
-      item.taskAttachment = { ...file, cardId: candidates[0][0] };
+    const { taskForms = {}, taskFiles = [], deliveries } = this.settings;
+    if (taskFiles.some(item => item.id === id) || deliveries.some(item => item.id === id) ||
+        Object.values(taskForms || {}).some(form => form.files.some(saved => saved.messageId === id))) return;
+    const recent = taskFiles.filter(item => now - item.at < lifetime);
+    const cardId = [parent, root].find(messageId => isFeishuMessageId(messageId) && taskForms?.[messageId]);
+    const form = cardId && taskForms[cardId];
+    let response;
+    if (form && (form.legacy || now - form.issuedAt >= lifetime || (form.submitted && !deliveries.some(item =>
+      item.id === cardId && item.attachmentCheckAt > now && timestamp <= item.at))))
+      response = "引用的任务卡片已提交或过期，请重新打开「任务发布」。";
+    else if (form && form.files.length + recent.filter(item => item.cardId === cardId && !item.usedBy && !item.unavailable).length >= maxTaskAttachments)
+      response = `每项任务最多接收 ${maxTaskAttachments} 个附件。`;
+    else if (recent.filter(item => !item.usedBy && !item.unavailable).length >= 50)
+      response = "飞书附件收件箱已满，请先提交相关任务，再重新发送文件。";
+
+    if (response) {
+      const entry = { id, at: now, uuid: stableId(`task-file-error:${id}`), response };
+      await this.save({ ...this.settings, deliveries: [...recentDeliveries(deliveries, now), entry] });
     } else {
-      item.taskAttachment = { ...file, choices: candidates.slice(0, 10).map(([cardId]) => cardId) };
+      await this.save({ ...this.settings, taskFiles: [...recent, { id, ...file, at: timestamp, cardId }] });
     }
-    await this.save({ ...this.settings, deliveries: [...deliveries, item] });
     this.pollSoon();
   }
 
-  async selectTaskAttachment(event, generation, appId) {
-    if (!this.privateCardAction(event, generation) || (appId && appId !== this.settings.appId))
-      return cardToast("error", "请在已绑定的机器人私聊选择任务卡片。");
-    const { requestId, cardId } = event.action.value;
-    const item = this.settings.deliveries.find(item => item.id === requestId);
-    const attachment = item?.taskAttachment;
-    if (item?.doneAt || !attachment || attachment.choiceMessageId !== event.context.open_message_id ||
-        !attachment.choices?.includes(cardId))
-      return cardToast("info", "此附件选择已结束，请查看聊天中的处理结果。");
-    if (attachment.cardId) return cardToast("info", "已收到选择，请等待附件关联确认。");
-    if (Date.now() - item.at >= lifetime || !activeTaskForm(this.settings.taskForms?.[cardId]))
-      return cardToast("error", "这张任务卡片已失效，请重新打开「任务发布」并重发文件。");
-    const deliveries = this.settings.deliveries.map(delivery => delivery === item
-      ? { ...item, taskAttachment: { ...attachment, cardId } } : delivery);
-    await this.save({ ...this.settings, deliveries });
-    this.pollSoon();
-    return cardToast("info", "已收到选择，请等待附件关联确认。");
+  async chooseTaskFiles(item, draft, candidates) {
+    const reserved = candidates.filter(file => file.cardId === item.id);
+    const inbox = candidates.filter(file => !file.cardId);
+    const limit = maxTaskAttachments - draft.files.length - reserved.length;
+    const options = inbox.map(file => ({ id: attachmentNumber(file.id), name: file.name }));
+    const hint = options.map(file => `「${file.name}」（${file.id}）`).join("、");
+    const clarify = hint ? `请在任务正文注明文件名或填写「附件编号 XXXXXXXX」，再提交。候选文件：${hint}。` : "";
+    if (limit < 0) return { response: `每项任务最多接收 ${maxTaskAttachments} 个附件，请减少该卡片引用的文件后再试。` };
+    const requested = [...new Set([...item.task.matchAll(/附件编号[ \t：:]*([a-f0-9]{8})(?![a-f0-9])/gi)]
+      .map(match => match[1].toUpperCase()))];
+    if (requested.length && (requested.length > limit || !requested.every(id => options.some(file => file.id === id))))
+      return { response: `任务指定的附件编号已失效或超过 ${maxTaskAttachments} 个。${clarify}` };
+    if (requested.length)
+      return { selected: [...reserved, ...inbox.filter(file => requested.includes(attachmentNumber(file.id)))] };
+    if (!options.length || /(?:^|[\s，。；])(?:本任务)?(?:不需要|不用|无需)附件(?:$|[\s，。；])/u.test(item.task))
+      return { selected: reserved };
+    let match;
+    try { match = await this.matchAttachments({ desk: this.desk, task: item.task, files: options, limit }); }
+    catch { return { response: `调度 Agent 暂时无法匹配附件。${clarify}` }; }
+    if (match.unavailable)
+      return { response: `附件匹配需要在 Autoloop 的「Agent → 调度设置」指定调度 Agent。${clarify}` };
+    if (match.uncertain || options.some(file => match.ids.includes(file.id) &&
+        options.some(other => other.name.toLowerCase() === file.name.toLowerCase() && !match.ids.includes(other.id))))
+      return { response: `有附件的归属需要说明。${clarify}` };
+    return { selected: [...reserved, ...inbox.filter(file => match.ids.includes(attachmentNumber(file.id)))] };
   }
 
-  async linkTaskAttachment(transport, item) {
-    const { cardId, name, key, choices } = item.taskAttachment;
-    const forms = this.settings.taskForms || {};
-    const form = forms[cardId];
-    if (!cardId && Date.now() - item.at < lifetime) {
-      const available = choices.filter(id => activeTaskForm(forms[id]));
-      if (available.length) {
-        const card = taskAttachmentChoiceCard(item.id, name, available.map(id => [id, forms[id]]));
-        const sent = await transport.reply(item.id, "", stableId(`attachment-choice:${item.id}`), card);
-        if (!isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回附件选择卡片编号");
-        item.taskAttachment.choiceMessageId = sent.message_id;
-        return;
-      }
-    }
+  planNextTaskAttachments() {
+    if (this.attachmentPlanning) return this.attachmentPlanning;
+    const now = Date.now();
+    const item = this.settings.deliveries.find(entry => entry.attachmentCheckAt && entry.attachmentCheckAt <= now);
+    if (!item) return;
+    const draft = this.settings.taskForms?.[item.id];
+    const candidates = (this.settings.taskFiles || []).filter(file => !file.usedBy && !file.unavailable && now - file.at < lifetime &&
+      (file.cardId === item.id || (!file.cardId && file.at >= draft?.issuedAt && file.at <= item.at)));
+    const transport = this.transport;
+    this.attachmentPlanning = this.prepareTaskAttachments(item, draft, candidates, transport)
+      .catch(() => { this.problem = "飞书任务附件暂时无法保存，稍后重试。"; })
+      .finally(() => { this.attachmentPlanning = null; });
+    return this.attachmentPlanning;
+  }
 
-    let response, file;
-    if (!activeTaskForm(form)) response = "没有可关联的待提交任务卡片，请重新打开「任务发布」并重发文件。";
-    else if (form.files.length >= maxTaskAttachments) response = `每项任务最多接收 ${maxTaskAttachments} 个附件。`;
-    else {
-      let bytes;
-      try { bytes = await transport.downloadFile(item.id, key); }
-      catch (error) { response = attachmentReadError(error); }
-      if (transport !== this.transport) return;
-      if (bytes) {
-        try { file = { ...await saveTaskAttachment(this.desk.home, name, bytes), messageId: item.id }; }
-        catch { response = "Autoloop 无法保存附件，请检查本机存储空间后重新发送。"; }
+  async prepareTaskAttachments(item, draft, candidates, transport) {
+    const { selected = [], response: matchingIssue } = draft
+      ? await this.chooseTaskFiles(item, draft, candidates)
+      : { response: "任务卡片已失效，请重新打开「任务发布」。" };
+    const files = [];
+    let committed = false;
+    let response = matchingIssue;
+    let unreadableFile;
+    try {
+      for (const selection of selected) {
+        if (transport !== this.transport) return;
+        let bytes;
+        try { bytes = await transport.downloadFile(selection.id, selection.key); }
+        catch (error) {
+          unreadableFile = selection.id;
+          response = `「${selection.name}」读取失败。${attachmentReadError(error)}`;
+          break;
+        }
+        try { files.push(await saveTaskAttachment(this.desk.home, selection.name, bytes)); }
+        catch { response = "Autoloop 无法保存附件，请检查本机存储空间后重新提交。"; break; }
       }
-    }
-    const updated = { ...item, response };
-    delete updated.taskAttachment;
-    if (file) {
-      updated.attachmentReplyTo = cardId;
-      updated.response = `✅「${file.name}」已关联到卡片 ${form.label}。当前共 ${form.files.length + 1} 个附件。`;
-      try {
+      const dispatchDetail = response ? undefined : feishuDispatchDetail(item.workflow?.id, item.task, {
+        workspaceAccess: item.workspaceAccess,
+        attachments: [...draft.files, ...files].map(file => ({
+          name: file.name, size: file.size, path: taskAttachmentPath(this.desk.home, file),
+        })),
+      });
+      if (dispatchDetail === null) response = "任务内容和附件路径合计过长，请缩短任务描述后重新提交。";
+      await this.queue(async () => {
+        if (transport !== this.transport || !this.settings.deliveries.some(entry => entry.uuid === item.uuid)) return;
+        const updated = response
+          ? { id: `attachment-issue:${item.uuid}`, uuid: item.uuid, at: item.at, attachmentIssueFor: item.id, response }
+          : { ...item, dispatchDetail };
+        delete updated.attachmentCheckAt;
+        const deliveries = this.settings.deliveries.map(entry => entry.uuid === item.uuid ? updated : entry);
+        const taskForms = this.settings.taskForms;
         await this.save({
-          ...this.settings,
-          deliveries: this.settings.deliveries.map(delivery => delivery.id === item.id ? updated : delivery),
-          taskForms: { ...forms, [cardId]: { ...form, files: [...form.files, file] } },
+          ...this.settings, deliveries,
+          ...(response && taskForms?.[item.id] && { taskForms: { ...taskForms, [item.id]: { ...taskForms[item.id], submitted: false } } }),
+          ...(unreadableFile && { taskFiles: this.settings.taskFiles.map(file =>
+            file.id === unreadableFile ? { ...file, unavailable: true } : file) }),
+          ...(!response && selected.length && { taskFiles: this.settings.taskFiles.map(file =>
+            selected.some(selection => selection.id === file.id) ? { ...file, usedBy: item.id } : file) }),
         });
-      } catch (error) {
-        await removeTaskAttachment(this.desk.home, file);
-        throw error;
-      }
+        committed = !response;
+        this.pollSoon();
+      });
+    } finally {
+      if (!committed) await Promise.all(files.map(file => removeTaskAttachment(this.desk.home, file)));
     }
-    Object.assign(item, updated);
-    delete item.taskAttachment;
   }
 
   async sendTaskForm({ replyId, menuEventId }) {
@@ -929,17 +966,17 @@ export class FeishuConnection {
       }));
       const key = eventKey || (replyId ? stableId(`task-card:${replyId}`) : randomUUID());
       const now = Date.now();
+      const awaiting = new Set(this.settings.deliveries.filter(item => item.attachmentCheckAt).map(item => item.id));
       const forms = Object.fromEntries(Object.entries(this.settings.taskForms || {})
-        .filter(([, form]) => now - form.issuedAt < lifetime));
+        .filter(([id, form]) => now - form.issuedAt < lifetime || awaiting.has(id)));
       if (Object.values(forms).some(form => form.key === key)) return;
-      const label = workspaces.length ? cardLabel(key) : undefined;
-      const form = taskCard(workspaces, now, workflows, label);
+      const form = taskCard(workspaces, now, workflows);
       const sent = replyId ? await transport.reply(replyId, "", key, form) : await this.sendMenuCard(transport, form, key);
-      if ((label || !replyId) && !isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务卡片编号");
-      if (label || eventKey)
+      if ((workspaces.length || !replyId) && !isFeishuMessageId(sent?.message_id)) throw new Error("飞书未返回任务卡片编号");
+      if (workspaces.length || eventKey)
         await this.save({
           ...this.settings,
-          ...(label && { taskForms: { ...forms, [sent.message_id]: { key, label, issuedAt: now, files: [] } } }),
+          ...(workspaces.length && { taskForms: { ...forms, [sent.message_id]: { key, issuedAt: now, files: [] } } }),
           ...(eventKey && { taskMenuEvents: [...taskMenuEvents, eventKey].slice(-100) }),
         });
       this.problem = "";
@@ -1073,10 +1110,8 @@ export class FeishuConnection {
     if (kind !== "submit_task") return cardToast("error", "请点击「提交任务」。");
     const draft = this.settings.taskForms?.[id];
     if (draft?.submitted || this.settings.deliveries.some(item => item.id === id)) return cardToast("info", "这张卡片已提交。");
-    if ((action.value.attachmentLabel || action.value.attachmentUpload) && draft?.issuedAt !== issuedAt)
+    if ((action.value.attachmentForm || action.value.attachmentLabel || action.value.attachmentUpload) && draft?.issuedAt !== issuedAt)
       return cardToast("error", "任务卡片已失效，请重新打开「任务发布」。");
-    if (this.settings.deliveries.some(item => !item.doneAt && item.taskAttachment?.cardId === id))
-      return cardToast("info", "附件正在关联，请收到确认后再提交任务。");
     const form = action.form_value;
     const text = typeof form?.task === "string" ? form.task : "";
     if (!text.trim()) return cardToast("error", "请填写任务内容。");
@@ -1118,6 +1153,7 @@ export class FeishuConnection {
     if (expired()) return cardToast("error", "调度繁忙，请重试。");
     deliveries.push({
       id, text, task: text, uuid: randomUUID(), at: now, workspace, workspaceAccess: access, dispatchDetail,
+      ...(draft && !draft.legacy && { attachmentCheckAt: now + attachmentArrivalDelay }),
       trackProgress: true, ...(workflow && { workflow: { id: workflow.id, name: workflow.name } }),
     });
     await this.save({
@@ -1125,9 +1161,7 @@ export class FeishuConnection {
       ...(draft && { taskForms: { ...this.settings.taskForms, [id]: { ...draft, submitted: true } } }),
     });
     this.pollSoon();
-    return cardToast("success", attachments?.length
-      ? `任务已提交，已关联 ${attachments.length} 个附件。`
-      : "任务已提交，完成后会在这里收到结果。");
+    return cardToast("success", "任务已提交，完成后会在这里收到结果。");
   }
 
   async acceptTaskPermission(event, generation, appId, expired) {
@@ -1160,6 +1194,7 @@ export class FeishuConnection {
   pollSoon() {
     if (this.phase !== "connected") return;
     this.planNextMessage();
+    this.planNextTaskAttachments();
     const privateChat = this.settings.owner && this.settings.chat;
     if (this.polling || (!privateChat && !this.settings.deliveries.some(item => !item.doneAt && (!item.direct || item.planned)))) return;
     this.polling = true;
@@ -1432,9 +1467,8 @@ export class FeishuConnection {
     const now = Date.now();
     let flows;
     const readFlows = async () => flows ??= (await this.desk.platform.snapshot({ all: true, state: ownerState })).runs;
-    const pending = deliveries.filter(item => (!item.doneAt && (!item.direct || item.planned) &&
-      (!item.permissionChoice?.messageId || now - item.plannedAt >= lifetime) &&
-      (!item.taskAttachment?.choiceMessageId || item.taskAttachment.cardId || now - item.at >= lifetime)) ||
+    const pending = deliveries.filter(item => (!item.doneAt && !item.attachmentCheckAt && (!item.direct || item.planned) &&
+      (!item.permissionChoice?.messageId || now - item.plannedAt >= lifetime)) ||
       (item.graphRetry?.at && item.graphRetry.at <= Date.now()));
     if (!pending.length) {
       if (this.settings.progressView) await this.syncProgressView(transport, await readFlows(), ownerState);
@@ -1452,11 +1486,6 @@ export class FeishuConnection {
     for (const item of batch) {
       if (transport !== this.transport) return;
       try {
-        if (item.taskAttachment) {
-          await this.linkTaskAttachment(transport, item);
-          changed = true;
-          if (item.taskAttachment) continue;
-        }
         if (item.permissionChoice) {
           if (now - item.plannedAt >= lifetime) item.doneAt = now;
           else {
@@ -1482,7 +1511,7 @@ export class FeishuConnection {
         }
         if (item.response || item.imageKey) {
           if (item.imageKey) await transport.replyImage(item.id, item.imageKey, item.uuid);
-          else await transport.reply(item.attachmentReplyTo || item.id, item.response, item.uuid);
+          else await transport.reply(item.attachmentIssueFor || item.id, item.response, item.uuid);
           item.doneAt = Date.now();
           changed = true;
           this.problem = "";
