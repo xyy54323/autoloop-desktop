@@ -46,7 +46,8 @@ node core/bin/agent-autoloop.ts init --command "node --version" --no-service
 ## 项目交接
 
 - **飞书凭据恢复。** 飞书配置保存在数据目录的 `desk/feishu.json`，凭据由 Electron `safeStorage` 加密。重装 Windows 或迁移数据后，如果旧凭据无法解密，打开「消息接入 → 飞书」的开关重新扫码。新应用写入前会备份旧配置。飞书应用凭据仍可用时，Autoloop 会自动重新生成无法读取的本机调度密钥。
-- **DeepSeek Harness 启动检查。** 安装检测会优先使用当前发现的桌面入口，找不到可用入口时会再检查已经保存的路径。可用 `--version` 核验该路径指向的 CLI，再在「Agent」查看是否显示「已接入」。扫描会保留启用状态、模型和超时设置。
+- **DeepSeek Harness 启动检查。** 安装检测会优先使用当前发现的桌面入口，找不到可用入口时会再检查已经保存的路径。可用 `--version` 核验该路径指向的 CLI，再在「Agent」查看是否显示「已接入」。扫描会保留启用状态、可用模型和超时设置。
+- **Agent 模型选择。** 模型下拉框使用本机配置读取结果。扫描和保存时会清理已从列表移除的选项，恢复为「沿用默认模型」。模型配置暂时缺失或读取不完整时，保留之前的选择。排查时，可先从 Agent 的本机配置中移除所选模型，再打开设置确认下拉框和保存值都已更新。
 - **验证与发布。** 运行 `npm test`。如需覆盖工作流运行测试，将 `AUTOLOOP_DESK_PYTHON` 指向已安装 `runtime/requirements.txt` 依赖的 Python。发布前同步更新 `package.json`、`package-lock.json` 和 `src/release-notes.json`。提交后将与版本一致的 `v<版本>` 标签推到 GitHub。等待 Windows 构建通过安装验证，再下载正式包并按 SHA-256 校验，升级到原安装目录。[GitHub Releases](https://github.com/xyy54323/autoloop-desktop/releases/latest)
 
 ## 许可证

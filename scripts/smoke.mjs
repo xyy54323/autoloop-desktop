@@ -734,8 +734,27 @@ try {
   await page.screenshot({ path: "artifacts/agent-models.png" });
   await page.locator("#external-model").selectOption("");
   await waitForAsync(async () => (await window.desk.call("getPlatform")).agents.find(agent => agent.id === "dsh").model === "");
-  console.log("PASS native model dropdowns for all Agents, hidden model filtering, autosave, restart persistence, inherited default and credential isolation");
-  await page.locator("#external-timeout").fill("45");
+  await page.locator("#external-model").selectOption("gateway/group/deepseek");
+  await waitForAsync(async () => (await window.desk.call("getPlatform")).agents.find(agent => agent.id === "dsh").model === "gateway/group/deepseek");
+  const harnessModelsFile = path.join(modelRoots.dsh, "settings.yaml");
+  const harnessModels = await readFile(harnessModelsFile, "utf8");
+  try {
+    await writeFile(harnessModelsFile, harnessModels.replace("group/deepseek", "group/replacement"));
+    const harnessSettings = page.locator('[data-expand-agent="dsh"]');
+    await harnessSettings.click();
+    await harnessSettings.click();
+    await page.waitForSelector('#external-model:not(:disabled) option[value="gateway/group/replacement"]', { state: "attached" });
+    assert.equal(await page.locator('#external-model option[value="gateway/group/deepseek"]').count(), 0);
+    assert.equal(await page.locator("#external-model").inputValue(), "");
+    await page.locator("#external-timeout").fill("45");
+    await waitForAsync(async () => {
+      const agent = (await window.desk.call("getPlatform")).agents.find(entry => entry.id === "dsh");
+      return agent.model === "" && agent.timeout === 45;
+    });
+  } finally {
+    await writeFile(harnessModelsFile, harnessModels);
+  }
+  console.log("PASS native model dropdowns, stale model removal, autosave, restart persistence and credential isolation");
   await page.locator('[data-view="agents"]').click();
   await page.locator('[data-agent-tab="scheduler"]').click();
   await page.waitForSelector("#router-mode");

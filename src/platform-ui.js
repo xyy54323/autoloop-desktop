@@ -186,6 +186,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
           data = await call(sent.kind === "external" ? "saveExternal" : "saveRouter", input);
           if (JSON.stringify(settingsDrafts[key]?.input) === JSON.stringify(sent.input)) delete settingsDrafts[key];
           storeSettings(); settingsStatus(sent, "已自动保存");
+          if (sent.kind === "external" && sent.input.model !== data.agents.find(agent => agent.id === sent.input.id)?.model)
+            void loadAgentModels(sent.input.id, true);
         } catch (error) {
           if (JSON.stringify(settingsDrafts[key]?.input) === JSON.stringify(sent.input)) settingsDrafts[key].error = error.message;
           storeSettings(); settingsStatus(sent, "草稿已保留，未生效", error.message);
@@ -357,7 +359,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       $("#item-list").querySelectorAll("[data-external]").forEach(button => button.onclick = () => {
         expandedAgent = button.dataset.external;
         if (!isConnectedAgent(data.agents.find(agent => agent.id === expandedAgent))) showUnconnectedAgents = true;
-        if (getView() === "scheduler") navigate("agents"); else renderAgents();
+        if (getView() === "scheduler") navigate("agents"); else renderAgents(true);
       });
     } else $("#item-list").innerHTML = '<div class="list-placeholder">Autoloop 触发与排队<br>调度 Agent 选择工作流<br>LangGraph 执行节点</div>';
     return true;
@@ -454,8 +456,10 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
   }
   function modelOptions(id, value = "") {
     const list = modelLists.get(id)?.models || [];
-    return '<option value="">沿用默认模型</option>' + list.map(model => `<option value="${e(model.id)}" ${model.id === value ? "selected" : ""}>${e(model.label)}</option>`).join("")
-      + (value && !list.some(model => model.id === value) ? `<option value="${e(value)}" selected>${e(value)}（已保存）</option>` : "");
+    return '<option value="">沿用默认模型</option>' + list.map(model => `<option value="${e(model.id)}" ${model.id === value ? "selected" : ""}>${e(model.label)}</option>`).join("");
+  }
+  function selectedAgentModel(id) {
+    return settingsFor("external", id)?.input.model ?? data.agents.find(agent => agent.id === id)?.model ?? "";
   }
   function modelCountText(id) {
     const list = modelLists.get(id);
@@ -469,10 +473,12 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const summary = $(`[data-agent-model-count="${CSS.escape(id)}"]`);
     if (summary) summary.textContent = modelCountText(id);
     const select = $("#external-model"); if (select?.dataset.modelAgent !== id) return;
-    const list = modelLists.get(id), value = select.value;
+    const list = modelLists.get(id), value = selectedAgentModel(id);
     select.innerHTML = modelOptions(id, value); select.disabled = Boolean(list?.loading);
     const help = $("#external-model-help");
-    help.textContent = list?.loading ? "正在读取模型…" : list?.error || (list?.models?.length ? "" : "未读取到本机模型");
+    const removed = Boolean(value && list?.hasConfiguration && !select.value);
+    help.textContent = list?.loading ? "正在读取模型…" : list?.error ||
+      (removed ? "原模型已不在本机列表中，将沿用默认模型。" : list?.models?.length ? "" : "未读取到本机模型");
     help.hidden = !help.textContent;
   }
   async function loadAgentModels(id, refresh) {
@@ -480,7 +486,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     if (previous && (!refresh || previous.loading)) return;
     const list = { ...previous, loading: true }; modelLists.set(id, list); updateModelUI(id);
     try { Object.assign(list, await call("agentModels", { id })); }
-    catch { Object.assign(list, { models: [], error: "模型列表读取失败" }); }
+    catch { Object.assign(list, { models: [], hasConfiguration: false, error: "模型列表读取失败" }); }
     finally { list.loading = false; updateModelUI(id); }
   }
   async function toggleAgent(button) {
@@ -548,13 +554,18 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const unconnected = $(".unconnected-agents");
     if (unconnected) unconnected.ontoggle = () => { if (unconnected.isConnected) showUnconnectedAgents = unconnected.open; };
     bindAgentTabs(); bindManualSave();
-    $("#content").querySelectorAll("[data-expand-agent]").forEach(button => button.onclick = () => act(async () => { await flush(); expandedAgent = expandedAgent === button.dataset.expandAgent ? null : button.dataset.expandAgent; renderAgents(); }));
+    $("#content").querySelectorAll("[data-expand-agent]").forEach(button => button.onclick = () => act(async () => { await flush(); expandedAgent = expandedAgent === button.dataset.expandAgent ? null : button.dataset.expandAgent; renderAgents(Boolean(expandedAgent)); }));
     $("#content").querySelectorAll("[data-connect-agent]").forEach(button => button.onclick = () => act(() => toggleAgent(button)));
     $("#content").querySelectorAll("[data-agent-list]").forEach(bindAgentSorting);
     if (settingsFor("external", expandedAgent)) status("草稿已保留，未生效");
     if (expandedEntry) {
       const agent = expandedEntry;
-      const capture = () => settingsChanged("external", { id: agent.id, enabled: agent.enabled, program: $("#external-program").value, timeout: $("#external-timeout").value, model: $("#external-model").value });
+      const capture = event => {
+        const select = $("#external-model"), list = modelLists.get(agent.id);
+        const preserve = event?.target !== select && (select.disabled || list?.error || !list?.hasConfiguration);
+        const model = preserve ? selectedAgentModel(agent.id) : select.value;
+        settingsChanged("external", { id: agent.id, enabled: agent.enabled, program: $("#external-program").value, timeout: $("#external-timeout").value, model });
+      };
       $("#content").querySelectorAll(".external-settings input, .external-settings select").forEach(input => input.oninput = capture);
       $("#external-browse").onclick = () => act(async () => { const program = await call("pickAgent"); if (program) { $("#external-program").value = program; capture(); } });
       updateModelUI(expandedAgent);

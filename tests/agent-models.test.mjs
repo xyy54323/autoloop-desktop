@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { readAgentModels } from "../backend/agent-models.mjs";
+import { DeskService } from "../backend/service.mjs";
 import { executeAgent } from "../runtime/agent-call.mjs";
 
 async function fixture(t) {
@@ -52,7 +53,7 @@ test("Harness combines headless provider configuration and shared overrides with
 
 test("missing or malformed model configuration degrades safely without exposing file contents or writing configuration", async t => {
   const f = await fixture(t);
-  assert.deepEqual(await f.read("claude"), { models: [], defaultModel: "", error: "" });
+  assert.deepEqual(await f.read("claude"), { models: [], defaultModel: "", hasConfiguration: false, error: "" });
   await f.write(".dsh/settings.yaml", "PRIVATE-TOKEN: [broken");
   await f.write(".codex/config.toml", 'token = "PRIVATE-TOKEN"\nbroken=[');
   assert.equal((await f.read("dsh")).error, "部分模型配置无法读取");
@@ -61,6 +62,34 @@ test("missing or malformed model configuration degrades safely without exposing 
   await f.write(".claude/settings.json", " ".repeat(8 * 1024 * 1024 + 1));
   assert.equal((await f.read("claude")).error, "部分模型配置无法读取");
   await assert.rejects(() => f.read("../outside"), /未知 Agent/);
+});
+
+test("saving an Agent keeps a valid model, clears a removed model and preserves the choice during read errors", async t => {
+  const f = await fixture(t);
+  await f.write("rules.json", JSON.stringify({ agents: {}, rules: [] }));
+  const configPath = ".dsh/settings.yaml";
+  const config = await f.write(configPath, "providers: {gateway: {models: [group/deepseek]}}");
+  const desk = new DeskService({ home: f.home });
+  desk.agentModels = ({ id }) => f.read(id);
+  const modelId = "gateway/group/deepseek";
+  const settings = await desk.getPlatform();
+  const { enabled, program } = settings.agents.find(agent => agent.id === "dsh");
+  const saveModel = async model => {
+    const updated = await desk.saveExternal({ id: "dsh", enabled, program, timeout: 60, model });
+    return updated.agents.find(agent => agent.id === "dsh").model;
+  };
+
+  assert.equal(await saveModel("gateway/never-existed"), "");
+  assert.equal(await saveModel(modelId), modelId);
+  assert.equal(await saveModel("gateway/never-existed"), modelId);
+  await f.write(configPath, "providers: [");
+  assert.equal(await saveModel(modelId), modelId);
+  assert.equal(await saveModel("gateway/never-existed"), modelId);
+  await rm(config);
+  assert.equal(await saveModel(modelId), modelId);
+  await f.write(configPath, "providers: {gateway: {models: [group/replacement]}}");
+  assert.equal(await saveModel(modelId), "");
+  assert.equal(await saveModel("gateway/group/replacement"), "gateway/group/replacement");
 });
 
 test("Harness selected model is applied through an isolated patch and removed after success, resume, failure and spawn error", async t => {

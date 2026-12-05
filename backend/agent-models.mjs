@@ -12,7 +12,7 @@ export async function readAgentModels(id, { home = homedir(), environment = proc
   if (!["claude", "codex", "dsh"].includes(id)) throw new Error("未知 Agent");
   const variable = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME", dsh: "DSH_HOME" }[id];
   const directory = path.isAbsolute(environment[variable] || "") ? environment[variable] : path.join(home, `.${id === "claude" ? "claude" : id}`);
-  const models = new Map(); let defaultModel = "", unreadable = false;
+  const models = new Map(); let defaultModel = "", unreadable = false, hasConfiguration = false;
   const add = (value, label) => {
     const model = text(value); if (!model || models.size >= 1000) return;
     models.set(model, { id: model, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 500) : model });
@@ -23,7 +23,9 @@ export async function readAgentModels(id, { home = homedir(), environment = proc
       handle = await open(file, "r");
       const info = await handle.stat();
       if (!info.isFile() || info.size > 8 * 1024 * 1024) throw new Error("Invalid model configuration");
-      return parser((await handle.readFile("utf8")).replace(/^\uFEFF/, ""));
+      const config = parser((await handle.readFile("utf8")).replace(/^\uFEFF/, ""));
+      if (config && typeof config === "object") hasConfiguration = true;
+      return config;
     } catch (error) { if (error.code !== "ENOENT") unreadable = true; return null; }
     finally { await handle?.close(); }
   }
@@ -84,5 +86,5 @@ export async function readAgentModels(id, { home = homedir(), environment = proc
       }
     }
   }
-  return { models: [...models.values()], defaultModel, error: unreadable ? "部分模型配置无法读取" : "" };
+  return { models: [...models.values()], defaultModel, hasConfiguration, error: unreadable ? "部分模型配置无法读取" : "" };
 }

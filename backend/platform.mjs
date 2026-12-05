@@ -156,7 +156,21 @@ export class Platform {
     }
     return { ...data, agents: data.agents.map(agent => ({ ...agent, ...agentStatus(agent) })), runs: runs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, all ? undefined : 100) };
   }
-  scan() { return this.update(null, async data => { data.agents = await detectAgents({ saved: data.agents, node: this.desk.node }); }); }
+  scan() {
+    return this.update(null, async data => {
+      const agents = await detectAgents({ saved: data.agents, node: this.desk.node });
+      await Promise.all(agents.map(async agent => {
+        if (agent.model) agent.model = await this.checkedAgentModel(agent.id, agent.model, agent.model);
+      }));
+      data.agents = agents;
+    });
+  }
+  async checkedAgentModel(id, model, previous) {
+    if (!model) return "";
+    const { models, hasConfiguration, error } = await this.desk.agentModels({ id });
+    if (models.some(entry => entry.id === model)) return model;
+    return error || !hasConfiguration || models.some(entry => entry.id === previous) ? previous || "" : "";
+  }
   reorderAgents(input) {
     return this.update(input.revision, data => {
       if (!Array.isArray(input.ids) || input.ids.length !== data.agents.length || new Set(input.ids).size !== data.agents.length || input.ids.some(id => !data.agents.some(agent => agent.id === id))) throw new Error("Agent 排序列表无效");
@@ -179,7 +193,8 @@ export class Platform {
         if (exists) agent.evidence = [...(agent.evidence || []).filter(item => item.kind !== "manual"), { kind: "manual", path: input.program, label: "手动指定入口" }];
       }
       if (input.enabled && (!canCallAgent(agent) || !agent.launch)) throw new Error("启动入口尚不可调用，请先重新检测或指定可用 CLI");
-      Object.assign(agent, { enabled: Boolean(input.enabled), access: input.access ?? agent.access, timeout, model: input.model.trim() });
+      const model = await this.checkedAgentModel(agent.id, input.model.trim(), agent.model);
+      Object.assign(agent, { enabled: Boolean(input.enabled), access: input.access ?? agent.access, timeout, model });
     });
   }
   saveRouter(input) {
