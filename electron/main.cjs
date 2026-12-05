@@ -139,7 +139,7 @@ else {
         void service.taskFollowups.tick().catch(error => console.error("任务续接检查失败", error.message));
       }, 2500);
       followupTimer.unref();
-      app.once("before-quit", () => { clearInterval(followupTimer); feishu.close(); void feishu.closeUploads(); closeTools?.(); });
+      app.once("before-quit", () => { clearInterval(followupTimer); feishu.close(); closeTools?.(); });
       let lastScan = 0, scanning;
       const scanAutomatically = () => {
         if (process.env.AUTOLOOP_DESK_NO_SCAN === "1") return Promise.resolve();

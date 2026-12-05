@@ -161,5 +161,26 @@ test("Feishu reports separate grant requirements for downloading and uploading",
   });
   t.after(() => transport.close());
   await assert.rejects(transport.downloadImage("om_in", "img_attachment"), /im:message:readonly/);
+  await assert.rejects(transport.downloadFile("om_in", "file_v2_fixture"), /im:message:readonly/);
   await assert.rejects(transport.uploadImage(Buffer.from("89504e470d0a1a0a", "hex")), /im:resource/);
+});
+
+test("Feishu downloads native file messages as binary and enforces the file size limit", async t => {
+  const bytes = Buffer.from('{"fixture":true}');
+  const transport = feishuTransport({
+    appId: "cli_fixture", appSecret: secret, onMessage() {}, onState() {},
+    async fetchImpl(url, options) {
+      if (url.includes("/oauth/")) return Response.json({ access_token: "token", expires_in: 7200 });
+      assert.equal(options.headers.Authorization, "Bearer token");
+      assert.equal(options.method, "GET");
+      assert.match(url, /\/im\/v1\/messages\/om_in\/resources\/file_v2_(fixture|large)\?type=file$/);
+      return new Response(bytes, { headers: {
+        "content-type": "application/json", "content-disposition": 'attachment; filename="fixture.json"',
+        "content-length": String(url.includes("v2_large") ? 20 * 1024 * 1024 + 1 : bytes.length),
+      } });
+    },
+  });
+  t.after(() => transport.close());
+  assert.deepEqual(await transport.downloadFile("om_in", "file_v2_fixture"), bytes);
+  await assert.rejects(transport.downloadFile("om_in", "file_v2_large"), /20 MB/);
 });

@@ -1,5 +1,6 @@
 import { EventDispatcher, Domain, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
-import { boundedImage, imageType, validImageKey } from "./feishu-media.mjs";
+import { boundedImage, boundedMedia, imageType, validImageKey } from "./feishu-media.mjs";
+import { maxFileBytes, validFileKey } from "./feishu-attachments.mjs";
 
 const endpoint = "https://open.feishu.cn/open-apis";
 const authEndpoint = "https://accounts.feishu.cn/oauth/v3/token";
@@ -164,6 +165,17 @@ export function feishuTransport({ appId, appSecret, onMessage, onCardAction, onB
         throw new Error("飞书未返回图片。");
       }
       return boundedImage(response);
+    },
+    async downloadFile(messageId, key) {
+      if (!validFileKey(key)) throw new Error("飞书文件编号无效。");
+      const url = `${endpoint}/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=file`;
+      const response = await exchange(url, undefined, await tokenForApp(), "GET");
+      if (!response.ok || (!response.headers.has("content-disposition") && response.headers.get("content-type")?.includes("application/json"))) {
+        await readResult(response, false, downloadScope);
+        throw new Error("飞书未返回文件。");
+      }
+      return boundedMedia(response, maxFileBytes, () =>
+        Object.assign(new Error("单个文件最多 20 MB。"), { code: "FEISHU_FILE_SIZE" }));
     },
     async uploadImage(bytes) {
       const type = imageType(bytes);

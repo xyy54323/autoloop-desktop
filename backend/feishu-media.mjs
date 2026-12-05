@@ -15,19 +15,23 @@ export function imageType(bytes) {
   throw imageError("图片格式不受支持，请发送 PNG、JPEG、WebP 或 GIF。");
 }
 
-export async function boundedImage(response) {
-  if (Number(response.headers.get("content-length")) > maxImageBytes) {
+export async function boundedMedia(response, maxBytes, tooLarge) {
+  if (Number(response.headers.get("content-length")) > maxBytes) {
     await response.body?.cancel().catch(() => {});
-    throw imageError("图片超过 8 MB。");
+    throw tooLarge();
   }
   const chunks = [];
   let length = 0;
-  for await (const chunk of response.body) {
+  for await (const chunk of response.body || []) {
     length += chunk.length;
-    if (length > maxImageBytes) throw imageError("图片超过 8 MB。");
+    if (length > maxBytes) throw tooLarge();
     chunks.push(chunk);
   }
-  const bytes = Buffer.concat(chunks, length);
+  return Buffer.concat(chunks, length);
+}
+
+export async function boundedImage(response) {
+  const bytes = await boundedMedia(response, maxImageBytes, () => imageError("图片超过 8 MB。"));
   return { bytes, type: imageType(bytes) };
 }
 

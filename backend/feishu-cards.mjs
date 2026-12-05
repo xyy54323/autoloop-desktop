@@ -144,7 +144,7 @@ export function markdownResultPosts(summary = "", taskId) {
   return posts;
 }
 
-export function taskCard(workspaces, issuedAt = Date.now(), workflows = [], uploadLinks) {
+export function taskCard(workspaces, issuedAt = Date.now(), workflows = [], attachmentLabel) {
   if (!workspaces.length)
     return card("发布任务", "blue", [paragraph("请先发送「设置工作区 名称 本机目录」，或在 Autoloop 的「消息接入 → 飞书」添加工作区。")]);
   const workspace = workspaces.length === 1 ? workspaces[0] : null;
@@ -163,7 +163,7 @@ export function taskCard(workspaces, issuedAt = Date.now(), workflows = [], uplo
     };
   const submission = {
     action: "submit_task", issuedAt, ...(workspace && { workspaceId: workspace.id }),
-    ...(uploadLinks && { attachmentUpload: true }),
+    ...(attachmentLabel && { attachmentLabel }),
   };
   return card("发布任务", "blue", [{
     tag: "form", name: "task_form", elements: [
@@ -185,10 +185,17 @@ export function taskCard(workspaces, issuedAt = Date.now(), workflows = [], uplo
       { tag: "button", name: "submit_task", form_action_type: "submit", type: "primary",
         text: plain("提交任务"), behaviors: [{ type: "callback", value: submission }] },
     ],
-  }, ...(uploadLinks ? [{
-    tag: "button", type: "default", text: plain("上传附件"),
-    behaviors: [{ type: "open_url", ...uploadLinks }],
-  }] : [])]);
+  }, ...(attachmentLabel ? [paragraph(`卡片 ${attachmentLabel}。发附件请用此私聊的「＋ → 文件」，收到关联确认后再提交任务。`)] : [])]);
+}
+
+export function taskAttachmentChoiceCard(requestId, name, choices) {
+  return card("选择附件要关联的任务卡片", "blue", [
+    paragraph(`「${name}」可关联到以下待提交卡片。请核对原卡片上的编号。`),
+    ...choices.map(([cardId, { label }]) => ({
+      tag: "button", type: "default", text: plain(`卡片 ${label}`),
+      behaviors: [{ type: "callback", value: { action: "select_task_attachment", requestId, cardId } }],
+    })),
+  ]);
 }
 
 export function taskPermissionCard({ requestId, task, workspace, workflow }) {
