@@ -187,12 +187,14 @@ test("asking what this is uses the only shared video without asking for a filena
   await receive("om_video", "wx_camera_1795615845148.mp4");
   assert.equal((await submit(forms[1], "查询明天的天气")).toast.type, "success");
   assert.equal((await plan(forms[1])).attachments, undefined);
+  assert.equal(connection.settings.deliveries.find(item => item.id === forms[1].id).attachmentInputCount, 0);
   assert.deepEqual(downloaded, []);
 
   assert.equal((await submit(forms[0], "这个是什么？")).toast.type, "success");
   const result = await plan(forms[0]);
   assert.equal(result.workflowId, workflow.id);
   assert.deepEqual(result.attachments.map(file => file.name), ["wx_camera_1795615845148.mp4"]);
+  assert.equal(connection.settings.deliveries.find(item => item.id === forms[0].id).attachmentInputCount, 1);
   assert.equal(await readFile(result.attachments[0].path, "utf8"), "om_video");
   assert.deepEqual(matchedTasks, ["查询明天的天气"]);
   assert.deepEqual(replies, []);

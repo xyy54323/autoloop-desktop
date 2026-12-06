@@ -122,11 +122,18 @@ function recentDeliveries(deliveries, now) {
 }
 
 function progressFields(item) {
+  const status = item.cardStatus || "等待派发";
+  let attachment;
+  if (item.cardAttachments?.length)
+    attachment = `已传入附件 · ${item.cardAttachments.join("、")}`;
+  else if (item.attachmentInputCount !== undefined)
+    attachment = item.cardAttachments || item.attachmentInputCount === 0 || ["已完成", "失败", "已停止"].includes(status)
+      ? "本次未传入附件" : "附件等待工作流接收";
   return {
     task: Array.from(item.task || item.text || item.workflow?.name || "").slice(0, 180).join(""),
     taskId: item.cardTaskId, runId: item.runId,
     workspace: item.workspace?.name, workflow: item.cardWorkflow || item.workflow?.name,
-    status: item.cardStatus || "等待派发", summary: item.cardSummary,
+    status, summary: item.cardSummary, attachment,
     resultContinues: item.cardResultContinues === true,
     failure: item.cardFailure, stop: item.cardStop, rule: item.cardRule, paused: item.cardPaused,
     currentNode: item.currentNode, graphKey: item.graphKey, graphNote: item.graphNote, imageKeys: item.imageKeys,
@@ -1030,7 +1037,10 @@ export class FeishuConnection {
               limit: maxTaskAttachments - draft.files.length - candidates.filter(file => file.cardId).length,
             } }),
           }
-          : { ...item, dispatchDetail };
+          : {
+            ...item, dispatchDetail,
+            ...((candidates.length || draft.files.length) && { attachmentInputCount: draft.files.length + files.length }),
+          };
         delete updated.attachmentCheckAt;
         delete updated.attachmentSelection;
         const deliveries = this.settings.deliveries.map(entry => entry.uuid === item.uuid ? updated : entry);
@@ -1038,7 +1048,7 @@ export class FeishuConnection {
         await this.save({
           ...this.settings, deliveries,
           ...(!response && item.contextId === this.settings.contextId && { conversation: archiveTurn(this.settings, {
-            role: "assistant", text: `任务已提交。${[...draft.files, ...files].map(file => ` 使用附件「${file.name}」。`).join("")}`,
+            role: "assistant", text: `任务已提交。${[...draft.files, ...files].map(file => ` 选中的附件「${file.name}」。`).join("")}`,
           }) }),
           ...(response && taskForms?.[item.id] && { taskForms: { ...taskForms, [item.id]: { ...taskForms[item.id], submitted: false } } }),
           ...(unreadableFile && { taskFiles: this.settings.taskFiles.map(file =>
@@ -1267,6 +1277,7 @@ export class FeishuConnection {
     deliveries.push({
       id, text, task: text, uuid: randomUUID(), at: now, contextId: this.settings.contextId, workspace, workspaceAccess: access, dispatchDetail,
       ...(draft && !draft.legacy && { attachmentCheckAt: now + attachmentArrivalDelay }),
+      ...(attachments?.length && { attachmentInputCount: attachments.length }),
       trackProgress: true, ...(workflow && { workflow: { id: workflow.id, name: workflow.name } }),
     });
     await this.save({
@@ -1562,6 +1573,9 @@ export class FeishuConnection {
     const paused = rule ? Boolean(state?.lines?.find(line => line.name === rule)?.paused) : undefined;
     const next = {
       cardWorkflow: record?.workflow?.name || item.workflow?.name, cardStatus: status,
+      cardAttachments: record?.workflow ? (record.events || [])
+        .filter(event => event.source === feishuSource && Array.isArray(event.attachments))
+        .flatMap(event => event.attachments.map(file => file.name)) : item.cardAttachments,
       cardSummary: refreshingResult ? item.cardSummary : summary,
       cardResultContinues: refreshingResult ? item.cardResultContinues : undefined,
       cardRunId: record ? flow.id : undefined, cardTaskId: taskId, cardRule: rule, cardPaused: paused,

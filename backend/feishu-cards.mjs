@@ -306,10 +306,11 @@ function statusTaskButtons(status, { rule, paused, stop }) {
   return buttons.length ? [{ tag: "action", actions: buttons }] : [];
 }
 
-function statusElements({ task, taskId, runId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, rule, paused, imageKeys = [], resultContinues }) {
+function statusElements({ task, taskId, runId, workspace, workflow, currentNode, status, summary, graphKey, graphNote, failure, stop, rule, paused, imageKeys = [], resultContinues, attachment }) {
   const details = [task, workspace && `工作区 · ${workspace}`, workflow && `工作流 · ${workflow}`].filter(Boolean);
   if (taskId) details.push(`任务编号 · #${taskId}`);
   if (runId) details.push(`运行编号 · #${runId}`);
+  if (attachment) details.push(attachment);
   if (currentNode && !failure) details.push(`${status === "待确认" ? "待审核节点" : "当前节点"} · ${currentNode}`);
   return [
     paragraph(details.join("\n")),
@@ -325,10 +326,10 @@ function statusElements({ task, taskId, runId, workspace, workflow, currentNode,
 }
 
 export function statusCard(fields) {
-  const { status, graphKey, taskId, runId, stop, rule, paused } = fields;
+  const { status, graphKey, taskId, runId, stop, rule, paused, attachment } = fields;
   const config = { update_multi: true, enable_forward: false };
   if (graphKey && ["执行中", "待确认", "已派发"].includes(status)) {
-    const label = [taskId && `任务编号 · #${taskId}`, runId && `运行编号 · #${runId}`].filter(Boolean).join("\n");
+    const label = [taskId && `任务编号 · #${taskId}`, runId && `运行编号 · #${runId}`, attachment].filter(Boolean).join("\n");
     return { config, elements: [...(label ? [paragraph(label)] : []), graphImage(graphKey), ...statusTaskButtons(status, { rule, paused, stop })] };
   }
   const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };

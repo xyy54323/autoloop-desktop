@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { FeishuConnection } from "../backend/feishu.mjs";
 import { agentFailureText } from "../shared/agent-failure.mjs";
-import { feishuDispatchPrefix } from "../shared/feishu.mjs";
+import { feishuDispatchPrefix, feishuSource } from "../shared/feishu.mjs";
 import { renderWorkflowGraph, workflowGraphSvg, workflowProgressGraph } from "../backend/workflow-progress-graph.mjs";
 
 const day = 24 * 60 * 60 * 1000;
@@ -35,6 +35,42 @@ const completed = {
   ...waiting, status: "done", nodes: { ...waiting.nodes, review: { status: "completed" }, finish: { status: "completed" } },
   edges: [...waiting.edges, edge("review", "finish"), edge("finish", "__end__")],
 };
+
+test("task progress and result cards show attachments accepted by the workflow", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-attachment-feedback-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const connection = new FeishuConnection({ desk: { home } });
+  await connection.loaded;
+  connection.settings.chat = "oc_chat";
+  connection.graphMedia = async () => ({ graphKey: "img_progress" });
+  const cards = [];
+  const transport = {
+    async sendCard(_chat, card) { cards.push(card); return { message_id: "om_status" }; },
+    async updateCard(_id, card) { cards.push(card); },
+  };
+  const item = { task: "识别视频", at: Date.now(), attachmentInputCount: 2 };
+  const record = {
+    ...executing,
+    events: [
+      { source: feishuSource, attachments: [{ name: "现场视频.mp4" }] },
+      { source: "other", attachments: [{ name: "别的来源.txt" }] },
+    ],
+  };
+  const flow = { id: "video-run", hasWorkflow: true };
+  const label = () => cards.at(-1).elements[0].text.content;
+  await connection.showTaskStatus(transport, item, "已派发", "");
+  assert.match(label(), /附件等待工作流接收/);
+  await connection.showTaskStatus(transport, item, "执行中", "", flow, { record });
+  assert.match(label(), /已传入附件 · 现场视频\.mp4/);
+  assert.doesNotMatch(label(), /别的来源|等待工作流接收/);
+  await connection.showTaskStatus(transport, item, "已完成", "处理完成", flow, { record });
+  assert.match(label(), /已传入附件 · 现场视频\.mp4/);
+  assert.equal(cards.at(-1).header.title.content, "已完成");
+
+  const weather = { task: "查天气", at: Date.now(), attachmentInputCount: 0 };
+  await connection.showTaskStatus(transport, weather, "已完成", "晴", flow, { record: { ...completed, events: [] } });
+  assert.match(label(), /本次未传入附件/);
+});
 
 test("a chat task waits for its permission card and dispatches once after a bound user's choice", async t => {
   const home = await mkdtemp(path.join(os.tmpdir(), "autoloop-task-permission-"));
