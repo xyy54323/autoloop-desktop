@@ -950,6 +950,67 @@ assert result["failed_queries"] == [terms[1]]
 `, download]);
 });
 
+test("Chinese literature search exposes authorization status and merges CNKI and Wanfang results", { skip: !existsSync(python) }, async () => {
+  const download = path.join(root, "scripts/paper-download/workflow.py");
+  await exec(python, ["-B", "-c", `
+import json, os, runpy, sys, time
+
+recipe = runpy.run_path(sys.argv[1])
+search = recipe["search_sources"]
+scope = search.__globals__
+for provider in ("openalex_papers", "crossref_papers", "doaj_papers", "semantic_scholar_papers", "aminer_papers"):
+    scope[provider] = lambda *args, **kwargs: []
+for name in ("CNKI_MCP_KEY", "CNKI_SERVICE_CODE", "CNKI_MCP_SEARCH_TOOL", "WFDATA_APP_KEY", "WFDATA_APP_CODE"):
+    os.environ.pop(name, None)
+
+attempts = []
+assert search("远程实验", 10, time.monotonic() + 10, None, attempts) == []
+assert {row["source"] for row in attempts if row["status"] == "skipped"} >= {"知网", "万方"}
+
+os.environ.update({"CNKI_MCP_KEY": "fixture-key", "CNKI_SERVICE_CODE": "academic-fixture",
+                   "WFDATA_APP_KEY": "fixture-app", "WFDATA_APP_CODE": "fixture-code"})
+methods = []
+def request(url, payload, deadline, headers, read):
+    assert deadline > time.monotonic()
+    if url == "https://api.wanfangdata.com.cn/openwanfang/getQuery":
+        assert headers == {"X-Ca-AppKey": "fixture-app", "Authorization": "APPCODE fixture-code"}
+        assert payload["query"] == "远程实验" and "OpenThesis" in payload["collections"]
+        return {"documents": [{"resourceType": "Periodical", "fields": {
+            "Id": "wf-123", "Title": ["远程实验研究"], "Creator": ["张三"], "DOI": "10.1234/example",
+            "PublishDate": "2025-08-01", "Abstract": "万方题录",
+        }}]}, {}
+    assert url == "https://mcp.cnki.net/mcp/academic-fixture" and headers["X-MCP-Key"] == "fixture-key"
+    method = payload["method"]
+    methods.append(method)
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18"}
+        return {"id": 1, "result": result}, {"Mcp-Session-Id": "fixture"}
+    assert headers["Mcp-Session-Id"] == "fixture"
+    if method == "notifications/initialized":
+        return None, {}
+    if method == "tools/list":
+        result = {"tools": [{"name": "search_papers", "inputSchema": {
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "maximum": 5}},
+            "required": ["query"],
+        }}]}
+        return {"id": 2, "result": result}, {}
+    assert payload["params"] == {"name": "search_papers", "arguments": {"query": "远程实验", "limit": 5}}
+    result = {"structuredContent": {"results": [{
+        "title": "远程实验研究", "id": "cnki-123", "doi": "10.1234/example", "year": 2025,
+        "url": "https://kns.cnki.net/kcms2/article/abstract?v=fixture",
+    }, {"title": "远程实验的另一种方法", "id": "cnki-456", "year": 2025}]}}
+    return {"id": 3, "result": result}, {}
+
+scope["provider_request"] = request
+attempts = []
+papers = search("远程实验", 10, time.monotonic() + 10, {"start": "2025-01-01", "end": "2026-01-01"}, attempts)
+assert len(papers) == 2
+assert [p["doi"] for p in papers].count("10.1234/example") == 1
+assert {row["source"]: row["count"] for row in attempts if row["status"] == "ok"} == {"知网": 2, "万方": 1}
+assert methods == ["initialize", "notifications/initialized", "tools/list", "tools/call"]
+`, download]);
+});
+
 test("paper downloads accept proxied Fake-IP DNS and derive public MDPI CDN PDFs", { skip: !existsSync(python) }, async () => {
   const download = path.join(root, "scripts/paper-download/workflow.py");
   await exec(python, ["-B", "-c", `

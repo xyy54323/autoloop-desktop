@@ -28,7 +28,7 @@ SEARCH_SOURCES = {
     "semantic_scholar": "Semantic Scholar", "dblp": "DBLP", "openalex": "OpenAlex",
     "openalex_zh": "OpenAlex 中文", "crossref": "Crossref", "aminer": "AMiner",
     "arxiv": "arXiv", "doaj": "DOAJ", "europepmc": "Europe PMC",
-    "hal": "HAL", "zenodo": "Zenodo", "core": "CORE",
+    "hal": "HAL", "zenodo": "Zenodo", "core": "CORE", "cnki": "知网", "wanfang": "万方",
 }
 SOURCE_COOLDOWN = {}
 FAKE_IP_NETWORK = ip_network("198.18.0.0/15")
@@ -168,6 +168,22 @@ def result_list(value):
     if not isinstance(value, list):
         raise ValueError("Invalid search results")
     return value
+
+
+def provider_request(url, payload, deadline, headers, read_response):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("达到检索时限")
+    request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode(), method="POST",
+                      headers={"Content-Type": "application/json", "User-Agent": "Autoloop literature research"})
+    for name, value in headers.items():
+        request.add_unredirected_header(name, value)
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=remaining) as response:
+            return read_response(response), response.headers
+    except HTTPError as error:
+        message = "：请检查本机授权和订阅权限" if error.code in {401, 403} else ""
+        raise RuntimeError(f"HTTP {error.code}{message}") from None
 
 
 def candidate(source, source_id, title, authors, doi, published, *, abstract="", pdf_url="", link=""):
@@ -471,6 +487,199 @@ def aminer_papers(query, limit, remaining, window):
     return papers
 
 
+def source_text(value):
+    if isinstance(value, list):
+        return next((str(item) for item in value if isinstance(item, (str, int)) and item), "")
+    return str(value) if isinstance(value, (str, int)) else ""
+
+
+def source_authors(value):
+    if isinstance(value, str):
+        return re.split(r"[;；、]", value)
+    if not isinstance(value, list):
+        return []
+    return [source_text(author.get("name")) if isinstance(author, dict) else source_text(author) for author in value]
+
+
+def wanfang_papers(query, limit, remaining, window):
+    headers = {"X-Ca-AppKey": os.environ["WFDATA_APP_KEY"]}
+    if app_code := os.environ.get("WFDATA_APP_CODE"):
+        headers["Authorization"] = f"APPCODE {app_code}"
+    payload = {
+        "collections": ["OpenPeriodicalChi", "OpenThesis", "OpenConference"], "query": query,
+        "rows": min(limit, 50), "start": 0,
+        "returned_fields": ["Id", "Title", "Creator", "DOI", "PublishDate", "PublishYear", "Abstract"],
+    }
+    data, _ = provider_request("https://api.wanfangdata.com.cn/openwanfang/getQuery", payload,
+                               time.monotonic() + remaining, headers, lambda response: json.loads(response.read(8_000_000)))
+    if not isinstance(data, dict) or not isinstance(data.get("documents"), list):
+        raise RuntimeError("万方未返回文献列表，请检查检索接口订阅权限")
+    papers = []
+    for row in data["documents"]:
+        fields = row.get("fields") if isinstance(row, dict) else None
+        if not isinstance(fields, dict):
+            continue
+        source_id = source_text(fields.get("Id"))
+        kind = {"Periodical": "periodical", "Thesis": "thesis", "Conference": "conference"}.get(
+            row.get("resource_type") or row.get("resourceType"))
+        link = f"https://d.wanfangdata.com.cn/{kind}/{quote(source_id, safe='')}" if kind and source_id else ""
+        papers.append(candidate("wanfang", source_id, source_text(fields.get("Title")),
+                                source_authors(fields.get("Creator")), source_text(fields.get("DOI")),
+                                source_text(fields.get("PublishDate")) or source_text(fields.get("PublishYear")),
+                                abstract=source_text(fields.get("Abstract")), link=link))
+    return papers
+
+
+def mcp_response(response, request_id, deadline):
+    if request_id is None:
+        return None
+    if "text/event-stream" not in response.headers.get("Content-Type", ""):
+        return json.loads(response.read(8_000_000))
+    data_lines = []
+    length = 0
+    while line := response.readline(8_000_001 - length):
+        length += len(line)
+        if length > 8_000_000 or time.monotonic() >= deadline:
+            raise RuntimeError("知网 MCP 检索响应超过大小或时间限制")
+        if not line.strip() and data_lines:
+            message = json.loads(b"\n".join(data_lines))
+            if message.get("id") == request_id:
+                return message
+            data_lines.clear()
+        elif line.startswith(b"data:"):
+            data_lines.append(line[5:].strip())
+    raise RuntimeError("知网 MCP 未返回检索响应")
+
+
+def cnki_tool_arguments(tools, query, limit):
+    specified = os.environ.get("CNKI_MCP_SEARCH_TOOL")
+    available = []
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            continue
+        name = tool["name"]
+        if specified and name != specified:
+            continue
+        if (tool.get("annotations") or {}).get("destructiveHint") is True or (
+                not re.search(r"search|retriev|检索", name, re.IGNORECASE) and not specified):
+            continue
+        schema = tool.get("inputSchema") or {}
+        properties = schema.get("properties") or {}
+        term = next((key for key in ("query", "keyword", "keywords", "searchQuery", "searchText", "text")
+                     if properties.get(key, {}).get("type") in ("string", "array")), None)
+        if not term:
+            continue
+        args = {term: [query] if properties[term]["type"] == "array" else query}
+        for key in ("limit", "pageSize", "page_size", "size"):
+            if properties.get(key, {}).get("type") == "integer":
+                maximum = properties[key].get("maximum")
+                args[key] = min(limit, maximum) if isinstance(maximum, int) else limit
+                break
+        for key in ("page", "pageIndex", "pageNum"):
+            if key in schema.get("required", []):
+                args[key] = properties[key].get("default", 1)
+        for key in schema.get("required", []):
+            if key not in args and "default" in properties.get(key, {}):
+                args[key] = properties[key]["default"]
+        if all(key in args for key in schema.get("required", [])):
+            available.append((name, args))
+    if len(available) != 1:
+        raise RuntimeError("请核对知网学术文献服务的检索工具名称与参数")
+    return available[0]
+
+
+def cnki_records(result):
+    if result.get("isError"):
+        raise RuntimeError("知网检索工具返回错误，请检查服务授权或检索参数")
+    blocks = [result["structuredContent"]] if isinstance(result.get("structuredContent"), (dict, list)) else []
+    if not blocks:
+        for entry in result.get("content", []):
+            if not isinstance(entry, dict) or entry.get("type") != "text":
+                continue
+            try:
+                raw = entry.get("text", "").strip()
+                fenced = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", raw, re.IGNORECASE)
+                blocks.append(json.loads(fenced[1] if fenced else raw))
+            except (ValueError, TypeError):
+                continue
+    rows = []
+    recognized = False
+    for block in blocks:
+        for _ in range(4):
+            if isinstance(block, list):
+                rows.extend(block)
+                recognized = True
+                break
+            if not isinstance(block, dict):
+                break
+            if "title" in block or "Title" in block:
+                rows.append(block)
+                recognized = True
+                break
+            block = next((block[key] for key in ("papers", "results", "items", "records", "documents", "data")
+                          if isinstance(block.get(key), (list, dict))), None)
+    if not recognized:
+        raise RuntimeError("知网 MCP 未返回可识别的结构化文献列表")
+    return rows
+
+
+def cnki_papers(query, limit, remaining, window):
+    service = os.environ["CNKI_SERVICE_CODE"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", service):
+        raise RuntimeError("知网学术文献服务代码格式无效")
+    url = f"https://mcp.cnki.net/mcp/{service}"
+    deadline = time.monotonic() + remaining
+    headers = {"X-MCP-Key": os.environ["CNKI_MCP_KEY"], "Accept": "application/json, text/event-stream"}
+
+    def rpc(method, request_id=None, params=None):
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        if request_id is not None:
+            message["id"] = request_id
+        response, response_headers = provider_request(url, message, deadline, headers,
+                                                     lambda stream: mcp_response(stream, request_id, deadline))
+        if request_id is None:
+            return {}, response_headers
+        if not isinstance(response, dict) or response.get("id") != request_id or not isinstance(response.get("result"), dict):
+            raise RuntimeError(f"知网 MCP 调用失败：{method}，请核对订阅权限与服务配置")
+        return response["result"], response_headers
+
+    info, response_headers = rpc("initialize", 1, {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "Autoloop", "version": "1"},
+    })
+    version = info.get("protocolVersion")
+    if version not in {"2025-03-26", "2025-06-18", "2025-11-25"}:
+        raise RuntimeError("知网 MCP 协议版本不受支持")
+    headers["MCP-Protocol-Version"] = version
+    if session := response_headers.get("Mcp-Session-Id"):
+        if not re.fullmatch(r"[!-~]{1,512}", session):
+            raise RuntimeError("知网 MCP 会话编号格式无效")
+        headers["Mcp-Session-Id"] = session
+    rpc("notifications/initialized")
+    inventory, _ = rpc("tools/list", 2)
+    name, arguments = cnki_tool_arguments(result_list(inventory.get("tools")), query, min(limit, 50))
+    result, _ = rpc("tools/call", 3, {"name": name, "arguments": arguments})
+    papers = []
+    for row in cnki_records(result)[:limit]:
+        if not isinstance(row, dict):
+            continue
+        link = source_text(row.get("url") or row.get("link"))
+        parts = urlsplit(link)
+        if parts.scheme != "https" or not parts.hostname or not (
+                parts.hostname.endswith(".cnki.net") or parts.hostname.endswith(".cnki.com.cn")):
+            link = ""
+        papers.append(candidate("cnki", source_text(row.get("id") or row.get("fileName")) or link,
+                                source_text(row.get("title") or row.get("Title")),
+                                source_authors(row.get("authors") or row.get("author")),
+                                source_text(row.get("doi") or row.get("DOI")),
+                                source_text(row.get("publishDate") or row.get("publish_date") or row.get("date") or row.get("year")),
+                                abstract=source_text(row.get("abstract") or row.get("summary")), link=link))
+    if not any(paper["title"] and paper["id"] for paper in papers) and papers:
+        raise RuntimeError("知网 MCP 文献字段与当前检索格式不匹配")
+    return papers
+
+
 def chinese(value):
     return bool(re.search(r"[\u3400-\u9fff]", value or ""))
 
@@ -536,7 +745,7 @@ def search_sources(query, limit, deadline, window, attempts):
         if SOURCE_COOLDOWN.get(source, 0) > now:
             return source, [], {"source": SEARCH_SOURCES[source], "status": "skipped",
                                 "reason": "本轮已触发限流，稍后重试"}
-        remaining = min(8, deadline - now)
+        remaining = min(20 if source == "cnki" else 8, deadline - now)
         if remaining <= 0:
             return source, [], {"source": SEARCH_SOURCES[source], "status": "error", "reason": "达到检索时限"}
         try:
@@ -570,6 +779,14 @@ def search_sources(query, limit, deadline, window, attempts):
             ("semantic_scholar", semantic_scholar_papers),
             ("openalex", openalex_papers),
         ]
+        for source, provider, keys in (
+            ("cnki", cnki_papers, ("CNKI_MCP_KEY", "CNKI_SERVICE_CODE")),
+            ("wanfang", wanfang_papers, ("WFDATA_APP_KEY",)),
+        ):
+            if all(os.environ.get(key) for key in keys):
+                providers.insert(0, (source, provider))
+            else:
+                attempts.append({"source": SEARCH_SOURCES[source], "status": "skipped", "reason": "本机未配置检索授权"})
         if os.environ.get("AMINER_API_KEY"):
             providers.insert(0, ("aminer", aminer_papers))
         with ThreadPoolExecutor(max_workers=min(6, len(providers))) as pool:
