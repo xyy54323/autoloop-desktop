@@ -109,6 +109,17 @@ const inventoryPrompt = lines(
   "本阶段的输出只包含项目条件和剩余问题，实验方案由下游设计节点负责。",
 );
 const inventoryInputs = ["experiment_conditions", "resource_notes", "inventory"];
+const inventoryProcedure = lines(
+  'node = context.nodes["inventory"]',
+  'note = state.get("approval_comments", {}).get("resource_review", "").strip()',
+  'if state["inventory"] and not note:',
+  '    return {}',
+  'previous = state["resource_notes"]',
+  'added = [note] if note and note not in previous else []',
+  'inputs = {**state, "resource_notes": previous + added}',
+  'result = context.agent(node["agentId"], node["prompt"], node["outputField"], inputs, node["inputFields"], context_key=node.get("contextKey", ""))',
+  'return {**result, "resource_notes": added}',
+);
 const designPrompt = lines(
   "为选定创新点设计可审核的实验方案，只返回 Markdown 正文。",
   "每条主张都给出对照依据、实验步骤、数据或样本、指标与通过条件、资源与复现记录、负面结果解释。先写最小预实验，再列正式实验。",
@@ -234,7 +245,7 @@ function upgradeExperimentConditionReview(workflow) {
   };
 }
 
-export function upgradeExperimentDesign(workflow) {
+function upgradeExperimentFeedback(workflow) {
   const updated = upgradeExperimentConditionReview(workflow);
   if (updated?.id !== experimentDesignId || ![updated.nodes, updated.fields, updated.edges].every(Array.isArray)) return updated;
   const inventory = updated.nodes?.find(node => node.id === "inventory" && node.type === "agent" &&
@@ -265,6 +276,25 @@ export function upgradeExperimentDesign(workflow) {
   };
 }
 
+export function upgradeExperimentDesign(workflow, waitingNode) {
+  const updated = upgradeExperimentFeedback(workflow);
+  // A saved approval must resume the node that originally asked for the answer.
+  if (updated?.id !== experimentDesignId || waitingNode === "resource_supplement") return updated;
+  const feedback = updated.edges?.find(edge => edge.source === "resource_review" &&
+    edge.target === "record_review_note" && !edge.condition);
+  if (!feedback) return updated;
+  const removed = new Set(["record_review_note", "resource_supplement", "record_resource_supplement"]);
+  return {
+    ...updated,
+    fields: updated.fields.filter(field => !["resource_refresh", "resource_supplement_decision"].includes(field.name)),
+    nodes: updated.nodes.filter(node => !removed.has(node.id)).map(node => node.id === "inventory"
+      ? { ...node, agentProcedure: inventoryProcedure } : node),
+    edges: [...updated.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target)), {
+      ...feedback, id: "resource_review-inventory", target: "inventory", feedback: true,
+    }],
+  };
+}
+
 export function experimentDesignWorkflow(agentId) {
   const flow = createWorkflow(agentId);
   const field = (name, type, value, description) => ({ name, type, default: value, reducer: "replace", description });
@@ -275,7 +305,7 @@ export function experimentDesignWorkflow(agentId) {
     ({ id, name, type: "agent", agentId, x, y, prompt, inputFields, outputField, workspaceAccess: "read", tools: [] });
   const approval = (id, name, x, y, question, options, outputField) =>
     ({ id, name, type: "approval", x, y, question, options, outputField });
-  return upgradeExperimentDesign(withApprovalComments({
+  return withApprovalComments({
     ...flow, id: experimentDesignId, name: "实验设计",
     description: "从已完成的文献研究进入，根据项目、创新点、参考论文和实验条件生成并审核实验方案。",
     fields: [...flow.fields,
@@ -286,6 +316,7 @@ export function experimentDesignWorkflow(agentId) {
       field("inventory_requested", "boolean", false, "是否让 Agent 盘点项目"),
       field("inventory", "string", "", "待人工确认的资源盘点"),
       field("resource_decision", "string", "", "实验条件审核结果"),
+      { ...field("resource_notes", "list", [], "用户补充的实验条件"), reducer: "append" },
       field("confirmed_conditions", "string", "", "用户确认后的实验条件"),
       field("draft_plan", "string", "", "实验方案草稿"),
       field("plan_decision", "string", "", "实验方案审核结果"),
@@ -298,10 +329,9 @@ export function experimentDesignWorkflow(agentId) {
         '    raise ValueError("请从已完成的文献研究结果发起实验设计。")',
         "return {}",
       )),
-      agent("inventory", "盘点运行与部署资源", 400, 32, inventoryPrompt,
-        inventoryInputs, "inventory"),
+      { ...agent("inventory", "盘点运行与部署资源", 400, 32, inventoryPrompt, inventoryInputs, "inventory"), agentProcedure: inventoryProcedure },
       code("show_resources", "整理资源盘点", 650, 32, presentInventory),
-      approval("resource_review", "确认实验条件", 900, 32, experimentConditionQuestion, ["确认条件", cancel], "resource_decision"),
+      approval("resource_review", "确认实验条件", 900, 32, experimentConditionQuestion, ["确认条件", "退回补充", cancelExperiment], "resource_decision"),
       code("conditions", "汇总实验条件", 650, 184, confirmConditions),
       agent("draft", "设计对照实验", 900, 184, designPrompt,
         ["research", "own_ideas", "extra_papers", "confirmed_conditions", "draft_plan", "approval_comments"], "draft_plan"),
@@ -315,12 +345,13 @@ export function experimentDesignWorkflow(agentId) {
       edge("check_inputs", "inventory", { condition: { field: "inventory_requested", op: "truthy" }, label: "AI 盘点" }),
       edge("check_inputs", "conditions", { label: "手动填写" }),
       edge("inventory", "show_resources"), edge("show_resources", "resource_review"),
-      edge("resource_review", "conditions", { condition: eq("resource_decision", "确认条件") }),
-      edge("resource_review", "cancel"),
+      edge("resource_review", "conditions", { condition: eq("resource_decision", "确认条件"), label: "确认条件" }),
+      edge("resource_review", "cancel", { condition: eq("resource_decision", cancelExperiment), label: cancelExperiment }),
+      edge("resource_review", "inventory", { feedback: true, label: "退回补充" }),
       edge("conditions", "draft"), edge("draft", "show_plan"), edge("show_plan", "plan_review"),
       edge("plan_review", "draft", { condition: eq("plan_decision", "退回修改"), feedback: true, label: "退回修改" }),
       edge("plan_review", "save", { condition: eq("plan_decision", "通过"), label: "通过" }),
       edge("plan_review", "cancel"), edge("save", "__end__"), edge("cancel", "__end__"),
     ],
-  }));
+  });
 }

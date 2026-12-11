@@ -228,7 +228,7 @@ export async function runFlow(options, hooks = {}) {
     ) : null;
     if (run.status === "waiting" && run.interrupt && !resume) return finish(run.finalText);
     const canUpgradeResourceReview = resume && ["resource_review", "resource_supplement"].includes(run.interrupt.node);
-    const workflow = withApprovalComments(canUpgradeResourceReview ? upgradeExperimentDesign(run.workflow) : run.workflow);
+    const workflow = withApprovalComments(canUpgradeResourceReview ? upgradeExperimentDesign(run.workflow, run.interrupt.node) : run.workflow);
     if (workflow !== run.workflow) {
       run.workflow = workflow;
       run.source = generateWorkflowCode(workflow);
