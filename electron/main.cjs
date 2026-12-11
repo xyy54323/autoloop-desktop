@@ -278,6 +278,13 @@ else {
             });
             return { ok: true, data: selection.canceled ? [] : selection.filePaths };
           }
+          if (method === "pickExperimentPlan") {
+            const selection = await dialog.showOpenDialog(window, {
+              title: "选择实验方案文件", properties: ["openFile"],
+              filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
+            });
+            return { ok: true, data: selection.canceled ? null : selection.filePaths[0] };
+          }
           if (method === "pickAgent") {
             const result = await dialog.showOpenDialog(window, { title: "选择本机 Agent CLI", properties: ["openFile"], filters: [{ name: "Agent CLI", extensions: ["exe", "cmd", "ps1", "js", "cjs", "mjs"] }] });
             return { ok: true, data: result.canceled ? null : result.filePaths[0] };

@@ -1,6 +1,7 @@
 import { pausedScheduleLabel, runVisuals } from "../shared/run-visuals.mjs";
 import { workflowResultFiles } from "./workflow-results.js";
 import { editExperimentDesign } from "./experiment-design.js";
+import { experimentExecutionId } from "../shared/experiment-execution.mjs";
 import { checkpointTitle, checkpointNext } from "../shared/checkpoints.mjs";
 import { createStateView } from "./state-view.js";
 import { WorkflowUndo } from "../shared/workflow-undo.mjs";
@@ -1596,7 +1597,15 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       body = `<div class="form-field"><label>从</label><select id="edge-source">${options(edge.source, true)}</select><select id="edge-source-side" aria-label="出线端口">${sideOptions(edge.sourceSide)}</select></div><div class="form-field"><label>到</label><select id="edge-target">${options(edge.target, false)}</select><select id="edge-target-side" aria-label="入线端口">${sideOptions(edge.targetSide)}</select></div><label class="checkbox-label"><input type="checkbox" id="edge-conditional" ${edge.condition ? "checked" : ""}>满足条件才走这条连线</label>${edge.condition ? `<div class="form-field"><label>判断字段</label><select id="edge-field">${stateOptions(edge.condition.field)}</select></div><div class="form-field"><label>比较方式</label><select id="edge-op">${Object.entries(OPERATORS).map(([id, name]) => `<option value="${id}" ${edge.condition.op === id ? "selected" : ""}>${name}</option>`).join("")}</select></div><div class="form-field"><label>比较值</label><input id="edge-value" value="${e(typeof edge.condition.value === "string" ? edge.condition.value : JSON.stringify(edge.condition.value))}" ${edge.condition.op === "truthy" ? "disabled" : ""}><div class="help">true / false 表示是或否，数字按数值比较。</div></div>` : '<p class="code-note">有其他条件连线时，这条表示“否则”；没有条件时直接执行下一步。</p>'}<button class="button danger" id="edge-action">删除连线</button><button class="button subtle" id="edge-reset-route">恢复自动走线</button>`;
       body = `<div class="form-field"><label for="edge-line-style">线条风格</label><select id="edge-line-style">${styleOptions}</select></div>${body}`;
     } else if (drawer.type === "source") { title = "LangGraph 代码"; body = '<p class="code-note">这份源码由流程生成，运行器直接编译执行。</p><div id="full-code-editor" class="python-editor full-code"></div>'; }
-    else if (drawer.type === "run") { title = "运行测试"; body = `<div class="form-field"><label>工作目录</label><div class="input-action"><input id="flow-run-cwd" value="${e(workflow.cwd || "")}" placeholder="选择工作目录"><button class="button" id="flow-run-folder">浏览</button><button type="button" class="button workspace-picker-button" data-workspace-input="flow-run-cwd">选工作区</button></div></div>${workflow.fields.filter(field => (field.input ?? (field.name === "input"))).map(field => `<div class="form-field"><label>${e(field.name)} <span class="small-note">${e(field.description || FIELD_TYPES[field.type])}</span></label><textarea data-run-field="${e(field.name)}" rows="4">${e(field.type === "string" ? field.default : JSON.stringify(field.default))}</textarea></div>`).join("")}<button class="button primary" id="start-flow-run">开始测试</button><p class="code-note">测试当前草稿，不改变启用状态。Agent 节点使用本机模型额度。</p>`; }
+    else if (drawer.type === "run") {
+      title = "运行测试";
+      const execution = workflow.id === experimentExecutionId;
+      const fields = workflow.fields.filter(field => field.input ?? field.name === "input").map(field => {
+        if (execution && field.name === "plan_file") return `<div class="form-field"><label for="flow-run-plan">实验方案文件</label><div class="input-action"><input id="flow-run-plan" data-run-field="plan_file" placeholder="选择 Markdown 文件"><button class="button" id="flow-run-plan-picker">浏览</button></div></div>`;
+        return `<div class="form-field"><label>${e(field.name)} <span class="small-note">${e(field.description || FIELD_TYPES[field.type])}</span></label><textarea data-run-field="${e(field.name)}" rows="4">${e(field.type === "string" ? field.default : JSON.stringify(field.default))}</textarea></div>`;
+      }).join("");
+      body = `<div class="form-field"><label>工作目录</label><div class="input-action"><input id="flow-run-cwd" value="${e(execution ? "" : workflow.cwd || "")}" placeholder="选择工作目录"><button class="button" id="flow-run-folder">浏览</button><button type="button" class="button workspace-picker-button" data-workspace-input="flow-run-cwd">选工作区</button></div></div>${fields}<button class="button primary" id="start-flow-run">开始测试</button><p class="code-note">${execution ? "先跑离线预实验。只有异常时调用 AI 复核。" : "测试当前草稿，不改变启用状态。Agent 节点使用本机模型额度。"}</p>`;
+    }
     else if (drawer.type === "run-detail") { title = "执行详情"; body = `<div id="flow-run-detail">${runDetailMarkup()}</div>`; }
     else { title = "流程设置"; body = `<div class="form-field"><label>流程说明</label><textarea id="workflow-description" rows="5" placeholder="调度 Agent 会根据这段说明选择流程">${e(workflow.description || "")}</textarea></div><div class="form-field"><label>默认工作目录</label><div class="input-action"><input id="workflow-cwd" value="${e(workflow.cwd || "")}"><button class="button" id="workflow-folder">浏览</button><button type="button" class="button workspace-picker-button" data-workspace-input="workflow-cwd">选工作区</button></div></div><div class="form-field"><label>最大执行步数</label><input id="workflow-limit" type="number" min="1" max="500" value="${workflow.recursionLimit}"><div class="help">限制循环次数，避免流程无限运行。</div></div>`; }
     panel.innerHTML = `<div class="drawer-resizer" role="separator" aria-label="调整侧栏宽度"></div><div class="drawer-heading"><strong>${e(title)}</strong><button class="icon-button" id="close-flow-drawer" aria-label="关闭设置">×</button></div><div class="drawer-body ${inspector ? "run-inspector-body" : ""}">${body}</div>`;
@@ -1812,6 +1821,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       bindModulePorts();
     } else if (drawer.type === "run") {
       $("#flow-run-folder").onclick = () => act(async () => { const folder = await call("pickFolder"); if (folder) $("#flow-run-cwd").value = folder; });
+      if ($("#flow-run-plan-picker")) $("#flow-run-plan-picker").onclick = () => act(async () => {
+        const file = await call("pickExperimentPlan");
+        const field = $("#flow-run-plan");
+        if (file && field) field.value = file;
+      });
       $("#start-flow-run").onclick = () => act(async () => {
         const requestedId = selectedId, epoch = monitorEpoch;
         const initialState = {}; for (const input of $("#flow-drawer").querySelectorAll("[data-run-field]")) { const field = workflow.fields.find(field => field.name === input.dataset.runField); initialState[field.name] = field.type === "string" ? input.value : JSON.parse(input.value); }

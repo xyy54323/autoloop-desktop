@@ -6,6 +6,8 @@ import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { experimentDesignId } from "../shared/experiment-design.mjs";
 import { upgradeExperimentDesign } from "./experiment-design.mjs";
+import { experimentExecutionWorkflow } from "./experiment-execution.mjs";
+import { experimentExecutionId } from "../shared/experiment-execution.mjs";
 
 const weatherCode = `import json
 import os
@@ -168,7 +170,13 @@ export function initialInstalledPlatform() {
   return initialPlatform({}, [
     { id: development.id, draft: development, enabled: false, errors: [] },
     { id: weather.id, draft: weather, enabled: true, errors: [], published: { ...weather, publishedAt: weather.createdAt } },
+    executionEntry(),
   ]);
+}
+
+function executionEntry() {
+  const workflow = experimentExecutionWorkflow();
+  return { id: workflow.id, draft: workflow, enabled: true, errors: [], published: { ...workflow, publishedAt: workflow.createdAt } };
 }
 
 function templateDigest({ createdAt, publishedAt, ...template }) {
@@ -201,6 +209,10 @@ export async function refreshInstalledBuiltIns(home) {
       design.updatedAt = new Date().toISOString();
       changed = true;
     }
+  }
+  if (Array.isArray(data.workflows) && !data.workflows.some(item => item.id === experimentExecutionId)) {
+    data.workflows.push(executionEntry());
+    changed = true;
   }
   if (!changed) return;
   const temporary = `${file}.${randomUUID()}.tmp`;

@@ -68,7 +68,7 @@ test("rejects an active scheduler, a failed copy and an unrelated target", async
   assert.equal(await readFile(path.join(install, "Data", "existing.txt"), "utf8"), "mine");
 });
 
-test("a clean install seeds only the development and weather workflows", async t => {
+test("a clean install seeds the development, weather and experiment execution workflows", async t => {
   const { install } = await fixture(t);
   const home = await prepareInstalledData(install, "", "", async () => {});
   assert.deepEqual((await readdir(home)).sort(), [dataMarker, "desk", "desktop-data"]);
@@ -76,13 +76,14 @@ test("a clean install seeds only the development and weather workflows", async t
   const platformFile = path.join(home, "desk", "platform.json");
   const initial = await readFile(platformFile, "utf8");
   const { workflows } = JSON.parse(initial);
-  assert.deepEqual(workflows.map(entry => entry.draft.name), ["基础开发", "天气查询"]);
-  const [development, weather] = workflows;
+  assert.deepEqual(workflows.map(entry => entry.draft.name), ["基础开发", "天气查询", "实验执行"]);
+  const [development, weather, execution] = workflows;
   assert.equal(development.enabled, false);
   assert.equal(weather.enabled, true);
   assert.equal(development.draft.cwd, "");
   assert.equal(weather.published.cwd, "");
   assert.deepEqual(validateWorkflow(weather.published), []);
+  assert.deepEqual(validateWorkflow(execution.published), []);
   assert.deepEqual(development.draft.nodes.map(node => node.name),
     ["Codex 处理", "审核判断", "批准执行方案", "人工审核", "审核分流", "完成"]);
   assert.deepEqual(development.draft.edges.filter(edge => edge.feedback).map(edge => [edge.source, edge.target]),

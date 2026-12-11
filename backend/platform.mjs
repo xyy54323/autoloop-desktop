@@ -23,6 +23,7 @@ import { backupConfiguration } from "./config-backups.mjs";
 import { readAgentTraces } from "./agent-traces.mjs";
 import { experimentDesignId, experimentPlanFile } from "../shared/experiment-design.mjs";
 import { experimentDesignWorkflow, prepareExperimentInputs, researchDesignInputs } from "./experiment-design.mjs";
+import { experimentExecutionFiles, experimentExecutionFolder, experimentExecutionId } from "../shared/experiment-execution.mjs";
 const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -492,8 +493,17 @@ export class Platform {
     const testing = input.test === true;
     if (!entry || (!testing && !isWorkflowEnabled(entry))) throw new Error("请先启用工作流");
     const workflow = testing ? resolveWorkflowModules(entry.draft, data.workflows) : entry.published;
-    const cwd = input.cwd || workflow.cwd;
+    const executing = input.id === experimentExecutionId;
+    const cwd = executing ? input.cwd : input.cwd || workflow.cwd;
     if (!path.isAbsolute(cwd || "") || !(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error("请选择工作目录");
+    let initialState = input.initialState || {};
+    if (executing) {
+      const name = typeof initialState.plan_file === "string" && initialState.plan_file.trim();
+      if (!name || !/\.(md|markdown)$/i.test(name)) throw new Error("请选择 Markdown 格式的实验方案文件。");
+      const plan = await realpath(path.resolve(cwd, name)).catch(() => null);
+      if (!plan || !(await stat(plan).catch(() => null))?.isFile()) throw new Error("实验方案文件不存在。");
+      initialState = { plan_file: plan, plan_sha256: digest(await readFile(plan)) };
+    }
     let testId;
     if (testing) {
       await this.checkWorkflow(workflow, data.agents);
@@ -505,7 +515,7 @@ export class Platform {
     const agent = Object.entries(rules.agents).find(([, agent]) => agent.worker)?.[0];
     const name = runName || `${testing ? "测试" : "工作流"} · ${workflow.name} · ${input.id.slice(0, 6)}`;
     const existing = testing ? rules.rules.find(rule => this.workflowOf(rule, rules.agents) === input.id && rules.agents[rule.to]?.command?.includes("--test-id")) : rules.rules.find(rule => rule.name === name);
-    await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
+    await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
     return this.desk.taskAction({ name, action: "run" });
   }
   async experimentDesignInputs({ id }) {
@@ -543,14 +553,17 @@ export class Platform {
   async resultFile({ id, name }) {
     const run = await this.runRecord(id);
     const experiment = run.workflowId === experimentDesignId;
-    const allowed = experiment ? [experimentPlanFile] : ["研究结论.md", "逐篇论文分析.md", "新颖性核查.md", "论文与译稿清单.md"];
+    const execution = run.workflowId === experimentExecutionId;
+    const folder = execution ? experimentExecutionFolder : experiment ? "实验设计" : "文献研究";
+    const allowed = execution ? experimentExecutionFiles :
+      experiment ? [experimentPlanFile] : ["研究结论.md", "逐篇论文分析.md", "新颖性核查.md", "论文与译稿清单.md"];
     if (run.status !== "done" || !allowed.includes(name) || !Array.isArray(run.state?.report_files) ||
         !run.state.report_files.includes(name) || !path.isAbsolute(run.cwd || ""))
       throw new Error("找不到这份运行结果文件。");
     const fallbackWorkspace = path.join(this.directory, "paper-analysis-workspace");
     const cwd = await realpath(run.cwd);
-    const base = !experiment && cwd === await realpath(fallbackWorkspace).catch(() => null) ? path.dirname(this.directory) : cwd;
-    const expected = path.join(await realpath(base), experiment ? "实验设计" : "文献研究", id, name);
+    const base = !execution && !experiment && cwd === await realpath(fallbackWorkspace).catch(() => null) ? path.dirname(this.directory) : cwd;
+    const expected = path.join(await realpath(base), folder, id, name);
     const file = await realpath(expected).catch(() => null);
     if (!file || file !== expected || !(await stat(file)).isFile())
       throw new Error("结果文件已移走或不可访问。");
