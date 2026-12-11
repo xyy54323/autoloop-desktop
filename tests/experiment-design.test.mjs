@@ -7,7 +7,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { experimentDesignWorkflow, prepareExperimentInputs, researchDesignInputs, upgradeExperimentDesign } from "../backend/experiment-design.mjs";
-import { experimentConditionCardText, experimentConditionQuestion, experimentDesignId, experimentPlanFile, formatExperimentConditionText } from "../shared/experiment-design.mjs";
+import { experimentConditionCardText, experimentConditionQuestion, experimentDesignId, experimentPlanFile, formatExperimentConditionText, legacyExperimentConditionQuestion } from "../shared/experiment-design.mjs";
 import { generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs";
 import { isDispatchableWorkflow } from "../shared/workflow-status.mjs";
 import { workflowResultFiles } from "../src/workflow-results.js";
@@ -103,6 +103,7 @@ test("existing condition cards group questions after the facts and user suppleme
   assert.match(questions, /- 实际使用哪个入口？\n- 能否访问？\n- 能预约哪块板卡？/u);
   assert.match(questions, /请在审核意见里补充实际启动方式、可用部署环境和资源。$/u);
   assert.equal(formatExperimentConditionText(text), text);
+  assert.equal(experimentConditionCardText({ ...card, title: legacyExperimentConditionQuestion }), text);
   assert.equal(experimentConditionCardText({ ...card, title: "审核实验方案" }), card.text);
   const limited = formatExperimentConditionText("事实".repeat(2500) + "\n\n" + card.text, 4000);
   assert.equal(limited.length, 4000);
@@ -141,6 +142,10 @@ test("installed experiment designs send feedback directly to the inventory agent
   await mkdir(desk);
   const old = beforeResourceFeedback(experimentDesignWorkflow("codex"));
   const review = old.nodes.find(node => node.id === "resource_review");
+  review.question = legacyExperimentConditionQuestion;
+  const draft = old.nodes.find(node => node.id === "draft");
+  draft.prompt = draft.prompt.replace(/^用用户确认[^\n]+/mu,
+    "用用户确认的实验条件约束方案。审核补充优先于 AI 盘点和初始输入。资源或文献证据不足时写明待确认项，禁止虚构结果。");
   review.x = 725;
   const inventory = old.nodes.find(node => node.id === "inventory");
   inventory.inputFields = ["research", "own_ideas", "experiment_conditions"];
@@ -159,13 +164,16 @@ test("installed experiment designs send feedback directly to the inventory agent
   for (const flow of [entry.draft, entry.published]) {
     const newReview = flow.nodes.find(node => node.id === "resource_review");
     assert.equal(newReview.x, 725);
+    assert.equal(newReview.question, experimentConditionQuestion);
     assert.deepEqual(newReview.options, ["确认条件", "退回补充", "取消实验设计"]);
     const feedback = flow.edges.find(edge => edge.source === "resource_review" && !edge.condition);
     assert.equal(feedback.target, "inventory");
     assert.equal(feedback.feedback, true);
     assert(!flow.nodes.some(node => ["record_review_note", "resource_supplement", "record_resource_supplement"].includes(node.id)));
     const upgradedInventory = flow.nodes.find(node => node.id === "inventory");
-    assert.match(upgradedInventory.prompt, /最下面的「## 待你确认」/u);
+    assert.match(upgradedInventory.prompt, /现有授权和已登记接口/u);
+    assert.match(upgradedInventory.prompt, /缺少决定就无法设计方案/u);
+    assert.match(flow.nodes.find(node => node.id === "draft").prompt, /执行前自行核对/u);
     assert.match(upgradedInventory.agentProcedure, /approval_comments/u);
     assert.deepEqual(upgradedInventory.inputFields, ["experiment_conditions", "resource_notes", "inventory"]);
   }
@@ -242,6 +250,7 @@ test("both condition paths support plan revision and only an approved plan is wr
     '        assert state["__interrupt__"][0].value["node"] == "resource_review"',
     '        assert calls == ["inventory", "inventory"]',
     '        assert "是否有测试机？" not in state["__interrupt__"][0].value["text"]',
+    '        assert "## 待你确认" not in state["__interrupt__"][0].value["text"]',
     '        state = graph.invoke(Command(resume={"chosen":"退回补充","text":"使用测试机"}), config)',
     '        assert state["__interrupt__"][0].value["node"] == "resource_review"',
     '        assert "使用测试机" in state["__interrupt__"][0].value["text"]',

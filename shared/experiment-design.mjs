@@ -2,7 +2,8 @@ import { approvalSession } from "./approval-card.mjs";
 
 export const experimentDesignId = "9667ead4-c459-4d4c-a71b-c2d0992bc7b8";
 export const experimentPlanFile = "实验方案.md";
-export const experimentConditionQuestion = "请核对并补充项目运行方式、部署位置和可用资源。";
+export const experimentConditionQuestion = "确认实验条件";
+export const legacyExperimentConditionQuestion = "请核对并补充项目运行方式、部署位置和可用资源。";
 export const experimentConditions = [
   ["run", "项目怎么运行", "启动方式、依赖服务、测试入口"],
   ["deployment", "项目部署在哪", "可用的主机、容器或测试环境"],
@@ -53,7 +54,8 @@ export function formatExperimentConditionText(text = "", limit = Infinity) {
 }
 
 export function experimentConditionCardText(card) {
-  return card.title === experimentConditionQuestion && approvalSession(card) && card.options?.includes("确认条件")
+  return [experimentConditionQuestion, legacyExperimentConditionQuestion].includes(card.title) &&
+    approvalSession(card) && card.options?.includes("确认条件")
     ? formatExperimentConditionText(card.text)
     : card.text;
 }
