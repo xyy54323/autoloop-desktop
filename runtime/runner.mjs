@@ -13,6 +13,7 @@ import { externalEvents } from "../shared/task-events.mjs";
 import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { experimentConditionApprovalText } from "../shared/experiment-design.mjs";
+import { upgradeExperimentDesign } from "../backend/experiment-design.mjs";
 import { workflowFollowup, workspaceIdentity } from "./task-followup.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { taskOf } from "../shared/task-identity.mjs";
@@ -226,7 +227,8 @@ export async function runFlow(options, hooks = {}) {
         answers.find(answer => !answer.about && answer.title === run.interrupt.title))
     ) : null;
     if (run.status === "waiting" && run.interrupt && !resume) return finish(run.finalText);
-    const workflow = withApprovalComments(run.workflow);
+    const canUpgradeResourceReview = resume && ["resource_review", "resource_supplement"].includes(run.interrupt.node);
+    const workflow = withApprovalComments(canUpgradeResourceReview ? upgradeExperimentDesign(run.workflow) : run.workflow);
     if (workflow !== run.workflow) {
       run.workflow = workflow;
       run.source = generateWorkflowCode(workflow);

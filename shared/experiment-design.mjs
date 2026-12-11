@@ -59,7 +59,15 @@ export function experimentConditionCardText(card) {
 }
 
 export function experimentConditionApprovalText(run, text, limit) {
-  if (run?.workflow?.id !== experimentDesignId || run.interrupt?.node !== "resource_review") return text;
+  if (run?.workflow?.id !== experimentDesignId) return text;
+  if (run.interrupt?.node === "resource_supplement") {
+    const notes = new Set(run.state?.resource_notes ?? []);
+    const current = run.state?.approval_comments?.resource_review?.trim();
+    if (current) notes.add(current);
+    const received = notes.size ? `## 已收到的补充\n\n${[...notes].join("\n\n")}\n\n` : "";
+    return `${received}有新的实验条件可以写在审核意见里，保存后交给盘点 Agent。`.slice(0, limit ?? Infinity);
+  }
+  if (run.interrupt?.node !== "resource_review") return text;
   const { research, own_ideas } = run.state ?? {};
   const hasSelection = research?.ideas?.length || own_ideas?.trim();
   // Older inventories sometimes mistook the selected list for candidates.

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { experimentDesignWorkflow, prepareExperimentInputs, researchDesignInputs } from "../backend/experiment-design.mjs";
+import { experimentDesignWorkflow, prepareExperimentInputs, researchDesignInputs, upgradeExperimentDesign } from "../backend/experiment-design.mjs";
 import { experimentConditionCardText, experimentConditionQuestion, experimentDesignId, experimentPlanFile, formatExperimentConditionText } from "../shared/experiment-design.mjs";
 import { generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs";
 import { isDispatchableWorkflow } from "../shared/workflow-status.mjs";
@@ -26,6 +26,17 @@ const run = {
     existing_contributions: { items: [{ title: "并行归档", closest: { title: "对照论文", page: 3, link: "论文/1/原文.pdf" } }] },
   },
 };
+
+function beforeInventoryRefresh(workflow) {
+  return {
+    ...workflow,
+    fields: workflow.fields.filter(field => field.name !== "resource_refresh"),
+    nodes: workflow.nodes.filter(node => node.id !== "record_review_note"),
+    edges: workflow.edges
+      .filter(edge => edge.source !== "record_review_note" && edge.id !== "supplement-refresh-inventory")
+      .map(edge => edge.id === "resource-review-supplement" ? { ...edge, target: "resource_supplement" } : edge),
+  };
+}
 
 test("experiment design carries selected ideas and their original references from the completed research run", async () => {
   const [idea] = researchDesignInputs(run);
@@ -108,6 +119,12 @@ test("legacy approval text keeps the experiment conditions and removes the repea
   assert.match(corrected, /测试环境配置。\n\n## 待你确认\n\n- 请补充实验对应的代码版本和测试环境。$/u);
   assert.match(workflowApprovalText({ ...selected, state: {} }, ""), /请确认选/u);
   assert.equal(workflowApprovalText({ ...selected, workflow: { id: "other" } }, ""), text);
+  const supplement = workflowApprovalText({
+    ...selected, interrupt: { node: "resource_supplement", text },
+    state: { approval_comments: { resource_review: "没有逻辑分析仪" } },
+  }, "");
+  assert.match(supplement, /已收到的补充\n\n没有逻辑分析仪/u);
+  assert.doesNotMatch(supplement, /项目怎么运行|请确认选/u);
 });
 
 test("installed experiment designs gain the return branch and inventory guidance while keeping existing node positions", async t => {
@@ -116,7 +133,7 @@ test("installed experiment designs gain the return branch and inventory guidance
   const desk = path.join(home, "desk");
   const platform = path.join(desk, "platform.json");
   await mkdir(desk);
-  const old = experimentDesignWorkflow("codex");
+  const old = beforeInventoryRefresh(experimentDesignWorkflow("codex"));
   old.fields = old.fields.filter(field => !["resource_notes", "resource_supplement_decision"].includes(field.name));
   old.nodes = old.nodes.filter(node => !["resource_supplement", "record_resource_supplement"].includes(node.id));
   old.edges = old.edges.filter(edge => !edge.id.startsWith("resource-supplement-") && edge.id !== "resource-review-supplement");
@@ -144,10 +161,10 @@ test("installed experiment designs gain the return branch and inventory guidance
     const newReview = flow.nodes.find(node => node.id === "resource_review");
     assert.equal(newReview.x, 725);
     assert.deepEqual(newReview.options, ["确认条件", "退回补充", "取消实验设计"]);
-    assert(flow.edges.find(edge => edge.source === "resource_review" && !edge.condition)?.target === "resource_supplement");
+    assert(flow.edges.find(edge => edge.source === "resource_review" && !edge.condition)?.target === "record_review_note");
     const upgradedInventory = flow.nodes.find(node => node.id === "inventory");
     assert.match(upgradedInventory.prompt, /最下面的「## 待你确认」/u);
-    assert.deepEqual(upgradedInventory.inputFields, ["experiment_conditions"]);
+    assert.deepEqual(upgradedInventory.inputFields, ["experiment_conditions", "resource_notes", "inventory"]);
   }
   assert(entry.published.publishedAt > "2026-12-11T00:00:00.000Z");
   await refreshInstalledBuiltIns(home);
@@ -160,13 +177,17 @@ test("both condition paths support plan revision and only an approved plan is wr
   const workflow = experimentDesignWorkflow("codex");
   assert.deepEqual(validateWorkflow(workflow, [{ id: "codex", enabled: true, callable: true }]), []);
   assert.equal(isDispatchableWorkflow({ id: experimentDesignId, published: workflow, enabled: true }), false);
+  const legacy = beforeInventoryRefresh(workflow);
+  const resumed = upgradeExperimentDesign(legacy);
   const fixture = path.join(folder, "request.json");
   await writeFile(fixture, JSON.stringify({ workflow, source: generateWorkflowCode(workflow), cwd: folder,
-    runDirectory: folder, approvalCommentsField: "approval_comments" }));
+    runDirectory: folder, approvalCommentsField: "approval_comments",
+    legacy, legacySource: generateWorkflowCode(legacy), resumed, resumedSource: generateWorkflowCode(resumed) }));
   const script = [
     "import json, sys",
     "from pathlib import Path",
     "from langgraph.checkpoint.memory import InMemorySaver",
+    "from langgraph.checkpoint.sqlite import SqliteSaver",
     "from langgraph.types import Command",
     "from workflow_runtime import WorkflowContext",
     "request = json.loads(Path(sys.argv[1]).read_text(encoding='utf8'))",
@@ -183,8 +204,13 @@ test("both condition paths support plan revision and only an approved plan is wr
     '            request_text, conditions = rendered.split("本节点输入资料（JSON）：\\n")',
     '            assert "每一项都已选定" in request_text',
     '            assert all(request_text.count(title) == 1 for title in ("并行归档", "脱敏评审", "故障恢复"))',
-    '            assert json.loads(conditions) == {"experiment_conditions": {"项目怎么运行": "运行脚本"}}',
-    '            return {field: "## 资源盘点\\n待确认测试机"}',
+    '            provided = json.loads(conditions)',
+    '            assert provided["experiment_conditions"] == {"项目怎么运行": "运行脚本"}',
+    '            assert provided["resource_notes"] == state["resource_notes"]',
+    '            assert provided["inventory"] == state["inventory"]',
+    '            if provided["resource_notes"]:',
+    '                return {field: "## 资源盘点\\n" + "\\n".join(provided["resource_notes"])}',
+    '            return {field: "## 资源盘点\\n## 待你确认\\n- 是否有测试机？"}',
     '        assert step == "draft"',
     '        if state["inventory_requested"]:',
     '            assert "使用测试机" in state["confirmed_conditions"]',
@@ -207,6 +233,10 @@ test("both condition paths support plan revision and only an approved plan is wr
     '            assert not target.exists() and calls == ["inventory"]',
     '            continue',
     '        state = graph.invoke(Command(resume={"chosen":"退回补充","text":"开机命令已确认"}), config)',
+    '        assert state["__interrupt__"][0].value["node"] == "resource_review"',
+    '        assert calls == ["inventory", "inventory"]',
+    '        assert "是否有测试机？" not in state["__interrupt__"][0].value["text"]',
+    '        state = graph.invoke(Command(resume={"chosen":"退回补充"}), config)',
     '        assert state["__interrupt__"][0].value["node"] == "resource_supplement"',
     '        state = graph.invoke(Command(resume={"chosen":"保存补充","text":"使用测试机"}), config)',
     '        assert state["__interrupt__"][0].value["node"] == "resource_review"',
@@ -215,7 +245,7 @@ test("both condition paths support plan revision and only an approved plan is wr
     '        assert state["__interrupt__"][0].value["node"] == "resource_supplement"',
     '        state = graph.invoke(Command(resume={"chosen":"返回确认"}), config)',
     '        assert state["resource_notes"] == ["开机命令已确认", "使用测试机"]',
-    '        assert calls == ["inventory"]',
+    '        assert calls == ["inventory", "inventory", "inventory"]',
     '        state = graph.invoke(Command(resume={"chosen":"确认条件"}), config)',
     '    assert state["__interrupt__"][0].value["node"] == "plan_review"',
     "    assert not target.exists()",
@@ -229,7 +259,27 @@ test("both condition paths support plan revision and only an approved plan is wr
     '    state = graph.invoke(Command(resume={"chosen":"通过"}), config)',
     '    assert "加入基准组" in target.read_text(encoding="utf8")',
     '    assert state["report_files"] == ["实验方案.md"]',
-    '    assert calls == (["inventory", "draft", "draft"] if scenario == "inventory" else ["draft", "draft"])',
+    '    assert calls == (["inventory", "inventory", "inventory", "draft", "draft"] if scenario == "inventory" else ["draft", "draft"])',
+    'database = str(Path(request["cwd"]) / "resume.sqlite")',
+    'older = {**request, "workflow": request["legacy"]}',
+    'updated = {**request, "workflow": request["resumed"]}',
+    'config = {"configurable": {"thread_id": "existing-supplement"}, "recursion_limit": 50}',
+    "initial.update(inventory_requested=True)",
+    "calls.clear()",
+    'with SqliteSaver.from_conn_string(database) as saver:',
+    '    exec(request["legacySource"], namespace)',
+    '    graph = namespace["build_graph"](OfflineContext(older), saver)',
+    "    graph.invoke(initial, config)",
+    '    state = graph.invoke(Command(resume={"chosen":"退回补充","text":"已提供的板卡条件"}), config)',
+    '    pending = state["__interrupt__"][0]',
+    '    assert pending.value["node"] == "resource_supplement"',
+    'with SqliteSaver.from_conn_string(database) as saver:',
+    '    exec(request["resumedSource"], namespace)',
+    '    graph = namespace["build_graph"](OfflineContext(updated), saver)',
+    '    state = graph.invoke(Command(resume={pending.id: {"chosen":"保存补充"}}), config)',
+    '    assert state["__interrupt__"][0].value["node"] == "resource_review"',
+    '    assert state["resource_notes"] == ["已提供的板卡条件"]',
+    '    assert calls == ["inventory", "inventory"]',
   ].join("\n");
   await exec(python, ["-X", "utf8", "-B", "-c", script, fixture], {
     env: { ...process.env, PYTHONPATH: path.resolve(import.meta.dirname, "../runtime") }, timeout: 30000,

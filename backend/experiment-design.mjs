@@ -93,7 +93,7 @@ const previousInventoryPrompt = lines(
   "research.ideas 已列出用户选中的所有创新点，own_ideas 是用户补充的创新点。围绕两者盘点资源，项目文件中的部署描述需核实当前可用性。",
   inventoryReadOnly,
 );
-const inventoryPrompt = lines(
+const selectedInventoryPrompt = lines(
   "本次已选定的研究输入如下。ideas 中的每一项都已选定。",
   "{{research}}",
   "本次同时纳入的手填创新点：{{own_ideas}}",
@@ -102,6 +102,13 @@ const inventoryPrompt = lines(
   "待确认事项仅限实际运行、部署和资源条件。请直接覆盖所有已选创新点。项目文件中的部署描述需核实当前可用性。",
   inventoryReadOnly,
 );
+const inventoryPrompt = lines(
+  selectedInventoryPrompt,
+  "再次盘点时，按 resource_notes 中用户的补充修订上一版 inventory。后补充的条件优先，明确不可用的设备和环境视为已回答，直接据此调整可行范围。",
+  "新版待确认只列仍会影响方案的未回答条件。能用已有资料解决或能在方案里标注假设的问题由你处理。条件足够时省略待确认小节。",
+  "本阶段的输出只包含项目条件和剩余问题，实验方案由下游设计节点负责。",
+);
+const inventoryInputs = ["experiment_conditions", "resource_notes", "inventory"];
 const designPrompt = lines(
   "为选定创新点设计可审核的实验方案，只返回 Markdown 正文。",
   "每条主张都给出对照依据、实验步骤、数据或样本、指标与通过条件、资源与复现记录、负面结果解释。先写最小预实验，再列正式实验。",
@@ -117,15 +124,28 @@ const presentInventory = lines(
   'notes = state.get("resource_notes", [])',
   'if notes:',
   '    inventory += "\\n\\n## 已补充的实验条件\\n" + "\\n\\n".join(notes)',
-  'return {"output": inventory + "\\n\\n请在审核意见里补充实际启动方式、可用部署环境和资源。"}',
+  'return {"output": inventory}',
 );
-const recordResources = lines(
+const supplementNotes = lines(
   'comments = state.get("approval_comments", {})',
   'notes = [comments.get("resource_review", "").strip()]',
   'if state["resource_supplement_decision"] == "保存补充":',
   '    notes.append(comments.get("resource_supplement", "").strip())',
   'previous = state["resource_notes"]',
+);
+const legacyRecordResources = lines(
+  supplementNotes,
   'return {"resource_notes": list(dict.fromkeys(note for note in notes if note and note not in previous))}',
+);
+const recordReviewNote = lines(
+  'note = state.get("approval_comments", {}).get("resource_review", "").strip()',
+  'new_notes = [note] if note and note not in state["resource_notes"] else []',
+  'return {"resource_notes": new_notes, "resource_refresh": bool(note)}',
+);
+const recordResources = lines(
+  supplementNotes,
+  'new_notes = list(dict.fromkeys(note for note in notes if note and note not in previous))',
+  'return {"resource_notes": new_notes, "resource_refresh": bool(new_notes)}',
 );
 const confirmConditions = lines(
   'known = "\\n".join("- " + key + "：" + (value or "待确认") for key, value in state["experiment_conditions"].items())',
@@ -199,7 +219,7 @@ function upgradeExperimentConditionReview(workflow) {
       question: "请在审核意见里补充项目运行方式、部署位置或可用资源，保存后回到确认。",
       options: ["保存补充", "返回确认"], outputField: "resource_supplement_decision",
     }, {
-      id: "record_resource_supplement", name: "保留补充信息", type: "python", x: 1400, y: 32, code: recordResources,
+      id: "record_resource_supplement", name: "保留补充信息", type: "python", x: 1400, y: 32, code: legacyRecordResources,
     }],
     edges: [...workflow.edges.map(edge => {
       if (edge === oldCancel) return {
@@ -216,15 +236,32 @@ function upgradeExperimentConditionReview(workflow) {
 
 export function upgradeExperimentDesign(workflow) {
   const updated = upgradeExperimentConditionReview(workflow);
-  if (updated?.id !== experimentDesignId) return updated;
+  if (updated?.id !== experimentDesignId || ![updated.nodes, updated.fields, updated.edges].every(Array.isArray)) return updated;
   const inventory = updated.nodes?.find(node => node.id === "inventory" && node.type === "agent" &&
-    [legacyInventoryPrompt, previousInventoryPrompt].includes(node.prompt));
-  if (!inventory) return updated;
+    [legacyInventoryPrompt, previousInventoryPrompt, selectedInventoryPrompt, inventoryPrompt].includes(node.prompt));
+  const reviewToSupplement = updated.edges.find(edge => edge.source === "resource_review" && edge.target === "resource_supplement" && !edge.condition);
+  const supplementToReview = updated.edges.find(edge => edge.source === "record_resource_supplement" && edge.target === "show_resources" && !edge.condition);
+  if (!inventory || !reviewToSupplement || !supplementToReview ||
+      updated.nodes.some(node => node.id === "record_review_note") || updated.fields.some(field => field.name === "resource_refresh")) return updated;
+  const refresh = { field: "resource_refresh", op: "truthy" };
   return {
     ...updated,
-    nodes: updated.nodes.map(node => node === inventory
-      ? { ...node, prompt: inventoryPrompt, inputFields: node.inputFields?.filter(field => !["research", "own_ideas"].includes(field)) }
-      : node),
+    fields: [...updated.fields, { name: "resource_refresh", type: "boolean", default: false, reducer: "replace", description: "是否把本轮补充交给盘点 Agent" }],
+    nodes: [...updated.nodes.map(node => {
+      if (node === inventory) return {
+        ...node, prompt: inventoryPrompt,
+        inputFields: [...new Set([...(node.inputFields || []).filter(field => !["research", "own_ideas"].includes(field)), ...inventoryInputs])],
+      };
+      if (node.id === "show_resources") return { ...node, code: presentInventory };
+      if (node.id === "record_resource_supplement") return { ...node, code: recordResources };
+      return node;
+    }), { id: "record_review_note", name: "读取审核意见", type: "python", x: 1120, y: 350, code: recordReviewNote }],
+    edges: [
+      ...updated.edges.map(edge => edge === reviewToSupplement ? { ...edge, target: "record_review_note" } : edge),
+      { id: "review-note-inventory", source: "record_review_note", target: "inventory", condition: refresh, feedback: true, label: "交给 Agent" },
+      { id: "review-note-supplement", source: "record_review_note", target: "resource_supplement", label: "待填写" },
+      { id: "supplement-refresh-inventory", source: "record_resource_supplement", target: "inventory", condition: refresh, feedback: true, label: "交给 Agent" },
+    ],
   };
 }
 
@@ -238,7 +275,7 @@ export function experimentDesignWorkflow(agentId) {
     ({ id, name, type: "agent", agentId, x, y, prompt, inputFields, outputField, workspaceAccess: "read", tools: [] });
   const approval = (id, name, x, y, question, options, outputField) =>
     ({ id, name, type: "approval", x, y, question, options, outputField });
-  return upgradeExperimentConditionReview(withApprovalComments({
+  return upgradeExperimentDesign(withApprovalComments({
     ...flow, id: experimentDesignId, name: "实验设计",
     description: "从已完成的文献研究进入，根据项目、创新点、参考论文和实验条件生成并审核实验方案。",
     fields: [...flow.fields,
@@ -262,7 +299,7 @@ export function experimentDesignWorkflow(agentId) {
         "return {}",
       )),
       agent("inventory", "盘点运行与部署资源", 400, 32, inventoryPrompt,
-        ["experiment_conditions"], "inventory"),
+        inventoryInputs, "inventory"),
       code("show_resources", "整理资源盘点", 650, 32, presentInventory),
       approval("resource_review", "确认实验条件", 900, 32, experimentConditionQuestion, ["确认条件", cancel], "resource_decision"),
       code("conditions", "汇总实验条件", 650, 184, confirmConditions),
