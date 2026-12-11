@@ -12,6 +12,7 @@ import { generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs"
 import { isDispatchableWorkflow } from "../shared/workflow-status.mjs";
 import { workflowResultFiles } from "../src/workflow-results.js";
 import { refreshInstalledBuiltIns } from "../backend/builtin-workflows.mjs";
+import { workflowApprovalText } from "../backend/workflow-approval.mjs";
 import { Platform } from "../backend/platform.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
@@ -91,6 +92,24 @@ test("existing condition cards group questions after the facts and user suppleme
   assert(limited.endsWith(questions));
 });
 
+test("legacy approval text keeps the experiment conditions and removes the repeated selection request", () => {
+  const text = [
+    "## 项目怎么运行", "- 有单元测试。", "",
+    "- **待用户确认。** 输入未标明选中的创新点，以下按三个候选点列资源。请确认选 **0**、**1** 或 **2**，以及实验对应的代码版本和测试环境。",
+    "", "## 项目部署在哪", "- 文档有测试环境配置。",
+  ].join("\n");
+  const selected = {
+    workflow: { id: experimentDesignId },
+    interrupt: { node: "resource_review", text, textComplete: true },
+    state: { research: { ideas: [{ title: "并行归档" }, { title: "脱敏评审" }] } },
+  };
+  const corrected = workflowApprovalText(selected, "");
+  assert.doesNotMatch(corrected, /输入未标明|请确认选/u);
+  assert.match(corrected, /测试环境配置。\n\n## 待你确认\n\n- 请补充实验对应的代码版本和测试环境。$/u);
+  assert.match(workflowApprovalText({ ...selected, state: {} }, ""), /请确认选/u);
+  assert.equal(workflowApprovalText({ ...selected, workflow: { id: "other" } }, ""), text);
+});
+
 test("installed experiment designs gain the return branch and inventory guidance while keeping existing node positions", async t => {
   const home = await mkdtemp(path.join(tmpdir(), "experiment-design-upgrade-"));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -105,6 +124,7 @@ test("installed experiment designs gain the return branch and inventory guidance
   review.options = ["确认条件", "取消"];
   review.x = 725;
   const inventory = old.nodes.find(node => node.id === "inventory");
+  inventory.inputFields = ["research", "own_ideas", "experiment_conditions"];
   inventory.prompt = [
     "仅读取当前工作区，围绕所选创新点检查项目说明、启动与部署配置、测试入口和已有数据。",
     "输出 Markdown 的三个小节：项目怎么运行、项目部署在哪、有哪些资源可用。",
@@ -125,7 +145,9 @@ test("installed experiment designs gain the return branch and inventory guidance
     assert.equal(newReview.x, 725);
     assert.deepEqual(newReview.options, ["确认条件", "退回补充", "取消实验设计"]);
     assert(flow.edges.find(edge => edge.source === "resource_review" && !edge.condition)?.target === "resource_supplement");
-    assert.match(flow.nodes.find(node => node.id === "inventory").prompt, /最下面的「## 待你确认」/u);
+    const upgradedInventory = flow.nodes.find(node => node.id === "inventory");
+    assert.match(upgradedInventory.prompt, /最下面的「## 待你确认」/u);
+    assert.deepEqual(upgradedInventory.inputFields, ["experiment_conditions"]);
   }
   assert(entry.published.publishedAt > "2026-12-11T00:00:00.000Z");
   await refreshInstalledBuiltIns(home);
@@ -157,6 +179,11 @@ test("both condition paths support plan revision and only an approved plan is wr
     "        calls.append(step)",
     '        assert self.nodes[step]["workspaceAccess"] == "read"',
     '        if step == "inventory":',
+    '            rendered = self.agent_prompt(self.nodes[step], prompt, state, inputs)',
+    '            request_text, conditions = rendered.split("本节点输入资料（JSON）：\\n")',
+    '            assert "每一项都已选定" in request_text',
+    '            assert all(request_text.count(title) == 1 for title in ("并行归档", "脱敏评审", "故障恢复"))',
+    '            assert json.loads(conditions) == {"experiment_conditions": {"项目怎么运行": "运行脚本"}}',
     '            return {field: "## 资源盘点\\n待确认测试机"}',
     '        assert step == "draft"',
     '        if state["inventory_requested"]:',
@@ -168,7 +195,7 @@ test("both condition paths support plan revision and only an approved plan is wr
     '    request["session"] = scenario',
     "    calls.clear()",
     '    initial = {field["name"]:field["default"] for field in request["workflow"]["fields"]}',
-    '    initial.update(research={"id":"original-study","ideas":["并行归档"]}, experiment_conditions={"项目怎么运行":"运行脚本"}, inventory_requested=scenario in ("inventory", "resource_cancel"))',
+    '    initial.update(research={"id":"original-study","ideas":[{"title":"并行归档"},{"title":"脱敏评审"}]}, own_ideas="故障恢复", experiment_conditions={"项目怎么运行":"运行脚本"}, inventory_requested=scenario in ("inventory", "resource_cancel"))',
     '    graph = namespace["build_graph"](OfflineContext(request), InMemorySaver())',
     '    config = {"configurable": {"thread_id": scenario}, "recursion_limit": 50}',
     "    state = graph.invoke(initial, config)",

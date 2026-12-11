@@ -16,6 +16,7 @@ const pendingHeading = "## 待你确认";
 const pendingLabel = /^(?:待(?:你|用户)?确认|需要(?:你|用户)?确认)(?:事项|项)?[：:。]?$/u;
 const pendingMarker = /\*\*待(?:用户|你)确认[。:：]?\*\*|^待(?:用户|你)确认[。:：]/u;
 const reviewHint = "请在审核意见里补充实际启动方式、可用部署环境和资源。";
+const legacySelectionRequest = /输入未标明选中的创新点，以下按[^。\n]+。请确认选[^。\n]+，以及(实验对应的[^。\n]+。)/u;
 
 export function formatExperimentConditionText(text = "", limit = Infinity) {
   const facts = [];
@@ -55,4 +56,13 @@ export function experimentConditionCardText(card) {
   return card.title === experimentConditionQuestion && approvalSession(card) && card.options?.includes("确认条件")
     ? formatExperimentConditionText(card.text)
     : card.text;
+}
+
+export function experimentConditionApprovalText(run, text, limit) {
+  if (run?.workflow?.id !== experimentDesignId || run.interrupt?.node !== "resource_review") return text;
+  const { research, own_ideas } = run.state ?? {};
+  const hasSelection = research?.ideas?.length || own_ideas?.trim();
+  // Older inventories sometimes mistook the selected list for candidates.
+  const conditions = hasSelection ? text?.replace(legacySelectionRequest, "请补充$1") : text;
+  return formatExperimentConditionText(conditions, limit);
 }

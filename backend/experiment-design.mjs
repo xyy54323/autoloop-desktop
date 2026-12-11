@@ -83,11 +83,23 @@ const legacyInventoryPrompt = lines(
   "每节注明文件依据和待用户确认的信息。项目文件描述的部署方式不等于现在可访问的环境。",
   inventoryReadOnly,
 );
-const inventoryPrompt = lines(
-  inventoryScope,
+const inventoryLayout = lines(
   "输出 Markdown。先按「项目怎么运行」「项目部署在哪」「有哪些资源可用」三节列出已知条件、文件依据和已知限制。",
   "所有需要用户回答的问题只放在最下面的「## 待你确认」一节，每个问题单独列为一条。",
+);
+const previousInventoryPrompt = lines(
+  inventoryScope,
+  inventoryLayout,
   "research.ideas 已列出用户选中的所有创新点，own_ideas 是用户补充的创新点。围绕两者盘点资源，项目文件中的部署描述需核实当前可用性。",
+  inventoryReadOnly,
+);
+const inventoryPrompt = lines(
+  "本次已选定的研究输入如下。ideas 中的每一项都已选定。",
+  "{{research}}",
+  "本次同时纳入的手填创新点：{{own_ideas}}",
+  inventoryScope,
+  inventoryLayout,
+  "待确认事项仅限实际运行、部署和资源条件。请直接覆盖所有已选创新点。项目文件中的部署描述需核实当前可用性。",
   inventoryReadOnly,
 );
 const designPrompt = lines(
@@ -205,10 +217,15 @@ function upgradeExperimentConditionReview(workflow) {
 export function upgradeExperimentDesign(workflow) {
   const updated = upgradeExperimentConditionReview(workflow);
   if (updated?.id !== experimentDesignId) return updated;
-  const inventory = updated.nodes?.find(node =>
-    node.id === "inventory" && node.type === "agent" && node.prompt === legacyInventoryPrompt);
+  const inventory = updated.nodes?.find(node => node.id === "inventory" && node.type === "agent" &&
+    [legacyInventoryPrompt, previousInventoryPrompt].includes(node.prompt));
   if (!inventory) return updated;
-  return { ...updated, nodes: updated.nodes.map(node => node === inventory ? { ...node, prompt: inventoryPrompt } : node) };
+  return {
+    ...updated,
+    nodes: updated.nodes.map(node => node === inventory
+      ? { ...node, prompt: inventoryPrompt, inputFields: node.inputFields?.filter(field => !["research", "own_ideas"].includes(field)) }
+      : node),
+  };
 }
 
 export function experimentDesignWorkflow(agentId) {
@@ -245,7 +262,7 @@ export function experimentDesignWorkflow(agentId) {
         "return {}",
       )),
       agent("inventory", "盘点运行与部署资源", 400, 32, inventoryPrompt,
-        ["research", "own_ideas", "experiment_conditions"], "inventory"),
+        ["experiment_conditions"], "inventory"),
       code("show_resources", "整理资源盘点", 650, 32, presentInventory),
       approval("resource_review", "确认实验条件", 900, 32, experimentConditionQuestion, ["确认条件", cancel], "resource_decision"),
       code("conditions", "汇总实验条件", 650, 184, confirmConditions),

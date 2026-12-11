@@ -1,5 +1,6 @@
 import { approvalSession } from "../shared/approval-card.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
+import { experimentConditionApprovalText } from "../shared/experiment-design.mjs";
 
 export async function pendingWorkflowApproval(platform, card) {
   const session = approvalSession(card);
@@ -15,7 +16,7 @@ export function workflowApprovalText(run, fallback) {
   const text = run?.interrupt?.text;
   const output = run?.state?.output;
   // Older saved approvals only kept the preview in the interrupt.
-  if (!run?.interrupt?.textComplete && typeof text === "string" && text.length >= 4000 &&
-      typeof output === "string" && output.startsWith(text)) return output;
-  return text || fallback;
+  const complete = !run?.interrupt?.textComplete && typeof text === "string" && text.length >= 4000 &&
+    typeof output === "string" && output.startsWith(text);
+  return experimentConditionApprovalText(run, complete ? output : text || fallback);
 }
