@@ -5,7 +5,7 @@ import { readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { experimentDesignId } from "../shared/experiment-design.mjs";
-import { upgradeExperimentConditionReview } from "./experiment-design.mjs";
+import { upgradeExperimentDesign } from "./experiment-design.mjs";
 
 const weatherCode = `import json
 import os
@@ -191,8 +191,8 @@ export async function refreshInstalledBuiltIns(home) {
   }
   const design = data.workflows?.find(item => item.id === experimentDesignId);
   if (design) {
-    const draft = upgradeExperimentConditionReview(design.draft);
-    const published = upgradeExperimentConditionReview(design.published);
+    const draft = upgradeExperimentDesign(design.draft);
+    const published = upgradeExperimentDesign(design.published);
     if (draft !== design.draft || published !== design.published) {
       design.draft = draft;
       if (published !== design.published) design.published = {

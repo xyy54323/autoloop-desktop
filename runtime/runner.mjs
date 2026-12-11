@@ -12,6 +12,7 @@ import { usesWorkflowSharedContext } from "../shared/workflow-modules.mjs";
 import { externalEvents } from "../shared/task-events.mjs";
 import { feishuDispatchPrefix, feishuSource, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
+import { experimentDesignId, formatExperimentConditionText } from "../shared/experiment-design.mjs";
 import { workflowFollowup, workspaceIdentity } from "./task-followup.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { taskOf } from "../shared/task-identity.mjs";
@@ -301,8 +302,11 @@ export async function runFlow(options, hooks = {}) {
       }
       run.status = "waiting"; run.interrupt = finalEvent.interrupt; run.summary = "等待人工确认"; await save();
       const question = run.interrupt;
+      const text = run.workflow.id === experimentDesignId && question.node === "resource_review"
+        ? formatExperimentConditionText(question.text, 4000)
+        : question.text?.slice(0, 4000);
       return finish(receipt(run.summary, {
-        title: question.title, text: question.text?.slice(0, 4000) || "请选择此步骤的处理方式。", options: question.options,
+        title: question.title, text: text || "请选择此步骤的处理方式。", options: question.options,
         ...workflowApprovalIdentity(session, question.id),
       }));
     }
