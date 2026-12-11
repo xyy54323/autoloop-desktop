@@ -4,6 +4,7 @@ import { createWorkflow, withApprovalComments } from "../shared/workflows.mjs";
 import { experimentConditions, experimentDesignId, experimentPlanFile, isResearchResult } from "../shared/experiment-design.mjs";
 
 const cancel = "取消";
+const cancelExperiment = "取消实验设计";
 const extensions = new Set([".pdf", ".docx", ".md", ".txt"]);
 const short = (value, limit = 240) => typeof value === "string" ? value.trim().slice(0, limit) : "";
 
@@ -92,7 +93,18 @@ const presentInventory = lines(
   'inventory = state["inventory"].strip()',
   'if not inventory:',
   '    raise ValueError("Agent 未提供实验资源盘点，请重试。")',
+  'notes = state.get("resource_notes", [])',
+  'if notes:',
+  '    inventory += "\\n\\n## 已补充的实验条件\\n" + "\\n\\n".join(notes)',
   'return {"output": inventory + "\\n\\n请在审核意见里补充实际启动方式、可用部署环境和资源。"}',
+);
+const recordResources = lines(
+  'comments = state.get("approval_comments", {})',
+  'notes = [comments.get("resource_review", "").strip()]',
+  'if state["resource_supplement_decision"] == "保存补充":',
+  '    notes.append(comments.get("resource_supplement", "").strip())',
+  'previous = state["resource_notes"]',
+  'return {"resource_notes": list(dict.fromkeys(note for note in notes if note and note not in previous))}',
 );
 const confirmConditions = lines(
   'known = "\\n".join("- " + key + "：" + (value or "待确认") for key, value in state["experiment_conditions"].items())',
@@ -100,6 +112,9 @@ const confirmConditions = lines(
   'inventory = state.get("inventory", "").strip()',
   'if inventory:',
   '    parts.append("## AI 盘点\\n" + inventory)',
+  'notes = state.get("resource_notes", [])',
+  'if notes:',
+  '    parts.append("## 用户此前补充\\n" + "\\n\\n".join(notes))',
   'comment = state.get("approval_comments", {}).get("resource_review", "").strip()',
   'if comment:',
   '    parts.append("## 用户确认和补充（优先采用）\\n" + comment)',
@@ -137,6 +152,47 @@ const savePlan = lines(
   'return {"report_files": [target.name], "output": "实验方案已审核并保存。请在任务执行详情打开实验方案。"}',
 );
 
+export function upgradeExperimentConditionReview(workflow) {
+  if (workflow?.id !== experimentDesignId ||
+      ![workflow.nodes, workflow.edges, workflow.fields].every(Array.isArray)) return workflow;
+  const review = workflow.nodes.find(node => node.id === "resource_review");
+  const reviewEdges = workflow.edges.filter(edge => edge.source === "resource_review");
+  const oldCancel = reviewEdges.find(edge => edge.target === "cancel" && !edge.condition);
+  if (review?.type !== "approval" || review.options?.join("|") !== "确认条件|取消" ||
+      reviewEdges.length !== 2 || !oldCancel ||
+      workflow.nodes.some(node => ["resource_supplement", "record_resource_supplement"].includes(node.id)) ||
+      workflow.fields.some(field => ["resource_notes", "resource_supplement_decision"].includes(field.name))) return workflow;
+  return {
+    ...workflow,
+    fields: [...workflow.fields,
+      { name: "resource_notes", type: "list", default: [], reducer: "append", description: "用户补充的实验条件" },
+      { name: "resource_supplement_decision", type: "string", default: "", reducer: "replace", description: "补充实验条件的决定" },
+    ],
+    nodes: [...workflow.nodes.map(node => {
+      if (node === review) return { ...node, options: ["确认条件", "退回补充", cancelExperiment] };
+      if (node.id === "show_resources") return { ...node, code: presentInventory };
+      if (node.id === "conditions") return { ...node, code: confirmConditions };
+      return node;
+    }), {
+      id: "resource_supplement", name: "补充实验条件", type: "approval", x: 1150, y: 32,
+      question: "请在审核意见里补充项目运行方式、部署位置或可用资源，保存后回到确认。",
+      options: ["保存补充", "返回确认"], outputField: "resource_supplement_decision",
+    }, {
+      id: "record_resource_supplement", name: "保留补充信息", type: "python", x: 1400, y: 32, code: recordResources,
+    }],
+    edges: [...workflow.edges.map(edge => {
+      if (edge === oldCancel) return {
+        ...edge, label: cancelExperiment, condition: { field: "resource_decision", op: "eq", value: cancelExperiment },
+      };
+      if (edge.source === review.id && edge.target === "conditions" && !edge.label) return { ...edge, label: "确认条件" };
+      return edge;
+    }),
+    { id: "resource-review-supplement", source: "resource_review", target: "resource_supplement", label: "退回补充" },
+    { id: "resource-supplement-record", source: "resource_supplement", target: "record_resource_supplement" },
+    { id: "resource-supplement-return", source: "record_resource_supplement", target: "show_resources", feedback: true, label: "返回确认" }],
+  };
+}
+
 export function experimentDesignWorkflow(agentId) {
   const flow = createWorkflow(agentId);
   const field = (name, type, value, description) => ({ name, type, default: value, reducer: "replace", description });
@@ -147,7 +203,7 @@ export function experimentDesignWorkflow(agentId) {
     ({ id, name, type: "agent", agentId, x, y, prompt, inputFields, outputField, workspaceAccess: "read", tools: [] });
   const approval = (id, name, x, y, question, options, outputField) =>
     ({ id, name, type: "approval", x, y, question, options, outputField });
-  return withApprovalComments({
+  return upgradeExperimentConditionReview(withApprovalComments({
     ...flow, id: experimentDesignId, name: "实验设计",
     description: "从已完成的文献研究进入，根据项目、创新点、参考论文和实验条件生成并审核实验方案。",
     fields: [...flow.fields,
@@ -194,5 +250,5 @@ export function experimentDesignWorkflow(agentId) {
       edge("plan_review", "save", { condition: eq("plan_decision", "通过"), label: "通过" }),
       edge("plan_review", "cancel"), edge("save", "__end__"), edge("cancel", "__end__"),
     ],
-  });
+  }));
 }

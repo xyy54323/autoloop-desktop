@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -11,6 +11,7 @@ import { experimentDesignId, experimentPlanFile } from "../shared/experiment-des
 import { generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs";
 import { isDispatchableWorkflow } from "../shared/workflow-status.mjs";
 import { workflowResultFiles } from "../src/workflow-results.js";
+import { refreshInstalledBuiltIns } from "../backend/builtin-workflows.mjs";
 
 const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
 const exec = promisify(execFile);
@@ -36,6 +37,39 @@ test("experiment design carries selected ideas and their original references fro
   assert.equal(own.inventory_requested, true);
   assert.match(workflowResultFiles(run, String), /data-experiment-design/);
   assert.doesNotMatch(workflowResultFiles({ status: "done", state: { report_files: [experimentPlanFile] } }, String), /data-experiment-design/);
+});
+
+test("installed experiment designs gain the return branch without moving existing nodes", async t => {
+  const home = await mkdtemp(path.join(tmpdir(), "experiment-design-upgrade-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const desk = path.join(home, "desk");
+  const platform = path.join(desk, "platform.json");
+  await mkdir(desk);
+  const old = experimentDesignWorkflow("codex");
+  old.fields = old.fields.filter(field => !["resource_notes", "resource_supplement_decision"].includes(field.name));
+  old.nodes = old.nodes.filter(node => !["resource_supplement", "record_resource_supplement"].includes(node.id));
+  old.edges = old.edges.filter(edge => !edge.id.startsWith("resource-supplement-") && edge.id !== "resource-review-supplement");
+  const review = old.nodes.find(node => node.id === "resource_review");
+  review.options = ["确认条件", "取消"];
+  review.x = 725;
+  const exit = old.edges.find(edge => edge.id === "resource_review-cancel");
+  delete exit.condition;
+  delete exit.label;
+  await writeFile(platform, JSON.stringify({ workflows: [{
+    id: experimentDesignId, draft: old, published: { ...old, publishedAt: "2026-12-11T00:00:00.000Z" },
+  }] }));
+  await refreshInstalledBuiltIns(home);
+  const saved = await readFile(platform, "utf8");
+  const [entry] = JSON.parse(saved).workflows;
+  for (const flow of [entry.draft, entry.published]) {
+    const newReview = flow.nodes.find(node => node.id === "resource_review");
+    assert.equal(newReview.x, 725);
+    assert.deepEqual(newReview.options, ["确认条件", "退回补充", "取消实验设计"]);
+    assert(flow.edges.find(edge => edge.source === "resource_review" && !edge.condition)?.target === "resource_supplement");
+  }
+  assert(entry.published.publishedAt > "2026-12-11T00:00:00.000Z");
+  await refreshInstalledBuiltIns(home);
+  assert.equal(await readFile(platform, "utf8"), saved);
 });
 
 test("both condition paths support plan revision and only an approved plan is written", { skip: !existsSync(python) }, async t => {
@@ -67,20 +101,35 @@ test("both condition paths support plan revision and only an approved plan is wr
     '        assert step == "draft"',
     '        if state["inventory_requested"]:',
     '            assert "使用测试机" in state["confirmed_conditions"]',
+    '            assert "开机命令已确认" in state["confirmed_conditions"]',
     '        revision = state.get("approval_comments", {}).get("plan_review", "")',
     '        return {field: "# 对照实验\\n" + (revision or "草稿")}',
-    "for scenario in ('manual', 'inventory', 'cancel'):",
+    "for scenario in ('manual', 'inventory', 'cancel', 'resource_cancel'):",
     '    request["session"] = scenario',
     "    calls.clear()",
     '    initial = {field["name"]:field["default"] for field in request["workflow"]["fields"]}',
-    '    initial.update(research={"id":"original-study","ideas":["并行归档"]}, experiment_conditions={"项目怎么运行":"运行脚本"}, inventory_requested=scenario=="inventory")',
+    '    initial.update(research={"id":"original-study","ideas":["并行归档"]}, experiment_conditions={"项目怎么运行":"运行脚本"}, inventory_requested=scenario in ("inventory", "resource_cancel"))',
     '    graph = namespace["build_graph"](OfflineContext(request), InMemorySaver())',
     '    config = {"configurable": {"thread_id": scenario}, "recursion_limit": 50}',
     "    state = graph.invoke(initial, config)",
     '    target = Path(request["cwd"]) / "实验设计" / scenario / "实验方案.md"',
-    '    if scenario == "inventory":',
+    '    if scenario in ("inventory", "resource_cancel"):',
     '        assert state["__interrupt__"][0].value["node"] == "resource_review"',
-    '        state = graph.invoke(Command(resume={"chosen":"确认条件","text":"使用测试机"}), config)',
+    '        if scenario == "resource_cancel":',
+    '            graph.invoke(Command(resume={"chosen":"取消实验设计"}), config)',
+    '            assert not target.exists() and calls == ["inventory"]',
+    '            continue',
+    '        state = graph.invoke(Command(resume={"chosen":"退回补充","text":"开机命令已确认"}), config)',
+    '        assert state["__interrupt__"][0].value["node"] == "resource_supplement"',
+    '        state = graph.invoke(Command(resume={"chosen":"保存补充","text":"使用测试机"}), config)',
+    '        assert state["__interrupt__"][0].value["node"] == "resource_review"',
+    '        assert "使用测试机" in state["__interrupt__"][0].value["text"]',
+    '        state = graph.invoke(Command(resume={"chosen":"退回补充"}), config)',
+    '        assert state["__interrupt__"][0].value["node"] == "resource_supplement"',
+    '        state = graph.invoke(Command(resume={"chosen":"返回确认"}), config)',
+    '        assert state["resource_notes"] == ["开机命令已确认", "使用测试机"]',
+    '        assert calls == ["inventory"]',
+    '        state = graph.invoke(Command(resume={"chosen":"确认条件"}), config)',
     '    assert state["__interrupt__"][0].value["node"] == "plan_review"',
     "    assert not target.exists()",
     '    if scenario == "cancel":',

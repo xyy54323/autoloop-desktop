@@ -4,6 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
+import { experimentDesignId } from "../shared/experiment-design.mjs";
+import { upgradeExperimentConditionReview } from "./experiment-design.mjs";
 
 const weatherCode = `import json
 import os
@@ -179,11 +181,28 @@ export async function refreshInstalledBuiltIns(home) {
   if (!raw) return;
   const data = JSON.parse(raw);
   const entry = data.workflows?.find(item => item.id === developmentId);
-  if (!entry?.draft || templateDigest(entry.draft) !== simplifiedDevelopmentDigest ||
-      (entry.published && templateDigest(entry.published) !== simplifiedDevelopmentDigest)) return;
-  const template = { ...developmentWorkflow(), createdAt: entry.draft.createdAt };
-  entry.draft = template;
-  if (entry.published) entry.published = { ...template, publishedAt: new Date().toISOString() };
+  let changed = false;
+  if (entry?.draft && templateDigest(entry.draft) === simplifiedDevelopmentDigest &&
+      (!entry.published || templateDigest(entry.published) === simplifiedDevelopmentDigest)) {
+    const template = { ...developmentWorkflow(), createdAt: entry.draft.createdAt };
+    entry.draft = template;
+    if (entry.published) entry.published = { ...template, publishedAt: new Date().toISOString() };
+    changed = true;
+  }
+  const design = data.workflows?.find(item => item.id === experimentDesignId);
+  if (design) {
+    const draft = upgradeExperimentConditionReview(design.draft);
+    const published = upgradeExperimentConditionReview(design.published);
+    if (draft !== design.draft || published !== design.published) {
+      design.draft = draft;
+      if (published !== design.published) design.published = {
+        ...published, publishedAt: new Date(Math.max(Date.now(), (Date.parse(design.published.publishedAt) || 0) + 1)).toISOString(),
+      };
+      design.updatedAt = new Date().toISOString();
+      changed = true;
+    }
+  }
+  if (!changed) return;
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, JSON.stringify(data, null, 2) + "\n", { flag: "wx", mode: 0o600 });
