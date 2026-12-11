@@ -258,6 +258,7 @@ else {
             "stop",
             "runDetails",
             "historyCleanupPreview", "deleteHistory", "clearHistory",
+            "experimentDesignInputs", "startExperimentDesign",
             "getPlatform", "agentModels", "scanAgents", "reorderAgents", "saveExternal", "saveRouter", "saveWorkflow", "renameWorkflow", "organizeWorkflows", "setWorkflowEnabled", "deleteWorkflow", "workflowDeletionPreview", "workflowCode", "runWorkflow", "workflowRun", "workflowCheckpoints", "runtimeStatus",
           ];
           if (method === "pickFolder") {
@@ -269,6 +270,13 @@ else {
               ok: true,
               data: result.canceled ? null : result.filePaths[0],
             };
+          }
+          if (method === "pickExperimentReferences") {
+            const selection = await dialog.showOpenDialog(window, {
+              title: "补充参考论文", properties: ["openFile", "multiSelections"],
+              filters: [{ name: "论文文件", extensions: ["pdf", "docx", "md", "txt"] }],
+            });
+            return { ok: true, data: selection.canceled ? [] : selection.filePaths };
           }
           if (method === "pickAgent") {
             const result = await dialog.showOpenDialog(window, { title: "选择本机 Agent CLI", properties: ["openFile"], filters: [{ name: "Agent CLI", extensions: ["exe", "cmd", "ps1", "js", "cjs", "mjs"] }] });

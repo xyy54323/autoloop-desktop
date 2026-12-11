@@ -1,4 +1,4 @@
-import { isWorkflowEnabled, unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
+import { isDispatchableWorkflow, isWorkflowEnabled, unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { readFile, writeFile, appendFile, mkdir, unlink, cp, stat } from "node:fs/promises";
@@ -63,7 +63,9 @@ export async function runFlow(options, hooks = {}) {
         test = JSON.parse(await readFile(path.join(options.home, "desk/tests", `${testId}.json`), "utf8"));
         if (test.id !== testId || test.workflow.id !== options.workflow) throw new Error("测试快照与工作流不一致");
       }
-      run = { id: session, createdAt: new Date().toISOString(), status: "routing", workflowId: options.workflow || "auto", catalog: test ? [test.workflow] : settings.workflows.filter(isWorkflowEnabled).map(entry => entry.published), agents: test?.agents || settings.agents, router: test?.router || settings.router, testId: testId || null, input: options.input ?? options.prompt ?? "", initialState: options.initialState || {}, cwd: options.cwd, autoloopRun: Number(process.env.AGENT_AUTOLOOP_RUN) || null };
+      const workflowId = options.workflow || "auto";
+      const eligible = workflowId === "auto" ? isDispatchableWorkflow : isWorkflowEnabled;
+      run = { id: session, createdAt: new Date().toISOString(), status: "routing", workflowId, catalog: test ? [test.workflow] : settings.workflows.filter(eligible).map(entry => entry.published), agents: test?.agents || settings.agents, router: test?.router || settings.router, testId: testId || null, input: options.input ?? options.prompt ?? "", initialState: options.initialState || {}, cwd: options.cwd, autoloopRun: Number(process.env.AGENT_AUTOLOOP_RUN) || null };
       const events = externalEvents(context.events);
       run.originAutoloopRun = run.autoloopRun;
       const followup = await workflowFollowup(options.home, run.cwd, events);

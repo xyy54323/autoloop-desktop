@@ -3,6 +3,7 @@ const allowed = new Set([
   "undoText", "backgroundSettings",
   "snapshot", "editStatus", "saveTool",
   "workflowPackages", "applyWorkflowPackage", "bindWorkflowPackagePaths", "openWorkflowPackageInbox", "exportWorkflowPackage",
+  "openWorkflowResult", "experimentDesignInputs", "startExperimentDesign", "pickExperimentReferences",
   "storageReport", "clearStorageCache", "selectStorageInstallerFolder",
   "listWorkspaces", "saveLocalWorkspace", "removeLocalWorkspace", "openWorkspaceFolder",
   "saveTask", "referenceConversations",

@@ -655,6 +655,8 @@ export class DeskService {
   workflowDeletionPreview(input) { return this.platform.workflowDeletionPreview(input); }
   workflowCode(input) { return this.platform.code(input); }
   runWorkflow(input) { return this.platform.runWorkflow(input); }
+  experimentDesignInputs(input) { return this.platform.experimentDesignInputs(input); }
+  startExperimentDesign(input) { return this.platform.startExperimentDesign(input); }
   workflowCheckpoints(input) { return this.platform.checkpoints(input); }
   workflowRun(input) { return this.platform.runDetail(input); }
   runtimeStatus() { return this.platform.runtimeStatus(); }

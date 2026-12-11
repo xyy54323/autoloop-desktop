@@ -1,5 +1,6 @@
 import { pausedScheduleLabel, runVisuals } from "../shared/run-visuals.mjs";
 import { workflowResultFiles } from "./workflow-results.js";
+import { editExperimentDesign } from "./experiment-design.js";
 import { checkpointTitle, checkpointNext } from "../shared/checkpoints.mjs";
 import { createStateView } from "./state-view.js";
 import { WorkflowUndo } from "../shared/workflow-undo.mjs";
@@ -949,7 +950,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     return `<div class="ri-io">${value.error ? `<p class="error">${e(value.error)}</p>` : ""}${stateMarkup(value.input, { title: "输入", key: "node-input" })}<div id="run-node-output" tabindex="-1">${stateMarkup(value.output, { title: "输出更新", key: "node-output" })}</div></div>`;
   }
   function runAllIOMarkup() {
-    return `<div class="ri-io">${runDetail?.error ? `<p class="error">${e(runDetail.error)}</p>` : ""}${stateMarkup(runDetail?.state, { title: "本轮 State", key: "run-state" })}</div>`;
+    return `<div class="ri-io">${runDetail?.error ? `<p class="error">${e(runDetail.error)}</p>` : ""}${workflowResultFiles(runDetail, e)}${stateMarkup(runDetail?.state, { title: "本轮 State", key: "run-state" })}</div>`;
   }
   function inspectorLiveMarkup() {
     const status = runStatus(runDetail);
@@ -1610,9 +1611,21 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const resizer = panel.querySelector(".drawer-resizer"); resizer.onpointerdown = event => { resizer.setPointerCapture(event.pointerId); const start = event.clientX, width = panel.getBoundingClientRect().width; resizer.onpointermove = move => { const limit = .75; panel.style.width = `${Math.max(300, Math.min($("#content").clientWidth * limit, width + start - move.clientX))}px`; }; resizer.onpointerup = () => { resizer.onpointermove = null; }; };
     if (inspector) bindRunInspector();
     else if ($("#open-run-module")) $("#open-run-module").onclick = () => enterModule(drawer.id);
-    if (drawer.type === "run-detail") $("#flow-run-detail").onclick = event => {
+    panel.onclick = event => {
       const file = event.target.closest("[data-workflow-result]");
-      if (file) void act(() => call("openWorkflowResult", { id: runDetail.id, name: file.dataset.workflowResult }));
+      const design = event.target.closest("[data-experiment-design]");
+      const id = runDetail?.id;
+      if (file && id) void act(() => call("openWorkflowResult", { id, name: file.dataset.workflowResult }));
+      if (design && id && !workflowActionBusy) void act(async () => {
+        workflowActionBusy = true;
+        try {
+          const result = await editExperimentDesign(call, id, e);
+          if (result) {
+            await nativeRefresh();
+            toast("实验设计已排队，第 " + result.run + " 轮");
+          }
+        } finally { workflowActionBusy = false; }
+      });
     };
     bindDrawer();
   }

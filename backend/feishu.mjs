@@ -3,7 +3,7 @@ import { constants, copyFile, mkdir, readFile, unlink, writeFile } from "node:fs
 import path from "node:path";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { feishuDispatchDetail, feishuEvent, feishuEventDetailLimit, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
-import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
+import { isDispatchableWorkflow, isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
 import { cardInputLimit, markdownResultNotice, markdownResultPosts, newConversationCard, paginateResult, resultCard, statusCard, taskCard, taskPermissionCard, taskProgressCard } from "./feishu-cards.mjs";
 import { chooseFeishuAction, defaultFeishuWorkspace, matchFeishuAttachments, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
@@ -1073,7 +1073,7 @@ export class FeishuConnection {
     try {
       const [workspaces, platform] = await Promise.all([this.desk.feishuWorkspaces(), this.desk.platform.read()]);
       if (transport !== this.transport) return;
-      const workflows = platform.workflows.filter(isWorkflowEnabled).map(({ published }) => ({
+      const workflows = platform.workflows.filter(isDispatchableWorkflow).map(({ published }) => ({
         id: published.id, name: published.name, defaultWorkspaceId: defaultFeishuWorkspace(workspaces, published.cwd)?.id,
       }));
       const key = eventKey || (replyId ? stableId(`task-card:${replyId}`) : randomUUID());
@@ -1233,7 +1233,7 @@ export class FeishuConnection {
     if (!text.trim()) return cardToast("error", "请填写任务内容。");
     if (Array.from(text).length > cardInputLimit) return cardToast("error", `任务内容最多 ${cardInputLimit} 字。`);
     const [platform, workspaces] = await Promise.all([this.desk.platform.read(), this.desk.feishuWorkspaces()]);
-    const enabled = platform.workflows.filter(isWorkflowEnabled);
+    const enabled = platform.workflows.filter(isDispatchableWorkflow);
     if (!enabled.length) return cardToast("error", "请先在 Autoloop 启用工作流。");
     const workflow = form?.workflow && form.workflow !== "auto"
       ? enabled.find(entry => entry.id === form.workflow)?.published : null;

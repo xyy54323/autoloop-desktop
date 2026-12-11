@@ -1277,6 +1277,12 @@ main {
 }
 .app-confirm { width: 440px; max-width: calc(100vw - 48px); margin: auto; padding: 20px; border: 1px solid var(--line); border-radius: 10px; background: #fff; color: var(--ink); box-shadow: 0 16px 56px #172d4129; }
 .app-confirm::backdrop { background: #1f29374d; }
+.experiment-design-dialog { width: 620px; max-height: calc(100vh - 48px); overflow: auto; }
+.experiment-design-dialog .form-field { margin: 14px 0; min-width: 0; }
+.experiment-design-dialog fieldset { border: 0; padding: 0; }
+.experiment-design-dialog legend { padding: 0; margin-bottom: 5px; font-weight: 600; }
+.experiment-design-dialog .experiment-workspace { overflow-wrap: anywhere; }
+.experiment-design-dialog .confirm-actions { margin-top: 12px; }
 .confirm-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .confirm-heading h2 { margin: 0; font: 600 18px/1.5 var(--ui); }
 .confirm-close { color: var(--muted); font-size: 24px; line-height: 1; }

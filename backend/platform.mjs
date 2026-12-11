@@ -21,6 +21,8 @@ import { migrateWorkflowLibrary, workflowGroup, workflowGroups, workflowLibraryC
 import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { backupConfiguration } from "./config-backups.mjs";
 import { readAgentTraces } from "./agent-traces.mjs";
+import { experimentDesignId, experimentPlanFile } from "../shared/experiment-design.mjs";
+import { experimentDesignWorkflow, prepareExperimentInputs, researchDesignInputs } from "./experiment-design.mjs";
 const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -484,7 +486,7 @@ export class Platform {
       for (const [id, agent] of managed) draft.agents[id].command = [...prefix, ...agent.command.slice(8)];
     });
   }
-  async runWorkflow(input) {
+  async runWorkflow(input, { runName, access } = {}) {
     const data = await this.read();
     const entry = data.workflows.find(workflow => workflow.id === input.id);
     const testing = input.test === true;
@@ -501,10 +503,37 @@ export class Platform {
     }
     const { rules, revision } = await this.desk.configuration();
     const agent = Object.entries(rules.agents).find(([, agent]) => agent.worker)?.[0];
-    const name = `${testing ? "测试" : "工作流"} · ${workflow.name} · ${input.id.slice(0, 6)}`;
+    const name = runName || `${testing ? "测试" : "工作流"} · ${workflow.name} · ${input.id.slice(0, 6)}`;
     const existing = testing ? rules.rules.find(rule => this.workflowOf(rule, rules.agents) === input.id && rules.agents[rule.to]?.command?.includes("--test-id")) : rules.rules.find(rule => rule.name === name);
-    await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
+    await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(access && { workspaceAccess: access }), ...(testId && { testId }) });
     return this.desk.taskAction({ name, action: "run" });
+  }
+  async experimentDesignInputs({ id }) {
+    const run = await this.runRecord(id);
+    return { workspace: run.cwd, ideas: researchDesignInputs(run) };
+  }
+  async startExperimentDesign(input) {
+    const run = await this.runRecord(input.id);
+    const report = await this.resultFile({ id: input.id, name: "研究结论.md" });
+    const initialState = await prepareExperimentInputs(run, report, input);
+    const data = await this.read();
+    if (!data.workflows.some(entry => entry.id === experimentDesignId)) {
+      const candidates = data.agents.filter(isConnectedAgent);
+      const preferredId = run.workflow?.nodes?.find(node => node.type === "agent")?.agentId;
+      const agent = candidates.find(item => item.id === preferredId) || candidates.find(item => item.id === "codex") || candidates[0];
+      if (!agent) throw new Error("请先接入一个可用 Agent。");
+      const workflow = experimentDesignWorkflow(agent.id);
+      await this.checkWorkflow(workflow, data.agents);
+      await this.update(null, current => {
+        if (current.workflows.some(entry => entry.id === experimentDesignId)) return;
+        current.workflows.push({ id: experimentDesignId, draft: workflow, published: publishVersion(workflow),
+          enabled: true, errors: [], updatedAt: workflow.createdAt });
+      });
+    }
+    const runName = "实验设计 · " + input.id.slice(0, 6) + " · " + randomUUID().slice(0, 8);
+    return this.runWorkflow({
+      id: experimentDesignId, cwd: run.cwd, input: "根据已确认的研究材料设计实验方案。", initialState,
+    }, { runName, access: "read" });
   }
   async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(resolveWorkflowModules(entry.draft, data.workflows)); }
   async runRecord(id) {
@@ -513,14 +542,15 @@ export class Platform {
   }
   async resultFile({ id, name }) {
     const run = await this.runRecord(id);
-    const allowed = ["研究结论.md", "逐篇论文分析.md", "新颖性核查.md", "论文与译稿清单.md"];
+    const experiment = run.workflowId === experimentDesignId;
+    const allowed = experiment ? [experimentPlanFile] : ["研究结论.md", "逐篇论文分析.md", "新颖性核查.md", "论文与译稿清单.md"];
     if (run.status !== "done" || !allowed.includes(name) || !Array.isArray(run.state?.report_files) ||
         !run.state.report_files.includes(name) || !path.isAbsolute(run.cwd || ""))
       throw new Error("找不到这份运行结果文件。");
     const fallbackWorkspace = path.join(this.directory, "paper-analysis-workspace");
     const cwd = await realpath(run.cwd);
-    const base = cwd === await realpath(fallbackWorkspace).catch(() => null) ? path.dirname(this.directory) : cwd;
-    const expected = path.join(await realpath(base), "文献研究", id, name);
+    const base = !experiment && cwd === await realpath(fallbackWorkspace).catch(() => null) ? path.dirname(this.directory) : cwd;
+    const expected = path.join(await realpath(base), experiment ? "实验设计" : "文献研究", id, name);
     const file = await realpath(expected).catch(() => null);
     if (!file || file !== expected || !(await stat(file)).isFile())
       throw new Error("结果文件已移走或不可访问。");
