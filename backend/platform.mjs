@@ -486,7 +486,7 @@ export class Platform {
       for (const [id, agent] of managed) draft.agents[id].command = [...prefix, ...agent.command.slice(8)];
     });
   }
-  async runWorkflow(input, { runName, access } = {}) {
+  async runWorkflow(input, { runName } = {}) {
     const data = await this.read();
     const entry = data.workflows.find(workflow => workflow.id === input.id);
     const testing = input.test === true;
@@ -505,7 +505,7 @@ export class Platform {
     const agent = Object.entries(rules.agents).find(([, agent]) => agent.worker)?.[0];
     const name = runName || `${testing ? "测试" : "工作流"} · ${workflow.name} · ${input.id.slice(0, 6)}`;
     const existing = testing ? rules.rules.find(rule => this.workflowOf(rule, rules.agents) === input.id && rules.agents[rule.to]?.command?.includes("--test-id")) : rules.rules.find(rule => rule.name === name);
-    await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(access && { workspaceAccess: access }), ...(testId && { testId }) });
+    await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
     return this.desk.taskAction({ name, action: "run" });
   }
   async experimentDesignInputs({ id }) {
@@ -533,7 +533,7 @@ export class Platform {
     const runName = "实验设计 · " + input.id.slice(0, 6) + " · " + randomUUID().slice(0, 8);
     return this.runWorkflow({
       id: experimentDesignId, cwd: run.cwd, input: "根据已确认的研究材料设计实验方案。", initialState,
-    }, { runName, access: "read" });
+    }, { runName });
   }
   async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(resolveWorkflowModules(entry.draft, data.workflows)); }
   async runRecord(id) {

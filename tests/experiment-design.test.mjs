@@ -12,6 +12,8 @@ import { generateWorkflowCode, validateWorkflow } from "../shared/workflows.mjs"
 import { isDispatchableWorkflow } from "../shared/workflow-status.mjs";
 import { workflowResultFiles } from "../src/workflow-results.js";
 import { refreshInstalledBuiltIns } from "../backend/builtin-workflows.mjs";
+import { Platform } from "../backend/platform.mjs";
+import { workspaceAccess } from "../shared/workspace-access.mjs";
 
 const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
 const exec = promisify(execFile);
@@ -37,6 +39,27 @@ test("experiment design carries selected ideas and their original references fro
   assert.equal(own.inventory_requested, true);
   assert.match(workflowResultFiles(run, String), /data-experiment-design/);
   assert.doesNotMatch(workflowResultFiles({ status: "done", state: { report_files: [experimentPlanFile] } }, String), /data-experiment-design/);
+});
+
+test("starting experiment design uses task-compatible permissions while the Agent nodes stay read-only", async () => {
+  const workflow = experimentDesignWorkflow("codex");
+  let saved;
+  const platform = new Platform({
+    home: tmpdir(),
+    configuration: async () => ({ rules: { agents: {}, rules: [] } }),
+    saveTask: async task => {
+      assert(task.workspaceAccess === undefined || workspaceAccess(task.workspaceAccess));
+      saved = task;
+    },
+    taskAction: async ({ name }) => ({ name, run: 42 }),
+  });
+  platform.read = async () => ({ workflows: [{ id: experimentDesignId, published: workflow, enabled: true }] });
+  platform.runRecord = async () => ({ ...run, cwd: tmpdir() });
+  platform.resultFile = async () => "研究结论.md";
+  const queued = await platform.startExperimentDesign({ id: run.id, selected: [0], mode: "inventory" });
+  assert.equal(queued.run, 42);
+  assert.equal(saved.initialState.research.id, run.id);
+  assert(workflow.nodes.filter(node => node.type === "agent").every(node => node.workspaceAccess === "read"));
 });
 
 test("installed experiment designs gain the return branch without moving existing nodes", async t => {
