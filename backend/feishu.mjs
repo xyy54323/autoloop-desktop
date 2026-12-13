@@ -5,7 +5,7 @@ import { replaceFile } from "../shared/atomic-file.mjs";
 import { feishuDispatchDetail, feishuEvent, feishuEventDetailLimit, feishuSource, feishuWorkspaceEvent, feishuWorkspaceId } from "../shared/feishu.mjs";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
 import { isConnectedAgent } from "../shared/agents.mjs";
-import { cardInputLimit, markdownResultNotice, markdownResultPosts, newConversationCard, paginateResult, resultCard, statusCard, taskCard, taskPermissionCard, taskProgressCard } from "./feishu-cards.mjs";
+import { cardInputLimit, completionNotice, markdownResultNotice, markdownResultPosts, newConversationCard, paginateResult, resultCard, statusCard, taskCard, taskPermissionCard, taskProgressCard } from "./feishu-cards.mjs";
 import { chooseFeishuAction, defaultFeishuWorkspace, matchFeishuAttachments, resolveFeishuWorkspace } from "./feishu-dispatch.mjs";
 import { captureRequested, screenshotCommand } from "./desktop-capture.mjs";
 import { readWorkspaceImage, validImageKey } from "./feishu-media.mjs";
@@ -114,7 +114,8 @@ function progressStop(run, delivery, native, dispatchId) {
   return undefined;
 }
 
-const outcomeStatus = result => result.success ? "已完成" : result.stopped ? "已停止" : "失败";
+const outcomeStatus = result => result.success ? "已完成" : result.stopped ? "已停止" : result.incomplete ? "未完成" : "失败";
+const terminalStatuses = new Set(["已完成", "未完成", "失败", "已停止"]);
 
 function recentDeliveries(deliveries, now) {
   const recentTasks = new Set(deliveries.filter(item => item.doneAt && trackedTask(item)).slice(-100));
@@ -127,7 +128,7 @@ function progressFields(item) {
   if (item.cardAttachments?.length)
     attachment = `已传入附件 · ${item.cardAttachments.join("、")}`;
   else if (item.attachmentInputCount !== undefined)
-    attachment = item.cardAttachments || item.attachmentInputCount === 0 || ["已完成", "失败", "已停止"].includes(status)
+    attachment = item.cardAttachments || item.attachmentInputCount === 0 || terminalStatuses.has(status)
       ? "本次未传入附件" : "附件等待工作流接收";
   return {
     task: Array.from(item.task || item.text || item.workflow?.name || "").slice(0, 180).join(""),
@@ -1132,7 +1133,7 @@ export class FeishuConnection {
         taskTitle: Array.from(delivery?.task || run.taskName || run.name || "工作流任务").slice(0, 80).join(""),
         taskName: line ? ruleName : undefined,
         paused: line ? Boolean(line.paused) : undefined,
-        status: (status[run.state] || "状态待确认") + (native?.stopping ? " · 正在停止" : ""),
+        status: (run.incomplete ? "未完成" : status[run.state] || "状态待确认") + (native?.stopping ? " · 正在停止" : ""),
         stop,
       };
       const record = await this.desk.platform.runRecord(run.id).catch(() => null);
@@ -1591,7 +1592,7 @@ export class FeishuConnection {
     const posts = status === "已完成" && !refreshingResult ? markdownResultPosts(summary, taskId) : [];
     const { first: card, following, preview } = posts.length
       ? { first: statusCard({ ...after, summary: markdownResultNotice }), following: posts, preview: markdownResultNotice }
-      : status === "已完成" && !refreshingResult
+      : (status === "已完成" || status === "未完成") && !refreshingResult
         ? paginateResult(summary, (text, resultContinues) => statusCard({ ...after, summary: text, resultContinues }), taskId)
         : { first: statusCard(after), preview: after.summary, following: [] };
     next.cardSummary = after.summary = preview;
@@ -1607,6 +1608,9 @@ export class FeishuConnection {
 
     if (item.cardId && Date.now() - (item.cardSentAt || item.at) < cardUpdateLifetime) {
       await transport.updateCard(item.cardId, card);
+      // Editing a progress card does not create a new message. Result pages already do.
+      if (!item.doneAt && terminalStatuses.has(status) && !terminalStatuses.has(before.status) && !following.length)
+        following.push(completionNotice(after));
     } else {
       const replyTo = item.replyMessageId ?? (item.direct ? item.id : undefined);
       const sent = !item.cardId && replyTo
@@ -1755,7 +1759,7 @@ export class FeishuConnection {
         const result = await this.desk.request(`/v1/events/${item.eventId}`, undefined, credential);
         const track = item.direct || item.trackProgress;
         let reply, success = false, workflows = [];
-        let stopped = false;
+        let stopped = false, incomplete = false;
         let flow;
         if (track && result.routed?.length) {
           await readFlows();
@@ -1774,6 +1778,7 @@ export class FeishuConnection {
             workflows = [...new Set(matched.filter(flow => flow?.hasWorkflow).map(flow => flow.name))];
             stopped = outputs.some(output => output.stopped);
             success = outputs.every(output => output.success);
+            incomplete = !success && outputs.every(output => output.success || output.incomplete);
           }
         }
         if (transport !== this.transport) continue;
@@ -1802,7 +1807,7 @@ export class FeishuConnection {
             item.imageKeys = item.resultMedia.keys;
             summary = item.resultMedia.text;
           }
-          ({ following } = await this.showTaskStatus(transport, item, outcomeStatus({ success, stopped }), summary, match || flow, { taskId: taskId ?? null }));
+          ({ following } = await this.showTaskStatus(transport, item, outcomeStatus({ success, stopped, incomplete }), summary, match || flow, { taskId: taskId ?? null }));
           messageId = item.cardId;
           retryCards = rememberCard(retryCards, messageId, item.cardFailure?.retryRunId);
           delete item.resultMedia;
@@ -1810,7 +1815,7 @@ export class FeishuConnection {
           const record = !success && !stopped && match?.hasWorkflow ? await this.desk.platform.runRecord(match.id) : null;
           const failure = record && workflowFailure(record, await this.desk.taskFollowups.canRetry(record));
           const publication = renderResult(summary, {
-            workspace: item.workspace?.name, taskId, success, stopped, failure, workflows, runs: (result.runs || []).map(run => run.run),
+            workspace: item.workspace?.name, taskId, success, stopped, incomplete, failure, workflows, runs: (result.runs || []).map(run => run.run),
           });
           following = publication.following;
           const sent = item.workspace
@@ -1881,7 +1886,7 @@ export class FeishuConnection {
             ? await this.collectResultImages(transport, { workspace: { cwd: result.cwd } }, result.flow ? [result.flow] : [], summary, result.record?.state)
             : { text: summary, keys: [] };
           const uuid = stableId(JSON.stringify(["task-result", this.settings.appId, this.settings.chat, result.id]));
-          const taskId = continuation?.taskId ?? (result.flow?.hasWorkflow ? taskOf(result.flow) : undefined);
+          const taskId = result.testing ? null : continuation?.taskId ?? (result.flow?.hasWorkflow ? taskOf(result.flow) : undefined);
           const task = continuation?.taskName || result.task;
           const replyMessageId = replyTo && !replyTo.fromCard ? replyTo.messageId : undefined;
           let messageId, retryRunId, following;

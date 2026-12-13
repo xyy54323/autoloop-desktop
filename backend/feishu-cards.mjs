@@ -244,14 +244,14 @@ function failureElements(failure, legacy = false) {
   return elements;
 }
 
-export function resultCard({ task, taskId, workspace, summary, success, stopped, failure, workflows = [], runs = [], imageKeys = [], resultContinues }) {
+export function resultCard({ task, taskId, workspace, summary, success, stopped, incomplete, failure, workflows = [], runs = [], imageKeys = [], resultContinues }) {
   const fields = [];
   if (task) fields.push(task);
   if (workspace) fields.push(`工作区 · ${workspace}`);
   if (workflows.length) fields.push(`工作流 · ${workflows.join("、")}`);
   if (taskId) fields.push(`任务编号 · #${taskId}`);
   if (runs.length) fields.push(`运行编号 · ${runs.map(id => `#${id}`).join("、")}`);
-  return card(stopped ? "任务已停止" : success ? "任务完成" : failure ? "任务失败" : "任务结果",
+  return card(stopped ? "任务已停止" : success ? "任务完成" : incomplete ? "任务未完成" : failure ? "任务失败" : "任务结果",
     stopped ? "grey" : success ? "green" : failure ? "red" : "orange", [
     paragraph(fields.join("\n")),
     { tag: "hr" },
@@ -325,6 +325,18 @@ function statusElements({ task, taskId, runId, workspace, workflow, currentNode,
   ];
 }
 
+const outcomeColors = { "已完成": "green", "未完成": "orange", "失败": "red", "已停止": "grey" };
+
+export function completionNotice({ workflow, task, status, failure, summary, runId, taskId }) {
+  const name = workflow || task || "工作流";
+  const number = runId ? `运行 #${runId}` : taskId ? `任务 #${taskId}` : "";
+  const line = (failure?.reason || summary || "").trim().split(/\r?\n/)[0];
+  const preview = Array.from(line).slice(0, 160).join("");
+  return card(`${name} · ${status}`, outcomeColors[status], [
+    paragraph([number, preview || "详情见原任务卡片。"].filter(Boolean).join("\n")),
+  ]);
+}
+
 export function statusCard(fields) {
   const { status, graphKey, taskId, runId, stop, rule, paused, attachment } = fields;
   const config = { update_multi: true, enable_forward: false };
@@ -332,7 +344,7 @@ export function statusCard(fields) {
     const label = [taskId && `任务编号 · #${taskId}`, runId && `运行编号 · #${runId}`, attachment].filter(Boolean).join("\n");
     return { config, elements: [...(label ? [paragraph(label)] : []), graphImage(graphKey), ...statusTaskButtons(status, { rule, paused, stop })] };
   }
-  const colors = { "已完成": "green", "失败": "red", "已停止": "grey", "待确认": "orange" };
+  const colors = { ...outcomeColors, "待确认": "orange" };
   return {
     config,
     header: { title: plain(status), template: colors[status] || "blue" },

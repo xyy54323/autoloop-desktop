@@ -24,6 +24,8 @@ export function taskRunResult(run, flow) {
   if (flow?.state === "failed")
     return { summary: flow.summary === unavailableFollowupWorkflow
       ? unavailableFollowupWorkflow : "工作流执行失败，请在 Autoloop 查看详情。" };
+  if (flow?.incomplete)
+    return { incomplete: true, summary: flow.summary || "工作流已结束，仍有未完成的内容。" };
   return {
     success: !flow || flow.state === "done",
     summary: (run.summary !== null && (flow?.summary || run.summary)) || "任务已结束，可以在 Autoloop 查看详情。",
@@ -125,7 +127,10 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     const events = original.events || [];
     const fromFeishu = events.some(event => event.source === feishuSource && event.type !== "run.manual");
     const testEvent = events.some(event => event.source === "local" && event.subject?.startsWith("test:") && event.summary === "本机测试事件");
-    if (!original.rule || fromFeishu || testEvent || (agent?.use === "desk-flow" && agent.command?.includes("--test-id"))) {
+    const testRule = agent?.use === "desk-flow" && agent.command?.includes("--test-id");
+    // A test rule may be queued before the workflow writes its first run record.
+    if (testRule && !flow && !terminal.has(original.state)) continue;
+    if (!original.rule || fromFeishu || testEvent || (testRule && !flow)) {
       pending.delete(id);
       delivered[String(id)] = now;
       continue;
@@ -135,7 +140,7 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     if (!result && !(flow?.hasWorkflow && active.has(flow.state))) continue;
     const record = flow && await desk.platform.runRecord(flow.id).catch(() => null);
     if (flow && !record) continue;
-    if (record?.testId || record?.events?.some(event => event.source === feishuSource && event.type !== "run.manual")) {
+    if (record?.events?.some(event => event.source === feishuSource && event.type !== "run.manual")) {
       pending.delete(id);
       delivered[String(id)] = now;
       continue;
@@ -148,8 +153,17 @@ export async function scanDesktopResults({ desk, state, previous, flows }) {
     }
     const followup = events.find(event => event.source === followupSource && followupId.test(event.subject || ""));
     const cwd = record?.cwd || rule?.cwd;
+    // Test approvals have their own cards. Keep the original run pending until its final result.
+    const testing = Boolean(record?.testId || flow?.test);
+    if (testing && !result) continue;
+    if (testing && (result.success || result.incomplete)) {
+      // The runtime falls back to a dump of the full state when output is empty.
+      const output = record.state?.output;
+      result.summary = typeof output === "string" && output.trim() ? output :
+        result.incomplete ? "测试已结束，仍有未完成的内容。" : "测试已完成，工作流没有返回正文。";
+    }
     const run = {
-      id, task: record?.taskName || original.rule, flow, record,
+      id, task: testing ? "工作流测试" : record?.taskName || original.rule, flow, record, testing,
       followupId: record?.followupId || followup?.subject, cwd,
       workspace: cwd ? workspaceNames.get(directoryKey(cwd)) || path.basename(path.resolve(cwd)) : undefined,
       native: current,

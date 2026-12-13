@@ -146,6 +146,7 @@ export class Platform {
           return { source, sourceName, type, subject, message: typeof message === "string" ? Array.from(message.trim()).slice(0, 200).join("") : "" };
         });
         const row = { id, workflowId: run.workflowId, name: run.workflow?.name || "分配工作流", state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, summary: run.summary || "", error: run.error || "", node: run.node || "", autoloopRun: run.autoloopRun, originAutoloopRun: run.originAutoloopRun, dispatch: dispatchOf(run), hasWorkflow: Boolean(run.workflow), events, taskId: taskOf(run), taskName: run.taskName, workspaceId: run.workspaceId, test: Boolean(run.testId),
+          ...(run.status === "done" && run.state?.workflow_outcome === "incomplete" && { incomplete: true }),
           ...(retryCheckpoint(run) && { canRetry: true }) };
         this.runSummaries.set(id, { stamp, row });
         runs.push(displayRow(row));

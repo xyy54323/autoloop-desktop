@@ -343,6 +343,10 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   assert.match(final.elements[0].text.content, /任务编号 · #1/);
   assert.equal(final.elements.find(element => element.tag === "markdown").content, "**已修复**");
   assert.ok(bridge.settings.deliveries[0].doneAt);
+  assert.equal(sent.length, 3);
+  assert.equal(sent.at(-1).id, "om_old");
+  assert.match(sent.at(-1).card.header.title.content, /已完成/);
+  assert.match(sent.at(-1).card.body.elements[0].text.content, /已修复/);
   assert.deepEqual(updated.findLast(item => item.id === "om_card_2").card.body.elements
     .filter(element => element.tag === "img").map(element => element.img_key), ["img_v3_4"]);
 
@@ -352,7 +356,7 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   await bridge.poll();
   assert.equal(sent.at(-1).id, chat);
   assert.equal(sent.at(-1).card.header.title.content, "已完成");
-  assert.equal(bridge.settings.deliveries[1].cardId, "om_card_3");
+  assert.equal(bridge.settings.deliveries[1].cardId, "om_card_4");
 
   const command = {
     sender: { sender_type: "user", sender_id: { open_id: owner } },
@@ -364,11 +368,11 @@ test("progress keeps a fixed thread across days, restart, approval and parallel 
   assert.match(sent.at(-1).card.body.elements[0].text.content, /没有运行中/);
   runs.set(3, { id: "desktop", record: executing, native: "running" });
   await bridge.poll();
-  assert.equal(updated.at(-1).id, "om_card_4");
+  assert.equal(updated.at(-1).id, "om_card_5");
   const desktopImages = updated.at(-1).card.body.elements.filter(element => element.tag === "img").map(element => element.img_key);
   assert.equal(desktopImages.length, 1);
   assert.match(desktopImages[0], /^img_v3_\d+$/);
-  assert.equal(sent.length, 4);
+  assert.equal(sent.length, 5);
 });
 
 test("task progress card pauses and resumes a task and stops its current run", async t => {
