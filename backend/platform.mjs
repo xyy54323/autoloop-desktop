@@ -514,14 +514,18 @@ export class Platform {
   }
   async resultFile({ id, name }) {
     const run = await this.runRecord(id);
-    const allowed = ["研究结论.md", "逐篇论文分析.md", "新颖性核查.md", "论文与译稿清单.md"];
-    if (run.status !== "done" || !allowed.includes(name) || !Array.isArray(run.state?.report_files) ||
+    const experiment = name === "实验报告.md";
+    const papers = ["研究结论.md", "逐篇论文分析.md", "新颖性核查.md", "论文与译稿清单.md"];
+    if (run.status !== "done" || !(experiment || papers.includes(name)) || !Array.isArray(run.state?.report_files) ||
         !run.state.report_files.includes(name) || !path.isAbsolute(run.cwd || ""))
       throw new Error("找不到这份运行结果文件。");
     const fallbackWorkspace = path.join(this.directory, "paper-analysis-workspace");
     const cwd = await realpath(run.cwd);
-    const base = cwd === await realpath(fallbackWorkspace).catch(() => null) ? path.dirname(this.directory) : cwd;
-    const expected = path.join(await realpath(base), "文献研究", id, name);
+    const base = !experiment && cwd === await realpath(fallbackWorkspace).catch(() => null) ? path.dirname(this.directory) : cwd;
+    const expected = path.join(await realpath(base), experiment ? "实验执行" : "文献研究", id, name);
+    if (experiment && (typeof run.state.report_path !== "string" || !path.isAbsolute(run.state.report_path) ||
+        path.resolve(run.state.report_path) !== expected))
+      throw new Error("实验报告路径与本次运行不匹配。");
     const file = await realpath(expected).catch(() => null);
     if (!file || file !== expected || !(await stat(file)).isFile())
       throw new Error("结果文件已移走或不可访问。");
