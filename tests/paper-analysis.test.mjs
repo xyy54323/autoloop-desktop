@@ -1011,10 +1011,96 @@ assert methods == ["initialize", "notifications/initialized", "tools/list", "too
 `, download]);
 });
 
+test("paper downloads use the Windows loopback proxy only on eligible Fake-IP hops", { skip: !existsSync(python) }, async () => {
+  const download = path.join(root, "scripts/paper-download/workflow.py");
+  await exec(python, ["-B", "-c", String.raw`
+import runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+recipe = runpy.run_path(sys.argv[1])
+check = recipe["check_pdf_url"]
+download = recipe["download_pdf"]
+globals_ = check.__globals__
+env = {"SystemRoot": "C:/Windows"}
+globals_["os"] = SimpleNamespace(name="nt", environ=env)
+hosts = {"fake.example": ["198.19.22.1"], "public.example": ["1.1.1.1"],
+         "mixed.example": ["198.18.1.1", "10.0.0.8"]}
+globals_["getaddrinfo"] = lambda host, port: [(2, 1, 6, "", (ip, port)) for ip in hosts[host]]
+fake = "https://fake.example/paper.pdf"
+public = "https://public.example/paper.pdf"
+mixed = "https://mixed.example/paper.pdf"
+proxy = "http://127.0.0.1:7892"
+case = TestCase()
+with patch("urllib.request.getproxies_registry", return_value={"https": proxy}, create=True) as registry, \
+     patch("urllib.request.proxy_bypass_registry", return_value=False, create=True) as bypass:
+    assert check(public) == ""
+    registry.assert_not_called()
+    assert check(fake) == proxy
+    with case.assertRaisesRegex(ValueError, "公开 HTTPS"):
+        check(mixed)
+    bypass.return_value = True
+    with case.assertRaisesRegex(ValueError, "Fake-IP"):
+        check(fake)
+    bypass.return_value = False
+    env["no_proxy"] = ".example"
+    with case.assertRaisesRegex(ValueError, "Fake-IP"):
+        check(fake)
+    del env["no_proxy"]
+    env["ALL_PROXY"] = "http://localhost:8888"
+    assert check(fake) == env["ALL_PROXY"]
+    env["HTTPS_PROXY"] = "http://[::1]:8989"
+    assert check(fake) == env["HTTPS_PROXY"]
+    for invalid in ("http://10.0.0.2:8080", "http://localhost:bad", "http://user@127.0.0.1:80"):
+        env["HTTPS_PROXY"] = invalid
+        with case.assertRaisesRegex(ValueError, "Fake-IP"):
+            check(fake)
+    del env["ALL_PROXY"], env["HTTPS_PROXY"]
+    for invalid in ({}, {"https": "https://proxy.example:443"}):
+        registry.return_value = invalid
+        with case.assertRaisesRegex(ValueError, "Fake-IP"):
+            check(fake)
+    registry.return_value = {"https": proxy}
+    globals_["os"].name = "posix"
+    with case.assertRaisesRegex(ValueError, "Fake-IP"):
+        check(fake)
+    globals_["os"].name = "nt"
+    initial = env.copy()
+    pdf = b"%PDF-1.7\nbody\n%%EOF\n"
+    for source, target in ((fake, public), (public, fake), (fake, mixed)):
+        def transfer(args, **kw):
+            url = args[-1]
+            assert "--location" not in args
+            assert ("--proxy" in args) == (url == fake)
+            if url == fake:
+                assert args[args.index("--proxy") + 1] == proxy
+            if url == source:
+                return SimpleNamespace(stdout="302\n" + target + "\ntext/html")
+            assert url == target
+            Path(args[args.index("--output") + 1]).write_bytes(pdf)
+            return SimpleNamespace(stdout="200\n\napplication/pdf")
+        with patch("subprocess.run", side_effect=transfer) as curl:
+            if target == mixed:
+                with case.assertRaisesRegex(ValueError, "公开 HTTPS"):
+                    download(source)
+                assert curl.call_count == 1
+            else:
+                assert download(source) == pdf
+                assert curl.call_count == 2
+            assert env == initial
+`, download]);
+});
+
 test("paper downloads accept proxied Fake-IP DNS and derive public MDPI CDN PDFs", { skip: !existsSync(python) }, async () => {
   const download = path.join(root, "scripts/paper-download/workflow.py");
   await exec(python, ["-B", "-c", `
 import os, runpy, sys, time
+from unittest.mock import patch
+
+for name in ("https_proxy", "all_proxy", "no_proxy"):
+    os.environ.pop(name, None)
 
 recipe = runpy.run_path(sys.argv[1])
 check = recipe["check_pdf_url"]
@@ -1042,7 +1128,8 @@ check.__globals__["getaddrinfo"] = lambda host, port: addresses("198.18.0.99")
 for name in ("HTTPS_PROXY", "ALL_PROXY"):
     os.environ.pop(name, None)
 try:
-    check("https://www.mdpi.com/2078-2489/15/4/209/pdf")
+    with patch("urllib.request.getproxies_registry", return_value={}, create=True), patch("urllib.request.proxy_bypass_registry", return_value=False, create=True):
+        check("https://www.mdpi.com/2078-2489/15/4/209/pdf")
     raise AssertionError("Fake-IP accepted without a loopback proxy")
 except ValueError as error:
     assert "Fake-IP" in str(error)

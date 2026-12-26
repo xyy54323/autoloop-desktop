@@ -970,23 +970,39 @@ def no_proxy_matches(hostname):
     return False
 
 
-def loopback_https_proxy_for(hostname):
+def local_pdf_proxy(hostname):
+    """Respect explicit proxy settings. Only fall back to the Windows loopback proxy."""
     if no_proxy_matches(hostname):
-        return False
-    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
-        raw = (os.environ.get(name) or "").strip()
-        if not raw:
-            continue
-        parts = urlsplit(raw if "://" in raw else "http://" + raw)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            continue
+        return ""
+    explicit = next((os.environ.get(k, "").strip()
+                     for k in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+                     if os.environ.get(k, "").strip()), "")
+    raw = explicit
+    if not raw and os.name == "nt":
+        from urllib.request import getproxies_registry, proxy_bypass_registry
         try:
-            loopback = ip_address(parts.hostname).is_loopback
-        except ValueError:
-            loopback = parts.hostname.casefold() == "localhost"
-        if loopback:
-            return True
-    return False
+            if proxy_bypass_registry(hostname):
+                return ""
+            raw = getproxies_registry().get("https", "").strip()
+        except (OSError, ValueError):
+            return ""
+    if not raw:
+        return ""
+    try:
+        proxy = urlsplit(raw if "://" in raw else "http://" + raw)
+        if (proxy.scheme not in ("http", "https") or not proxy.hostname or proxy.port == 0
+                or proxy.username is not None or proxy.password is not None
+                or proxy.path not in ("", "/") or proxy.query or proxy.fragment):
+            return ""
+        if proxy.hostname.casefold() != "localhost" and not ip_address(proxy.hostname).is_loopback:
+            return ""
+    except ValueError:
+        return ""
+    return proxy.geturl()
+
+
+def loopback_https_proxy_for(hostname):
+    return bool(local_pdf_proxy(hostname))
 
 
 def check_pdf_url(url):
@@ -997,18 +1013,21 @@ def check_pdf_url(url):
         addresses = getaddrinfo(parts.hostname, 443)
     except OSError as error:
         raise ValueError("无法解析 PDF 来源的域名。") from error
-    allow_fake_ip = loopback_https_proxy_for(parts.hostname)
+    fake_proxy = ""
     if not addresses:
         raise ValueError("PDF 链接需要使用公开 HTTPS 地址。")
     for result in addresses:
         address = ip_address(result[4][0].split("%", 1)[0])
         if address.is_global:
             continue
-        if allow_fake_ip and address in FAKE_IP_NETWORK:
-            continue
         if address in FAKE_IP_NETWORK:
+            fake_proxy = fake_proxy or local_pdf_proxy(parts.hostname)
+            if fake_proxy:
+                continue
             raise ValueError("PDF 来源使用 Fake-IP，但未检测到本机 HTTPS 代理。")
         raise ValueError("PDF 链接需要使用公开 HTTPS 地址。")
+
+    return fake_proxy
 
 
 def pdf_url_variants(url):
@@ -1051,13 +1070,15 @@ def download_pdf(url, deadline=None):
         target = Path(temporary.name)
     try:
         for attempt in range(5):
-            check_pdf_url(url)
+            # Apply the selected proxy to this curl transfer only, including validated redirects.
+            local_proxy = check_pdf_url(url)
+            proxy_args = ["--proxy", local_proxy] if local_proxy else []
             remaining = min(25, deadline - time.monotonic()) if deadline is not None else 25
             if remaining <= 0:
                 raise ValueError("达到全文下载时限")
             try:
                 result = subprocess.run(
-                    [str(curl), "-q", "--silent", "--show-error", "--proto", "=https",
+                    [str(curl), "-q", *proxy_args, "--silent", "--show-error", "--proto", "=https",
                      "--proto-redir", "=https", "--compressed",
                      "--user-agent", USER_AGENT,
                      "--header", "Accept: application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
