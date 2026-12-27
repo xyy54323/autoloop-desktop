@@ -60,6 +60,18 @@ try {
   console.log("PASS actual Autoloop queue → local bridge → LangGraph → native approval card → checkpoint resume → actual run result; no model calls");
   assert.equal((await desk.platform.read()).workflows[0].enabled, false);
   assert.equal(JSON.stringify((await desk.platform.read()).workflows[0].published), publishedBeforeTest);
+  await desk.renameWorkflow({ id: workflow.id, name: "改名后的原生调度验收" });
+  const repeat = await desk.runWorkflow({ id: workflow.id, test: true, cwd: home, initialState: { input: "新快照" } });
+  const nextReview = await until(() => desk.snapshot(), snapshot => snapshot.platform.runs.some(run =>
+    run.autoloopRun === repeat.run && run.state === "waiting") && snapshot.state.cards.some(item => item.title === card.title),
+    "重命名后再次审核");
+  const nextCard = nextReview.state.cards.find(item => item.title === card.title);
+  const nextRecord = nextReview.platform.runs.find(run => run.autoloopRun === repeat.run);
+  assert.equal(nextRecord.name, "改名后的原生调度验收");
+  assert.equal(nextCard.text, "新快照");
+  assert.equal((await desk.resolve({ id: nextCard.id, reason: "结束测试" })).changed, true);
+  assert.equal((await desk.platform.runRecord(nextRecord.id)).status, "cancelled");
+  console.log("PASS testing after rename uses the new snapshot and closing the card releases its waiting run");
   await desk.deleteWorkflow({ id: workflow.id });
   assert.equal((await desk.configuration()).rules.rules.length, 0);
   assert.equal((await desk.platform.read()).workflows.length, 0);
@@ -163,7 +175,8 @@ try {
         return { message_id: messageId };
       },
       reply: async (id, text, uuid, card) => {
-        const messageId = card ? `om_bot_${id}_${uuid.replaceAll("-", "")}` : `om_bot_${id}`;
+        // Nested replies must not accumulate parent IDs beyond the transport's ID limit.
+        const messageId = card ? `om_bot_${uuid.replaceAll("-", "")}` : `om_bot_${id}`;
         replies.push({ id, text, messageId, ...(card && { card }) });
         return { message_id: messageId };
       },
@@ -326,6 +339,10 @@ try {
   await feishu.startSaved();
   await feishu.queue(() => feishu.poll());
   assert.equal(results.length, 1, "the same desktop workflow result survives reconnect without duplicating");
+  const notices = () => replies.filter(item => item.id === localResult.messageId && item.card);
+  await until(async () => notices().length, count => count > 0, "桌面任务完成通知引用进度卡");
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0].card.header.title.content, /已完成$/);
   console.log("PASS native approval card → Feishu tap → checkpoint resume; desktop decisions close the same Feishu card");
 
   const cardFlow = createWorkflow("", "code");
@@ -395,17 +412,20 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   const beforePrivateAccess = Date.now() - 1000;
   assert.equal((await feishu.connect({ appId: privateApp, personalApp: true })).privateAccess, true);
   await assert.rejects(() => feishu.pair(), /仅本人模式/);
+  // Completion notices reply to existing bot cards, not to these incoming messages.
+  const directCards = () => replies.filter(item => item.card &&
+    item.id !== localResult.messageId && !replies.some(parent => parent.messageId === item.id));
   await client.onMessage(notification("stale", "发任务", { timestamp: beforePrivateAccess }));
   await client.onMessage(notification("group", "发任务", { chatType: "group" }));
   await client.onMessage(notification("botText", "发任务", { senderType: "app" }));
   assert.equal((await feishu.status()).bound, false);
   assert.equal((await feishu.status()).pending, 0);
-  assert(!replies.some(item => item.card));
+  assert.equal(directCards().length, 0);
   await client.onMessage(notification("greeting", "你好"));
   await until(async () => replies.find(item => item.id === "om_greeting"), Boolean, "飞书聊天回复");
   assert.equal((await feishu.status()).bound, true);
   assert.equal(replies.find(item => item.id === "om_greeting").text, "你好，我是调度 Agent。");
-  assert(!replies.some(item => item.card));
+  assert.equal(directCards().length, 0);
   await client.onMessage(notification("otherOwner", "发任务", { owner: "ou_outsider" }));
   await client.onMessage(notification("otherDirectChat", "发任务", { chat: "oc_outsider" }));
   await client.onMessage(notification("configureWithoutPath", "设置工作区"));
@@ -427,7 +447,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
     const latest = delivery && currentCard(delivery);
     return latest?.card.header?.title.content === "已完成" && latest;
   }, Boolean, "同一张飞书任务卡片更新结果");
-  const sent = replies.filter(item => item.card);
+  const sent = directCards();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, "om_selection");
   const initialCard = sent[0].card;
@@ -463,7 +483,7 @@ console.log(JSON.stringify({ type: "final", reason: { kind: "completed" }, text:
   await client.onMessage(notification("tooLong", "直接派发原文" + '"'.repeat(2500)));
   await until(async () => replies.find(item => item.id === "om_tooLong"), Boolean, "编码后超长的任务保持原文并告知用户");
   assert.match(replies.find(item => item.id === "om_tooLong").text, /超出派发长度上限/);
-  assert.equal(replies.filter(item => item.card).length, 1, "unavailable and oversized originals must not be dispatched");
+  assert.equal(directCards().length, 1, "unavailable and oversized originals must not be dispatched");
 
   async function confirmPermission(id, access) {
     const permission = await until(async () => replies.find(item =>

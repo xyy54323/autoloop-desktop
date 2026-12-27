@@ -25,7 +25,7 @@ import { followupSource, followupRule } from "../shared/task-identity.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { readAgentModels } from "./agent-models.mjs";
 import { History } from "./history.mjs";
-import { pendingWorkflowApproval, workflowApprovalText } from "./workflow-approval.mjs";
+import { pendingWorkflowApproval, waitingSession, workflowApprovalText } from "./workflow-approval.mjs";
 import { backupConfiguration } from "./config-backups.mjs";
 import { replaceFile } from "../shared/atomic-file.mjs";
 import { listWorkspaces, removeLocalWorkspace, saveLocalWorkspace, workspaceDirectory } from "./workspaces.mjs";
@@ -567,10 +567,17 @@ export class DeskService {
     );
   }
 
-  resolve(input) {
-    return this.request(`/v1/cards/${runId(input.id)}/resolve`, {
-      reason: text(input.reason, "处理说明", 10000),
-    });
+  async resolve(input) {
+    const id = runId(input.id);
+    const reason = text(input.reason, "处理说明", 10000);
+    // The scheduler's recent-card window may not contain an older card after closing it.
+    const state = await this.request("/v1/state").catch(() => null);
+    const card = state?.cards?.find(item => item.id === id);
+    const result = await this.request(`/v1/cards/${id}/resolve`, { reason });
+    if (result?.changed && waitingSession(card)) {
+      await this.platform.snapshot({ state: { recentCards: [{ ...card, state: "closed", closedAt: new Date().toISOString() }] } });
+    }
+    return result;
   }
   stop(input) {
     return this.request(`/v1/runs/${runId(input.id)}/cancel`, {});

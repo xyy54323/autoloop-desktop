@@ -22,6 +22,7 @@ import { migrateWorkflowLibrary, workflowGroup, workflowGroups, workflowLibraryC
 import { resolveWorkflowModules } from "../shared/workflow-modules.mjs";
 import { backupConfiguration } from "./config-backups.mjs";
 import { readAgentTraces } from "./agent-traces.mjs";
+import { matchesWaitingCard, waitingSession } from "./workflow-approval.mjs";
 const exec = promisify(execFile);
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -113,6 +114,13 @@ export class Platform {
     const data = await this.read();
     const directory = path.join(this.directory, "runs");
     const scheduler = schedulerLookup(state);
+    // A resolved card ends the wait without scheduling an answer. A decided one must still resume.
+    const closed = new Map();
+    for (const card of state?.recentCards || []) {
+      const session = waitingSession(card);
+      if (session && card.state === "closed" && !card.decidedAt)
+        closed.set(session, [...(closed.get(session) || []), card]);
+    }
     const displayRow = row => {
       const display = schedulerDisplay(row.autoloopRun, row.state, ...scheduler);
       return display ? { ...row, display } : row;
@@ -128,15 +136,21 @@ export class Platform {
         const { ino, size, mtimeNs, ctimeNs } = await stat(file, { bigint: true });
         const stamp = `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
         const cached = this.runSummaries.get(id);
-        if (cached?.stamp === stamp && schedulerDisplay(cached.row.autoloopRun, cached.row.state, ...scheduler)?.status !== "cancelled") {
+        if (cached?.stamp === stamp && !(cached.row.state === "waiting" && closed.has(id)) &&
+            schedulerDisplay(cached.row.autoloopRun, cached.row.state, ...scheduler)?.status !== "cancelled") {
           runs.push(displayRow(cached.row));
           continue;
         }
         const raw = await readFile(file, "utf8");
         let run = JSON.parse(raw);
         const actual = scheduler[0].get(run.autoloopRun);
-        if (actual?.state === "cancelled" && pendingWorkflow(run.status)) {
-          Object.assign(run, { status: "cancelled", summary: "已停止", updatedAt: actual.finishedAt || new Date().toISOString() });
+        const resolved = closed.get(id)?.find(card => matchesWaitingCard(run, id, card));
+        if (resolved || (actual?.state === "cancelled" && pendingWorkflow(run.status))) {
+          Object.assign(run, { status: "cancelled", summary: "已停止", finalText: "已停止", node: "",
+            activeNodes: [], interrupt: null, updatedAt: resolved?.closedAt || actual?.finishedAt || new Date().toISOString() });
+          for (const node of Object.values(run.nodes || {})) {
+            if (["waiting", "running"].includes(node.status)) node.status = "stopped";
+          }
           const temporary = `${file}.${randomUUID()}.tmp`;
           let newer;
           try {

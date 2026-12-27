@@ -173,7 +173,7 @@ export async function runFlow(options, hooks = {}) {
           if (!run.catalog.length) throw new Error("没有已启用的工作流");
           if (run.catalog.length > 5) throw new Error("人工分配最多显示 5 个工作流，请改用调度 Agent 或指定流程");
           run.status = "waiting"; run.summary = "等待选择工作流";
-          return finish(receipt(run.summary, { title: "选择工作流", text: run.input.slice(0, 3000) || "选择要执行的工作流。", options: [...run.catalog.map(workflow => workflow.name), ...(run.catalog.length === 1 ? ["取消本次执行"] : [])], key: `route-${session}` }));
+          return finish(receipt(run.summary, { title: "选择工作流", text: run.input.slice(0, 3000) || "选择要执行的工作流。", options: [...run.catalog.map(workflow => workflow.name), ...(run.catalog.length === 1 ? ["取消本次执行"] : [])], key: `route-${session}`, about: `workflow-route:${session}` }));
         }
       }
       run.workflow = withApprovalComments(run.catalog.find(workflow => workflow.id === run.workflowId));
