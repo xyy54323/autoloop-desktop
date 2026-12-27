@@ -1,6 +1,7 @@
 import { externalEvents } from "./task-events.mjs";
 import { feishuSource } from "./feishu.mjs";
 import { followupSource } from "./task-identity.mjs";
+import { workflowDisplayStatus } from "./run-visuals.mjs";
 
 function displayEvents(native, flow) {
   const events = externalEvents(native?.events?.length ? native.events : flow?.events);
@@ -30,7 +31,7 @@ export function overviewRows(db, nativeRuns) {
   const rows = (db.platform?.runs || []).map(flow => {
     const native = nativeById.get(flow.autoloopRun);
     if (native) linked.add(native.id);
-    const status = flow.display?.status ?? (flow.error ? "failed" : flow.state);
+    const status = flow.display?.status ?? (flow.error ? "failed" : workflowDisplayStatus(flow));
     return { key: `flow:${flow.id}`, task: flow.taskName || native?.rule || (flow.autoloopRun ? `运行 #${flow.autoloopRun}` : "工作流运行"), native, flow, status,
       schedulePaused: Boolean(flow.display?.schedulePaused),
       createdAt: flow.createdAt, dispatch: flow.dispatch || { mode: "unknown" },
@@ -74,7 +75,7 @@ export function overviewGraph(rows) {
   const labels = [...(hasEvents ? ["事件"] : []), "任务", "调度", "工作流", "输出"];
   const positions = hasEvents ? [40, 330, 620, 920, 1240] : [40, 330, 630, 950];
   const offset = hasEvents ? 1 : 0;
-  const rank = { failed: 9, running: 8, routing: 7, waiting: 6, paused: 5, queued: 4, unknown: 3, cancelled: 2, done: 1 };
+  const rank = { failed: 10, running: 9, routing: 8, waiting: 7, paused: 6, queued: 5, unknown: 4, incomplete: 3, cancelled: 2, done: 1 };
   function addNode(key, layer, label, type, row, status) {
     const node = nodes.get(key) || { id: key, layer, label, type, rows: [], status: "idle" };
     node.rows.push(row);
@@ -110,7 +111,7 @@ export function overviewGraph(rows) {
     const dispatch = addNode(`dispatch:${mode}:${row.dispatch.agentId || ""}:${dispatchName}`, offset + 1, dispatchName, "dispatch", row, mode === "direct-agent" ? row.status : allocationFailed ? "failed" : routing || dispatchPending ? row.status : "done");
     const chain = [task, dispatch];
     chain.push(addNode(`workflow:${row.flow?.workflowId || mode}:${row.workflowName}`, offset + 2, row.workflowName, "workflow", row, mode === "direct-agent" ? "idle" : allocationFailed || routing || row.status === "queued" ? "queued" : row.status));
-    const output = addNode(`output:${row.key}`, offset + 3, row.status === "done" ? "执行结果" : ({ failed: "执行失败", waiting: "等待确认", paused: "等待恢复", cancelled: "已停止" }[row.status] || "等待输出"), "output", row, ["done", "failed", "cancelled"].includes(row.status) ? row.status : "idle");
+    const output = addNode(`output:${row.key}`, offset + 3, row.status === "done" ? "执行结果" : ({ incomplete: "未完成", failed: "执行失败", waiting: "等待确认", paused: "等待恢复", cancelled: "已停止" }[row.status] || "等待输出"), "output", row, ["done", "incomplete", "failed", "cancelled"].includes(row.status) ? row.status : "idle");
     chain.push(output);
     for (let index = 0; index < chain.length - 1; index++) {
       const source = chain[index], target = chain[index + 1];

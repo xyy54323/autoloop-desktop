@@ -4,6 +4,30 @@ import { dispatchOf, overviewRows, overviewGraph, currentOverviewRows } from "..
 import { taskSchedule, taskTarget } from "../shared/task-summary.mjs";
 import { feishuSource } from "../shared/feishu.mjs";
 import { followupSource, followupType } from "../shared/task-identity.mjs";
+import { historyRun, runVisuals, workflowDisplayStatus } from "../shared/run-visuals.mjs";
+
+test("a completed turn can have an incomplete result without changing the original record", () => {
+  const native = { id: 8, state: "done", rule: "task" };
+  const flow = { id: "partial", workflowId: "flow", autoloopRun: 8, state: "done",
+    name: "流程", incomplete: true, summary: "还有两项缺少数据" };
+  const rows = overviewRows({ platform: { workflows: [], runs: [flow] } }, [native]);
+  assert.equal(rows[0].status, "incomplete");
+  const graph = overviewGraph(rows);
+  for (const type of ["output", "workflow"])
+    assert.equal(graph.nodes.find(node => node.type === type).status, "incomplete");
+  assert.equal(graph.nodes.find(node => node.type === "output").label, "未完成");
+  assert.equal(rows[0].summary, flow.summary);
+  assert.equal(workflowDisplayStatus({ status: "done", state: { workflow_outcome: "incomplete" } }), "incomplete");
+  assert.equal(workflowDisplayStatus({ ...flow, display: { status: "failed" } }), "failed");
+  assert.equal(historyRun(native, flow).state, "incomplete");
+  assert.equal(historyRun(native, { ...flow, state: "waiting" }).state, "waiting");
+  assert.equal(historyRun(native, { ...flow, state: "cancelled" }).state, "cancelled");
+  assert.equal(historyRun({ ...native, state: "failed" }, flow).state, "failed");
+  assert.equal(native.state, "done");
+  assert.equal(flow.state, "done");
+  assert.equal(runVisuals({ status: "cancelled", events: [{ type: "node_waiting", node: "review" }] })
+    .nodes.get("review").status, "stopped");
+});
 
 test("overview joins native runs with workflow snapshots and preserves the actual routing Agent and workflow name", () => {
   const native = { id: 10, rule: "日报", agent: "bridge", state: "done", createdAt: "2026-11-17T01:00:00Z" };

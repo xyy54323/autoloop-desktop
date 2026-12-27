@@ -1,6 +1,7 @@
 import { autoSaveEnabled, setAutoSave } from "./preferences.js";
 import { setPageContent } from "./page.js";
 import { isWorkflowEnabled } from "../shared/workflow-status.mjs";
+import { historyRun, workflowDisplayStatus } from "../shared/run-visuals.mjs";
 import { taskNumber, taskOf } from "../shared/task-identity.mjs";
 import { workspaceAccessLabels } from "../shared/workspace-access.mjs";
 import { EditorState } from "@codemirror/state";
@@ -138,11 +139,14 @@ const stateLabel = (run) =>
     queued: run.attempts ? "等待重试" : "排队中",
     unknown: "状态待核实",
     done: "已完成",
+    incomplete: "未完成",
+    waiting: "待确认",
     nothing: "无需处理",
     failed: "失败",
     cancelled: "已停止",
   })[run.state] ?? run.state;
 const stateClass = (run) => {
+  if (run.state === "incomplete" || run.state === "waiting") return run.state;
   if (run.state === "claimed") return "running";
   if (run.state === "queued" || run.state === "unknown") return "waiting";
   if (run.state === "cancelled") return "stopped";
@@ -165,14 +169,15 @@ const number = (value) =>
     notation: "compact",
     maximumFractionDigits: 1,
   }).format(value ?? 0);
+const flowForRun = (snapshot, id) => snapshot?.platform?.runs?.find(item =>
+  item.originAutoloopRun === id || item.autoloopRun === id);
 const allRuns = () =>
   [
     ...new Map(
       [...olderRuns, ...(db?.state?.runs ?? [])].map((run) => [run.id, run]),
     ).values(),
   ].filter(run => !db?.history?.native.includes(historyKey(run)) || !nativeFinished(run)).map(run => {
-    const workflow = run.state === "done" ? workflowTask(run.id) : null;
-    return workflow?.state === "failed" ? { ...run, state: "failed", error: workflow.error, summary: workflow.error || run.summary } : run;
+    return historyRun(run, run.state === "done" && flowForRun(db, run.id));
   }).sort((a, b) => b.id - a.id);
 const currentTask = () => db?.tasks.find((task) => task.name === selectedTask);
 const taskTitle = name => db?.tasks.find(task => task.name === name)?.displayName || name;
@@ -1287,6 +1292,7 @@ async function renderRecord() {
     if (view !== "history" || selectedRun !== id) return;
     const output =
       (run?.state === "failed" && run.error) ||
+      (["incomplete", "cancelled", "waiting"].includes(run?.state) && flowForRun(db, id)?.summary) ||
       result.attempts
         .map((attempt) => attempt.output)
         .filter(Boolean)
@@ -1550,6 +1556,10 @@ async function refresh(initial = false) {
     const previousRunState = db?.state?.runs.find(
       (run) => run.id === selectedRun,
     )?.state;
+    const workflowChanged = view === "history" && (selectedRun
+      ? workflowDisplayStatus(flowForRun(db, selectedRun)) !== workflowDisplayStatus(flowForRun(next, selectedRun))
+      : db?.platform?.runs?.length !== next.platform?.runs?.length ||
+        next.platform?.runs?.some((entry, i) => workflowDisplayStatus(entry) !== workflowDisplayStatus(db?.platform?.runs?.[i])));
     const revisionChanged = db && next.revision !== db.revision;
     const stateChanged =
       !db ||
@@ -1596,13 +1606,13 @@ async function refresh(initial = false) {
         !$("#content").contains(document.activeElement)
       )
         renderInbox();
-      else if (stateChanged && view === "history" && !selectedRun)
+      else if ((stateChanged || workflowChanged) && view === "history" && !selectedRun)
         renderHistory();
       else if (
         view === "history" &&
         selectedRun &&
         !$("#continue-task")?.closest("details")?.open &&
-        (previousRunState !== db.state?.runs.find((run) => run.id === selectedRun)?.state ||
+        (workflowChanged || previousRunState !== db.state?.runs.find((run) => run.id === selectedRun)?.state ||
           (!$("#continue-task") && workflowTask(selectedRun)))
       )
         renderRecord();

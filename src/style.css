@@ -1222,6 +1222,7 @@ main {
   color: #23613f;
   background: #e9f4ed;
 }
+.state-text.incomplete,
 .state-text.waiting {
   color: #875d15;
   background: #fff3dc;
@@ -1455,6 +1456,7 @@ main {
 .graph-toolbar[hidden] { display: none; }
 .live-run-status { font-size: 14px; color: #52616d; }
 .live-run-status.running { color: #316ca1; }
+.live-run-status.incomplete,
 .live-run-status.paused { color: #975710; }
 .live-run-status.failed { color: var(--danger); }
 .graph-node.running > rect { stroke: #327bad; fill: #edf6ff; animation: node-live 1.5s ease-in-out infinite; }
@@ -1521,6 +1523,7 @@ main {
 .task-row-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-row-trailing { flex-shrink: 0; display: flex; align-items: flex-end; flex-direction: column; gap: 3px; }
 .task-row-status { font-size: 13px; }
+.task-row-status.incomplete { color: #875d15; }
 .task-row-status.completed { color: #397451; }
 .task-row-status.running { color: #337fb2; }
 .task-row-status.failed { color: var(--danger); }
@@ -1561,6 +1564,7 @@ main {
 .overview-node.interactive { cursor: pointer; }
 .overview-node.interactive:hover rect, .overview-node.interactive:focus-visible rect { stroke: #4c785b; stroke-width: 2.5; }
 .overview-node.done rect { stroke: #7da289; fill: #f3f9f5; }
+.overview-node.incomplete rect,
 .overview-node.waiting rect { stroke: #bd9347; fill: #fff8e8; }
 .overview-node.paused rect { stroke: #bc7526; fill: #fff2df; }
 .overview-node.failed rect { stroke: #b95a55; fill: #fff1ef; }
@@ -1604,6 +1608,7 @@ main {
 .ri-status.running { color: var(--ri-amber); }
 .ri-status.failed { color: var(--ri-red); }
 .ri-status.stopped { color: #7b8580; }
+.ri-status.incomplete,
 .ri-status.waiting { color: var(--ri-amber); }
 .ri-session { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #7a867e; }
 .ri-warning { color: var(--ri-amber); }

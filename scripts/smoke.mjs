@@ -390,6 +390,15 @@ try {
   assert.equal(await page.locator("#overview-traces").evaluate(element => element.scrollLeft), 0);
   await page.locator("#overview-run").selectOption(`flow:${flowRunId}`);
   assert.equal(await page.locator(".overview-node").count(), 4);
+  const overviewRecord = path.join(home, "desk/runs", flowRunId, "run.json");
+  const originalOverview = await readFile(overviewRecord, "utf8");
+  const partial = JSON.parse(originalOverview);
+  partial.state.workflow_outcome = "incomplete";
+  await writeFile(overviewRecord, JSON.stringify(partial));
+  await page.locator(".overview-node.incomplete[data-trace-action=output]").waitFor();
+  assert.match(await page.locator("#overview-run option:checked").textContent(), /未完成/);
+  await writeFile(overviewRecord, originalOverview);
+  await page.locator(".overview-node.done[data-trace-action=output]").waitFor();
   await page.locator("#overview-run").selectOption("");
   await page.locator(`[data-trace="flow:${flowRunId}"][data-trace-action="output"]`).focus();
   await page.keyboard.press("Enter");
@@ -621,8 +630,11 @@ try {
   await writeFile(continuationRecord, JSON.stringify({
     id: "desktop-continuation-ui", workflowId: initialFlow.id, workflow: initialFlow, cwd: home, taskId: 3,
     originAutoloopRun: 3, autoloopRun: 3, status: "done", createdAt: now, updatedAt: now,
+    state: { workflow_outcome: "incomplete" }, summary: "仍有两项未完成",
   }));
   await page.waitForSelector("details:has(#continue-task) > summary");
+  assert.match(await page.locator(".record-meta").innerText(), /未完成/);
+  await page.locator("#record-output").getByText("仍有两项未完成").waitFor();
   await page.getByText("继续此任务", { exact: true }).click();
   await page.locator("#continue-task textarea").fill("这次接着处理");
   assert.match(await page.locator(".record-meta").innerText(), /任务 #3/);
@@ -636,10 +648,9 @@ try {
   assert.equal(queued.taskId, 3);
   assert.equal(queued.text, "这次接着处理");
   await unlink(path.join(followups, requests[0]));
-  await unlink(continuationRecord);
-  console.log("PASS desktop run details display the task identity and continuation editor");
-
   await page.locator("#back-history").click();
+  await page.locator('[data-run="3"]').getByText("未完成", { exact: true }).waitFor();
+  console.log("PASS overview, history and run details identify an incomplete result and still allow continuation");
   await writeFile(continuationRecord, JSON.stringify({
     id: "desktop-continuation-ui", workflowId: initialFlow.id, workflow: initialFlow, cwd: home,
     taskId: 3, originAutoloopRun: 3, autoloopRun: 3, status: "failed", error: "等待测试依赖",
@@ -1143,13 +1154,18 @@ try {
   assert.equal(await page.locator(`[data-workflow="${tested.id}"] strong`).innerText(), "重命名验收");
   await page.screenshot({ path: "artifacts/workflow-list-management.png" });
   await page.locator(`[data-workflow="${tested.id}"]`).click();
+  await page.locator("#flow-settings").click();
+  await page.locator("#workflow-description").fill("编辑后立即测试");
   await page.locator("#run-workflow").click();
   await page.locator("#flow-run-cwd").fill(home);
   await page.locator("#start-flow-run").click();
-  await page.waitForSelector('[data-flow-tab="graph"].selected');
+  await page.waitForSelector('#watch-run option[value="pending"]', { state: "attached" });
+  await waitForAsync(async id => (await window.desk.call("getPlatform")).workflows
+    .find(item => item.id === id).draft.description === "编辑后立即测试", tested.id);
   await page.locator("#watch-run").selectOption("");
   renamed = JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(item => item.id === tested.id);
   assert.equal(renamed.enabled, false, "testing must not enable a workflow");
+  assert.notEqual(renamed.published.description, "编辑后立即测试");
   assert.equal(renamed.published.nodes[0].code, tested.published.nodes[0].code);
   await page.locator('[data-flow-tab="graph"]').click();
   await page.screenshot({ path: "artifacts/workflow.png" });
@@ -1923,6 +1939,13 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   runs.splice(runs.indexOf(liveDispatch), 1); seq++;
   await page.waitForSelector('[data-node="later"].completed');
   await page.waitForFunction(() => document.querySelector("#run-inspector-scroll")?.textContent.includes("第二步"));
+  await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify({
+    ...liveRecord, state: { ...liveRecord.state, workflow_outcome: "incomplete" },
+  }));
+  await page.locator(".live-run-status.incomplete").waitFor();
+  assert.equal(await page.locator(".live-run-status").innerText(), "未完成");
+  await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
+  await page.locator(".live-run-status.done").waitFor();
   await page.locator('[data-run-inspector-tab="trace"]').click();
   const legacyTerminal = page.locator("#run-inspector-scroll.ri-terminal");
   assert.match(await legacyTerminal.innerText(), /节点完成 · 10 ms/);

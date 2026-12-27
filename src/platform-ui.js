@@ -1,4 +1,4 @@
-import { pausedScheduleLabel, runVisuals } from "../shared/run-visuals.mjs";
+import { pausedScheduleLabel, runVisuals, workflowDisplayStatus as runStatus } from "../shared/run-visuals.mjs";
 import { workflowResultFiles } from "./workflow-results.js";
 import { checkpointTitle, checkpointNext, checkpointResumeError } from "../shared/checkpoints.mjs";
 import { createStateView } from "./state-view.js";
@@ -819,8 +819,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     renderDrawer(); status(dirty ? "草稿已保存" : "已自动保存");
   }
 
-  const runNames = { routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", failed: "失败", cancelled: "已停止", queued: "排队中", paused: "已暂停" };
-  const runStatus = run => run?.display?.status ?? run?.status ?? run?.state;
+  const runNames = { routing: "分配中", running: "运行中", waiting: "待确认", done: "已完成", incomplete: "未完成", failed: "失败", cancelled: "已停止", queued: "排队中", paused: "已暂停" };
   const runIssue = run => run?.display?.error ?? run?.error;
   function runName(run) {
     const status = runStatus(run);
@@ -927,7 +926,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const traces = runDetail?.traces || {};
     const ids = orderedTraceIds(runDetail, traces);
     const status = runStatus(runDetail);
-    const className = { failed: "failed", cancelled: "stopped", done: "completed", waiting: "waiting", paused: "waiting", queued: "waiting" }[status] || "running";
+    const className = { failed: "failed", cancelled: "stopped", done: "completed", incomplete: "incomplete", waiting: "waiting", paused: "waiting", queued: "waiting" }[status] || "running";
     return { traces, ids, outcome: { className, label: runStatusLabel(status) } };
   }
   function inspectorMetaMarkup() {
@@ -1806,7 +1805,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
         const requestedId = selectedId, epoch = monitorEpoch;
         const initialState = {}; for (const input of $("#flow-drawer").querySelectorAll("[data-run-field]")) { const field = workflow.fields.find(field => field.name === input.dataset.runField); initialState[field.name] = field.type === "string" ? input.value : JSON.parse(input.value); }
         const cwd = $("#flow-run-cwd").value;
-        clearTimeout(saveTimer);
+        // Let a separately scheduled autosave finish on its normal timer.
         await renamePending;
         await saving;
         if (getView() !== "workflows" || selectedId !== requestedId || epoch !== monitorEpoch) return;
@@ -1841,7 +1840,7 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       canDelete: run.canDelete, reference: `Autoloop #${run.autoloopRun || "—"}`, agent: "LangGraph", datetime: run.createdAt,
       time: new Date(run.createdAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }),
       statusLabel: runName(run),
-      statusClass: ({ done: "completed", failed: "failed", cancelled: "stopped", waiting: "waiting", paused: "waiting", queued: "waiting" })[runStatus(run)] || "running",
+      statusClass: ({ done: "completed", incomplete: "incomplete", failed: "failed", cancelled: "stopped", waiting: "waiting", paused: "waiting", queued: "waiting" })[runStatus(run)] || "running",
     }, e, icon)).join("") || '<div class="empty"><h2>尚无执行记录</h2><p>点击右上角运行，观察节点进度和 State。</p></div>'}</div>`;
     $("#flow-primary").querySelectorAll("[data-delete-history]").forEach(button => button.onclick = () => act(async () => {
       const result = await confirmHistoryCleanup(call, { kind: "workflow", id: button.dataset.historyId, createdAt: button.dataset.historyCreatedAt }, "删除执行记录", "删除", button);
