@@ -304,7 +304,7 @@ export class DeskService {
       } else {
         const cron = scheduleCron(input);
         when = cron === null
-          ? existing?.when?.source && !previousTrigger
+          ? !input.testId && existing?.when?.source && !previousTrigger
             ? existing.when
             : { source: "local", types: [`desk.${randomUUID().slice(0, 8)}`] }
           : { cron };
@@ -509,11 +509,15 @@ export class DeskService {
     });
   }
 
-  async taskAction(input) {
+  async taskAction(input, { testId } = {}) {
     if (!["run", "pause", "resume"].includes(input.action))
       throw new Error("未知操作。");
     const { rules } = await this.configuration();
-    const rule = rules.rules.find(rule => rule.name === input.name);
+    const rule = rules.rules.find(candidate => {
+      if (!testId) return candidate.name === input.name;
+      const command = rules.agents[candidate.to]?.command;
+      return this.platform.isTestRule(candidate, rules.agents) && command[command.indexOf("--test-id") + 1] === testId;
+    });
     if (!rule)
       throw new Error("任务不存在。");
     const workflowId = this.platform.workflowOf(rule, rules.agents);
@@ -524,7 +528,9 @@ export class DeskService {
     // Wait for the scheduler's config watcher to see a newly saved task.
     for (let attempt = 0; attempt < 12; attempt++) {
       const state = await this.request("/v1/state");
-      if (state.lines.some((line) => line.name === input.name)) break;
+      // Test templates keep their internal name. Wait for the new snapshot's trigger as well.
+      if (state.lines.some(line => line.name === rule.name &&
+        (!testId || sameEventTrigger(line, rule.when)))) break;
       if (attempt === 11)
         throw new Error("调度服务尚未载入此任务，请稍后重试。");
       await new Promise((resolve) => setTimeout(resolve, 400));
@@ -533,7 +539,7 @@ export class DeskService {
       const state = await this.request("/v1/state");
       const stale = state.runs.filter(
         (run) =>
-          run.rule === input.name &&
+          run.rule === rule.name &&
           (active(run) || (run.error && !["done", "cancelled"].includes(run.state))),
       );
       for (const run of stale) {
@@ -541,7 +547,7 @@ export class DeskService {
       }
     }
     return this.request(
-      `/v1/rules/${encodeURIComponent(input.name)}/${input.action}`,
+      `/v1/rules/${encodeURIComponent(rule.name)}/${input.action}`,
       {},
     );
   }

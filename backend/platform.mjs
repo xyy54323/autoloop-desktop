@@ -29,6 +29,15 @@ const validId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}
 const nextLibraryOrder = (data, parentId) => (workflowLibraryChildren(data, parentId).at(-1)?.item.libraryOrder ?? -1) + 1;
 const pendingWorkflow = status => status === "running" || status === "routing";
 
+function workflowTaskName(workflow, testing) {
+  const prefix = testing ? "测试 · " : "工作流 · ";
+  const suffix = " · " + workflow.id.slice(0, 6);
+  const limit = 100 - prefix.length - suffix.length;
+  const title = workflow.name.length <= limit ? workflow.name
+    : workflow.name.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
+  return prefix + title + suffix;
+}
+
 function schedulerDisplay(id, status, runs, pausedRules) {
   if (!pendingWorkflow(status)) return undefined;
   const run = runs.get(id);
@@ -497,7 +506,11 @@ export class Platform {
     const entry = data.workflows.find(workflow => workflow.id === input.id);
     const testing = input.test === true;
     if (!entry || (!testing && !isWorkflowEnabled(entry))) throw new Error("请先启用工作流");
-    const workflow = testing ? resolveWorkflowModules(entry.draft, data.workflows) : entry.published;
+    const draft = input.draft ?? entry.draft;
+    if (testing && (draft?.id !== entry.id || typeof draft.name !== "string" || draft.name.length > 120))
+      throw new Error("测试草稿与工作流不匹配或名称无效");
+    const workflow = testing ? resolveWorkflowModules(draft, data.workflows) : entry.published;
+    if (testing && JSON.stringify(workflow).length > 1000000) throw new Error("工作流及模块快照过大");
     const cwd = input.cwd || workflow.cwd;
     if (!path.isAbsolute(cwd || "") || !(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error("请选择工作目录");
     let testId;
@@ -509,10 +522,12 @@ export class Platform {
     }
     const { rules, revision } = await this.desk.configuration();
     const agent = Object.entries(rules.agents).find(([, agent]) => agent.worker)?.[0];
-    const name = `${testing ? "测试" : "工作流"} · ${workflow.name} · ${input.id.slice(0, 6)}`;
-    const existing = testing ? rules.rules.find(rule => this.workflowOf(rule, rules.agents) === input.id && rules.agents[rule.to]?.command?.includes("--test-id")) : rules.rules.find(rule => rule.name === name);
+    const name = workflowTaskName(workflow, testing);
+    const existing = testing
+      ? rules.rules.find(rule => this.workflowOf(rule, rules.agents) === input.id && this.isTestRule(rule, rules.agents))
+      : rules.rules.find(rule => rule.name === name && this.workflowOf(rule, rules.agents) === input.id);
     await this.desk.saveTask({ revision, originalName: existing?.name, name, agent, cwd, prompt: input.input || "运行此工作流", initialState: input.initialState || {}, schedule: "manual", resume: false, workflowId: input.id, ...(testId && { testId }) });
-    return this.desk.taskAction({ name, action: "run" });
+    return this.desk.taskAction({ name: existing?.name ?? name, action: "run" }, { testId });
   }
   async code(input) { const data = await this.read(); const entry = data.workflows.find(workflow => workflow.id === input.id); if (!entry) throw new Error("工作流不存在"); return generateWorkflowCode(resolveWorkflowModules(entry.draft, data.workflows)); }
   async runRecord(id) {

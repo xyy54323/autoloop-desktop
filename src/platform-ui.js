@@ -1802,9 +1802,15 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
       $("#start-flow-run").onclick = () => act(async () => {
         const requestedId = selectedId, epoch = monitorEpoch;
         const initialState = {}; for (const input of $("#flow-drawer").querySelectorAll("[data-run-field]")) { const field = workflow.fields.find(field => field.name === input.dataset.runField); initialState[field.name] = field.type === "string" ? input.value : JSON.parse(input.value); }
-        const cwd = $("#flow-run-cwd").value; await flush({ force: true });
+        const cwd = $("#flow-run-cwd").value;
+        clearTimeout(saveTimer);
+        await renamePending;
+        await saving;
         if (getView() !== "workflows" || selectedId !== requestedId || epoch !== monitorEpoch) return;
-        const result = await call("runWorkflow", { id: selectedId, test: true, cwd, input: typeof initialState.input === "string" && initialState.input || "运行此工作流", initialState });
+        // Test the current editor content without turning a test into a save/publish action.
+        const result = await call("runWorkflow", { id: selectedId, test: true, cwd,
+          ...(dirty && { draft: structuredClone(workflow) }),
+          input: typeof initialState.input === "string" && initialState.input || "运行此工作流", initialState });
         if (getView() !== "workflows" || selectedId !== requestedId || epoch !== monitorEpoch) return;
         monitorEpoch++; drawer = null; activeRun = null; runDetail = null; runModulePath = []; checkpointData = { checkpoints: [] }; checkpointSelected = null; checkpointError = ""; awaitedNative = result.run; autoFollow = true; monitoring = true; tab = "graph"; renderWorkflow(); await nativeRefresh(); await syncRun(); toast(`测试已排队，第 ${result.run} 轮`);
       });

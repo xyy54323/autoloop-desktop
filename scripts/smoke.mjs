@@ -371,9 +371,9 @@ try {
   const panCanvas = await page.locator("#overview-traces").boundingBox();
   const panStart = await page.evaluate(box => {
     for (let y = box.y + 12; y < box.y + box.height - 12; y += 20) {
-      for (let x = box.x + 12; x < box.x + box.width - 12; x += 20) {
+      for (let x = box.x + 200; x < box.x + box.width - 12; x += 20) {
         const target = document.elementFromPoint(x, y);
-        if (target && !target.closest("[data-overview-node], button, select, input")) return { x, y };
+        if (target?.closest("#overview-traces") && !target.closest("[data-overview-node], button, select, input")) return { x, y };
       }
     }
     return null;
@@ -1740,6 +1740,23 @@ try {
   await page.evaluate(id => window.desk.call("setWorkflowEnabled", { id, enabled: true }), initialFlow.id);
   assert.equal((await page.evaluate(() => window.desk.call("getPlatform"))).workflows.find(flow => flow.id === initialFlow.id).enabled, true);
   await page.locator("#workflow-name").fill("手动流程 B");
+  const readEnabledFlow = async () => JSON.parse(await readFile(path.join(home, "desk/platform.json"))).workflows.find(flow => flow.id === initialFlow.id);
+  const beforeTesting = await readEnabledFlow();
+  await page.locator("#run-workflow").click();
+  await page.locator("#flow-run-cwd").fill(path.join(home, "missing-folder"));
+  await page.locator("#start-flow-run").click();
+  await page.waitForFunction(() => document.querySelector("#toast")?.textContent.includes("请选择工作目录"));
+  assert.deepEqual(await readEnabledFlow(), beforeTesting);
+  await page.locator("#flow-run-cwd").fill(home);
+  await page.locator("#start-flow-run").click();
+  await page.waitForSelector('#watch-run option[value="pending"]', { state: "attached" });
+  const testRules = JSON.parse(await readFile(ruleFile));
+  const testCommand = Object.values(testRules.agents).find(item => item.command?.includes(initialFlow.id) && item.command.includes("--test-id")).command;
+  const testSnapshot = JSON.parse(await readFile(path.join(home, "desk/tests", testCommand[testCommand.indexOf("--test-id") + 1] + ".json")));
+  assert.equal(testSnapshot.workflow.name, "手动流程 B");
+  assert.deepEqual(await readEnabledFlow(), beforeTesting);
+  await page.locator("#watch-run").selectOption("");
+  console.log("PASS testing an unsaved edit leaves the enabled version intact, including invalid-directory errors");
   await page.locator("#back-workflows").click();
   await page.waitForSelector("#workflow-preset");
   await page.reload();
@@ -2763,6 +2780,8 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   await workspacePickerWorkflow.or(returnToWorkflowList).first().waitFor();
   if (await returnToWorkflowList.isVisible()) await returnToWorkflowList.click();
   await workspacePickerWorkflow.click();
+  // The earlier live-monitor fixture is still running. Leave its read-only graph to open the test form.
+  await page.locator("#watch-run").selectOption("");
   await page.locator("#run-workflow").click();
   await page.locator('[data-workspace-input="flow-run-cwd"]').click();
   await page.locator("dialog").getByRole("button", { name: "选择", exact: true }).click();

@@ -106,19 +106,63 @@ test("workflow names and enabled state persist without changing running snapshot
   assert.equal(executed.workflow.name, "重命名流程");
 });
 
+async function testDesk(f, calls = []) {
+  await writeFile(path.join(f.home, "rules.json"), JSON.stringify({ timezone: "Asia/Shanghai", rules: [], sources: { local: { name: "local" } }, channels: {}, agents: { local: { worker: "test-worker", use: "dsh" } } }));
+  await writeFile(path.join(f.home, "config.json"), JSON.stringify({ url: "http://127.0.0.1:3350", owner: "fixture" }));
+  const desk = new DeskService({ home: f.home, validate: async () => {}, fetch: async url => ({ ok: true, json: async () => {
+    if (url.pathname.endsWith("/run")) { calls.push(decodeURIComponent(url.pathname)); return { run: 100 }; }
+    const rules = JSON.parse(await readFile(path.join(f.home, "rules.json"), "utf8"));
+    return { seq: 1, runs: [], cards: [], lines: rules.rules.map(rule => ({ name: rule.name, ...rule.when })) };
+  } }) });
+  return desk;
+}
+
+test("an enabled workflow tests unsaved edits without updating the draft or published version", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const desk = await testDesk(f);
+  const before = await desk.platform.read();
+  const draft = structuredClone(f.workflow);
+  draft.nodes[0].code = 'return {"output": "仅供测试"}';
+  const input = { id: draft.id, draft, test: true, cwd: f.home };
+  await assert.rejects(desk.runWorkflow({ ...input, cwd: "missing" }), /工作目录/);
+  await assert.rejects(desk.runWorkflow({ ...input, draft: { ...draft, id: "another" } }), /草稿/);
+  await desk.runWorkflow(input);
+  const { rules } = await desk.configuration();
+  const command = rules.agents[rules.rules[0].to].command;
+  const testId = command[command.indexOf("--test-id") + 1];
+  assert.equal((await f.invoke({ session: "local-draft", testId })).text, "仅供测试");
+  assert.deepEqual(await desk.platform.read(), before);
+  assert.notEqual((await f.invoke({ session: "published-after-test" })).text, "仅供测试");
+});
+
+test("testing again after rename reuses the internal task and handles a full-length workflow name", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t);
+  const calls = [];
+  const desk = await testDesk(f, calls);
+  const input = { id: f.workflow.id, test: true, cwd: f.home };
+  await desk.runWorkflow(input);
+  const first = (await desk.configuration()).rules.rules[0];
+  await desk.renameWorkflow({ id: input.id, name: "改名后的工作流" });
+  await desk.runWorkflow(input);
+  await desk.renameWorkflow({ id: input.id, name: "长".repeat(120) });
+  await desk.runWorkflow(input);
+  const { rules } = await desk.configuration();
+  assert.equal(rules.rules.length, 1);
+  assert.equal(rules.rules[0].name, first.name);
+  assert.deepEqual(calls, Array(3).fill(`/v1/rules/${first.name}/run`));
+  assert.notDeepEqual(rules.rules[0].when.types, first.when.types);
+  const command = rules.agents[rules.rules[0].to].command;
+  const snapshot = await desk.platform.readTest(command[command.indexOf("--test-id") + 1], input.id);
+  assert.equal(snapshot.workflow.name, "长".repeat(120));
+});
+
 test("draft testing queues an immutable test snapshot without enabling or publishing it", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   f.settings.workflows[0].enabled = false;
   f.settings.workflows[0].published = structuredClone(f.workflow);
   f.settings.workflows[0].draft.nodes[0].code = 'return {"output": "草稿测试结果"}';
   await f.save();
-  await writeFile(path.join(f.home, "rules.json"), JSON.stringify({ timezone: "Asia/Shanghai", rules: [], sources: { local: { name: "local" } }, channels: {}, agents: { local: { worker: "test-worker", use: "dsh" } } }));
-  await writeFile(path.join(f.home, "config.json"), JSON.stringify({ url: "http://127.0.0.1:3350", owner: "fixture" }));
-  const desk = new DeskService({ home: f.home, validate: async () => {}, fetch: async url => ({ ok: true, json: async () => {
-    if (url.pathname.endsWith("/run")) return { run: 100 };
-    const rules = JSON.parse(await readFile(path.join(f.home, "rules.json"), "utf8"));
-    return { seq: 1, runs: [], cards: [], lines: rules.rules.map(rule => ({ name: rule.name })) };
-  } }) });
+  const desk = await testDesk(f);
   const published = JSON.stringify((await desk.platform.read()).workflows[0].published);
   await assert.rejects(desk.runWorkflow({ id: f.workflow.id, cwd: f.home }), /先启用/);
   const result = await desk.runWorkflow({ id: f.workflow.id, test: true, cwd: f.home });
