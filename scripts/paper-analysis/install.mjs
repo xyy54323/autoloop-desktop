@@ -1,5 +1,5 @@
 import path from "node:path";
-import { existsSync } from "node:fs";
+import { paperPython } from "../../backend/runtime-paths.mjs";
 import { mkdir } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify, isDeepStrictEqual } from "node:util";
@@ -164,7 +164,7 @@ export async function installPaperAnalysis(desk = new DeskService({ home: proces
     const agents = settings.agents.filter(isConnectedAgent);
     const agent = agents.find(candidate => candidate.id === "codex") || agents[0];
     if (!agent) throw new Error("请先在 Autoloop 接入一个可用的 Agent。");
-    const pdfPython = options.pdfPython || process.env.AUTOLOOP_PAPER_PYTHON || (existsSync("F:/env/python/python.exe") ? "F:/env/python/python.exe" : "python");
+    const pdfPython = options.pdfPython || paperPython() || "python";
     await exec(pdfPython, ["-B", "-c", "import pypdf"], { windowsHide: true, timeout: 10000 })
       .catch(() => { throw new Error("论文分析需要 pypdf。请在 AUTOLOOP_PAPER_PYTHON 指定的 Python 中安装 pypdf。"); });
     const defaultCwd = path.join(desk.home, "desk", "paper-analysis-workspace");

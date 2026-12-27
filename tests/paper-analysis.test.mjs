@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
+import { deskPython, paperPython } from "../backend/runtime-paths.mjs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,8 +21,8 @@ import { paperResearchWorkflow, upgradeInstalledPaperResearch } from "../scripts
 
 const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, "..");
-const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
-const pdfPython = process.env.AUTOLOOP_PAPER_PYTHON || "F:/env/python/python.exe";
+const python = deskPython();
+const pdfPython = paperPython();
 const script = path.join(root, "scripts/paper-analysis/workflow.py");
 const translation = path.join(root, "scripts/paper-translate/workflow.py");
 const agent = { id: "codex", enabled: true, callable: true };

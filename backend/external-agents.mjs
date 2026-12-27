@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
 import path from "node:path";
+import { projectTool } from "./runtime-paths.mjs";
 const exec = promisify(execFile);
 export const AGENT_CATALOG = [
   { id: "claude", name: "Claude Code", abbreviation: "C", description: "Anthropic 命令行 Agent" },
@@ -81,12 +82,13 @@ export async function detectAgents({ saved = [], node = "node", home = homedir()
   const local = environment.LOCALAPPDATA || path.join(home, "AppData/Local");
   const roaming = environment.APPDATA || path.join(home, "AppData/Roaming");
   const desktopClaude = await claudeDesktopPrograms(local, roaming);
-  const directories = [...new Set([...(environment.PATH || environment.Path || "").split(path.delimiter), ...(systemPaths ? await registryPaths(environment) : []), path.join(home, ".local/bin"), path.join(home, ".bun/bin"), path.join(home, ".volta/bin"), path.join(home, ".cargo/bin"), path.join(roaming, "npm"), path.join(local, "pnpm"), ...(systemPaths ? ["F:/env/npm-global"] : [])].filter(value => value?.trim()).map(value => expandPath(value, environment)))];
+  const harness = systemPaths && projectTool("APP/deepseek_harness");
+  const directories = [...new Set([...(environment.PATH || environment.Path || "").split(path.delimiter), ...(systemPaths ? await registryPaths(environment) : []), path.join(home, ".local/bin"), path.join(home, ".bun/bin"), path.join(home, ".volta/bin"), path.join(home, ".cargo/bin"), path.join(roaming, "npm"), path.join(local, "pnpm"), ...(systemPaths ? [projectTool("env/npm-global")] : [])].filter(value => value?.trim()).map(value => expandPath(value, environment)))];
   const packages = systemPaths ? (await readdir(path.join(environment.ProgramFiles || "C:/Program Files", "WindowsApps")).catch(() => [])).map(name => path.join(environment.ProgramFiles || "C:/Program Files", "WindowsApps", name)) : [];
   const candidates = {
     claude: [...onPaths("claude", directories).map(program => ({ program, source: "cli" })), ...desktopClaude.map(program => ({ program, source: "desktop", sourceLabel: "Claude Desktop 内置" }))],
     codex: [...onPaths("codex", directories).map(program => ({ program, source: "cli" })), ...packages.filter(folder => path.basename(folder).startsWith("OpenAI.Codex_")).map(folder => ({ program: path.join(folder, "app/resources/codex.exe"), source: "desktop", sourceLabel: "Codex 桌面版内置" }))],
-    dsh: [...onPaths("dsh", directories).map(program => ({ program, source: "cli" })), ...[...(systemPaths ? ["F:/APP/deepseek_harness"] : []), path.join(local, "Programs/deepseek_harness"), path.join(local, "Programs/DeepSeek Harness")].map(folder => ({ program: path.join(folder, "DeepSeek Harness.exe"), source: "desktop", sourceLabel: "Harness 桌面版内置" }))],
+    dsh: [...onPaths("dsh", directories).map(program => ({ program, source: "cli" })), ...[...(harness ? [harness] : []), path.join(local, "Programs/deepseek_harness"), path.join(local, "Programs/DeepSeek Harness")].map(folder => ({ program: path.join(folder, "DeepSeek Harness.exe"), source: "desktop", sourceLabel: "Harness 桌面版内置" }))],
   };
   const evidence = Object.fromEntries(AGENT_CATALOG.map(agent => [agent.id, []]));
   async function addEvidence(id, kind, file, label) {

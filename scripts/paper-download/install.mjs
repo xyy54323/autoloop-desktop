@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { paperPython, projectTool } from "../../backend/runtime-paths.mjs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -42,8 +42,8 @@ function paperSearchNode(position, agentId, script, command) {
 }
 
 export function paperPackageCommand(packageSpec, program) {
-  const uv = process.env.AUTOLOOP_PAPER_UV || (existsSync("F:/tool/uv/uv.exe") ? "F:/tool/uv/uv.exe" : "uv");
-  const python = process.env.AUTOLOOP_PAPER_PYTHON || (existsSync("F:/env/python/python.exe") ? "F:/env/python/python.exe" : "");
+  const uv = process.env.AUTOLOOP_PAPER_UV || projectTool("tool/uv/uv.exe", "uv");
+  const python = paperPython();
   return [uv, "tool", "run", ...(python ? ["--python", python] : []), "--from", packageSpec, program];
 }
 

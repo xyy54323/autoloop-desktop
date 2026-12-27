@@ -18,7 +18,7 @@ const allowed = new Set([
   "resolve",
   "stop",
   "runDetails",
-  "retryWorkflow",
+  "continueTask", "retryWorkflow", "openWorkflowResult",
   "historyCleanupPreview", "deleteHistory", "clearHistory",
   "pickFolder",
   "openFolder",

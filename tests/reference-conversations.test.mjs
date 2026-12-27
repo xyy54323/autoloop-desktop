@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { deskPython } from "../backend/runtime-paths.mjs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,7 +11,7 @@ import { createWorkflow } from "../shared/workflows.mjs";
 import { runFlow } from "../runtime/runner.mjs";
 import { listReferenceConversations, readReferenceConversation } from "../runtime/reference-conversations.mjs";
 
-const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
+const python = deskPython();
 const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
 const jsonl = records => records.map(record => JSON.stringify(record)).join("\n") + "\n";
 

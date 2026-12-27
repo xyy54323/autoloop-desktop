@@ -7,6 +7,7 @@ import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { retryCheckpoint } from "../shared/workflow-retry.mjs";
 import { readFile, writeFile, mkdir, unlink, readdir, stat, open, realpath } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { deskPython } from "./runtime-paths.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
@@ -60,7 +61,13 @@ function publishVersion(workflow, previous) {
 
 export class Platform {
   runSummaries = new Map();
-  constructor(desk, python) { this.desk = desk; this.directory = path.join(desk.home, "desk"); this.file = path.join(this.directory, "platform.json"); this.pending = Promise.resolve(); this.python = process.env.AUTOLOOP_DESK_PYTHON || python || (existsSync("F:/env/agent-autoloop/Scripts/python.exe") ? "F:/env/agent-autoloop/Scripts/python.exe" : "python"); }
+  constructor(desk, python) {
+    this.desk = desk;
+    this.directory = path.join(desk.home, "desk");
+    this.file = path.join(this.directory, "platform.json");
+    this.pending = Promise.resolve();
+    this.python = deskPython(python);
+  }
   async read() {
     let raw;
     try { raw = await readFile(this.file, "utf8"); }

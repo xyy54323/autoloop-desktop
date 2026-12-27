@@ -1,11 +1,12 @@
 import { _electron as electron } from "playwright";
 import { createServer } from "node:http";
-import { appendFile, mkdtemp, mkdir, writeFile, readFile, rm, unlink } from "node:fs/promises";
+import { appendFile, readdir, mkdtemp, mkdir, writeFile, readFile, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { deskPython } from "../backend/runtime-paths.mjs";
 import { createWorkflow } from "../shared/workflows.mjs";
 import { paperAnalysisWorkflow } from "./paper-analysis/install.mjs";
 import { AGENT_CATALOG } from "../backend/external-agents.mjs";
@@ -614,7 +615,7 @@ try {
   const continuationRecord = path.join(continuationDirectory, "run.json");
   await mkdir(continuationDirectory);
   await writeFile(continuationRecord, JSON.stringify({
-    workflowId: initialFlow.id, workflow: initialFlow, cwd: home, taskId: 3,
+    id: "desktop-continuation-ui", workflowId: initialFlow.id, workflow: initialFlow, cwd: home, taskId: 3,
     originAutoloopRun: 3, autoloopRun: 3, status: "done", createdAt: now, updatedAt: now,
   }));
   await page.waitForSelector("details:has(#continue-task) > summary");
@@ -622,6 +623,15 @@ try {
   await page.locator("#continue-task textarea").fill("这次接着处理");
   assert.match(await page.locator(".record-meta").innerText(), /任务 #3/);
   assert(await page.getByRole("button", { name: "加入任务" }).isEnabled());
+  await page.getByRole("button", { name: "加入任务" }).click();
+  await page.waitForFunction(() => document.querySelector("#continue-task textarea")?.value === "");
+  const followups = path.join(home, "desk", "task-followups");
+  const requests = await readdir(followups);
+  assert.equal(requests.length, 1);
+  const queued = JSON.parse(await readFile(path.join(followups, requests[0]), "utf8"));
+  assert.equal(queued.taskId, 3);
+  assert.equal(queued.text, "这次接着处理");
+  await unlink(path.join(followups, requests[0]));
   await unlink(continuationRecord);
   console.log("PASS desktop run details display the task identity and continuation editor");
 
@@ -1822,7 +1832,7 @@ try {
   const liveRecord = { dispatch: { mode: "agent", agentId: "codex", agentName: "Codex 调度快照" }, id: liveId, workflowId: initialFlow.id, workflow: executedWorkflow, status: "running", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: { input: "测试", output: "第一步" }, activeNodes: ["later"], nodes: { process: { status: "completed", input: { input: "测试" }, output: { output: "第一步" }, durationMs: 5 }, later: { status: "running", input: { output: "第一步" } } }, edges: [{ source: "__start__", target: "process" }, { source: "process", target: "later" }] };
   liveRecord.autoloopRun = liveDispatch.id;
   await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
-  execFileSync(process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe", ["-c", `import sqlite3,json,sys
+  execFileSync(deskPython(), ["-c", `import sqlite3,json,sys
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 c=sqlite3.connect(sys.argv[1])
 c.execute('CREATE TABLE checkpoints (thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, parent_checkpoint_id TEXT, type TEXT, checkpoint BLOB, metadata TEXT)')

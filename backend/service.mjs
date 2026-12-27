@@ -8,7 +8,7 @@ import {
   readdir,
   open,
 } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { projectTool } from "./runtime-paths.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -68,9 +68,8 @@ export class DeskService {
   constructor(options = {}) {
     this.home = options.home ?? path.join(homedir(), ".agent-autoloop");
     this.root = options.root ?? path.join(this.home, "app");
-    this.node =
-      options.node ??
-      (existsSync("F:/env/node/node.exe") ? "F:/env/node/node.exe" : "node");
+    this.node = options.node ?? (process.versions.electron
+      ? projectTool("env/node/node.exe", "node") : process.execPath);
     this.fetch = options.fetch ?? globalThis.fetch;
     this.validator =
       options.validate ??

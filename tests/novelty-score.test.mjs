@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
+import { paperPython } from "../backend/runtime-paths.mjs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,7 +10,7 @@ import { promisify } from "node:util";
 import { DeskService } from "../backend/service.mjs";
 
 const exec = promisify(execFile);
-const python = process.env.AUTOLOOP_PAPER_PYTHON || "F:/env/python/python.exe";
+const python = paperPython();
 
 test("novelty scores separate preliminary judgments from verified overlap", { skip: !existsSync(python) }, async () => {
   await exec(python, ["-B", "-c", `

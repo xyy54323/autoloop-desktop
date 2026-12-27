@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, readdir, realpath, writeFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { deskPython } from "../backend/runtime-paths.mjs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -31,7 +32,7 @@ import { readAgentTraces } from "../backend/agent-traces.mjs";
 import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 const core = process.env.AUTOLOOP_DESK_CORE || path.resolve(import.meta.dirname, "../core");
-const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
+const python = deskPython();
 const runtimeAvailable = existsSync(python);
 test("continuations reject unavailable workflows and settle requests queued before removal", async t => {
   const f = await fixture(t);

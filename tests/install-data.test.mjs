@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
+import { deskPython } from "../backend/runtime-paths.mjs";
 import { promisify } from "node:util";
 import path from "node:path";
 import os from "node:os";
@@ -12,7 +13,7 @@ import { createWorkflow, generateWorkflowCode, validateWorkflow, withApprovalCom
 import { initialInstalledPlatform, refreshInstalledBuiltIns } from "../backend/builtin-workflows.mjs";
 
 const exec = promisify(execFile);
-const python = process.env.AUTOLOOP_DESK_PYTHON || "F:/env/agent-autoloop/Scripts/python.exe";
+const python = deskPython();
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "autoloop-install-data-"));
