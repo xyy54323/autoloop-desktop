@@ -7,6 +7,7 @@ import { followupId, followupSource, followupType, taskNumber, taskOf } from "..
 import { followupFile, readFollowup, workspaceIdentity } from "../runtime/task-followup.mjs";
 import { workspaceAccess } from "../shared/workspace-access.mjs";
 import { retryCheckpoint, workflowRunId } from "../shared/workflow-retry.mjs";
+import { checkpointResumeError } from "../shared/checkpoints.mjs";
 import { isWorkflowEnabled, unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 
 const nativeActive = new Set(["queued", "claimed", "unknown"]);
@@ -123,12 +124,16 @@ export class TaskFollowups {
         return null;
       });
       if (existing) return { duplicate: true };
-      const { runs } = await this.desk.platform.snapshot({ all: true });
-      const source = runs.find(run => run.id === runId && !run.test && run.hasWorkflow &&
-        (checkpointId !== undefined ? ["done", "failed"].includes(run.state) : run.state === "failed"));
+      const { runs, workflows } = await this.desk.platform.snapshot({ all: true });
+      const source = runs.find(run => run.id === runId);
       const taskId = taskOf(source);
-      if (!source || runs.find(run => taskOf(run) === taskId)?.id !== runId)
+      if (checkpointId !== undefined) {
+        const error = checkpointResumeError(source, runs, workflows);
+        if (error) return { error };
+      } else if (!source?.hasWorkflow || source.test || source.state !== "failed" ||
+          runs.find(run => taskOf(run) === taskId)?.id !== runId) {
         return { error: "这条失败记录已过期，请查看最新运行结果。" };
+      }
       const record = await this.desk.platform.runRecord(runId);
       if (checkpointId === undefined && !await this.canRetry(record))
         return { error: "没有可用的失败步骤检查点，请在 Autoloop 查看运行记录。" };

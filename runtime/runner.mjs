@@ -40,7 +40,7 @@ export async function runFlow(options, hooks = {}) {
   const directory = path.join(options.home, "desk/runs", session);
   await mkdir(directory, { recursive: true });
   const file = path.join(directory, "run.json");
-  let run;
+  let run, rewindSource;
   try { run = JSON.parse(await readFile(file, "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
   let context = { answers: [] };
   if (options.context) context = JSON.parse(await readFile(options.context, "utf8"));
@@ -101,22 +101,24 @@ export async function runFlow(options, hooks = {}) {
           : null;
         if (followup.retryLatest && !latest?.published) throw new Error("工作流不存在或未启用，无法从检查点继续。");
         const workflow = latest?.published || previous.workflow;
-        await cp(path.join(previousDir, "agent-cache"), path.join(directory, "agent-cache"), { recursive: true })
+        // A rewind must never replay answers or run-local sessions created after its checkpoint.
+        if (latest) rewindSource = previous;
+        else await cp(path.join(previousDir, "agent-cache"), path.join(directory, "agent-cache"), { recursive: true })
           .catch(error => { if (error.code !== "ENOENT") throw error; });
         const resumed = new Set(previous.next || []);
-        const priorNodes = Object.entries(previous.nodes || {});
+        const priorNodes = latest ? [] : Object.entries(previous.nodes || {});
         const nodes = Object.fromEntries(priorNodes.map(([id, node]) =>
           [id, node.status === "failed" || [...resumed].some(next => id === next || id.startsWith(`${next}/`))
             ? { status: "pending" } : node]));
         Object.assign(run, {
           retryCheckpoint: checkpoint, checkpointThread: checkpoint.thread,
-          checkpointId: checkpoint.id, next: previous.next,
+          checkpointId: checkpoint.id, next: latest ? [] : previous.next,
           workflow, source: latest ? generateWorkflowCode(workflow) : previous.source,
           agents: latest ? settings.agents : previous.agents,
           ...(followup.retryLatest && { resumedWithLatest: true }),
           filterAgentContext: previous.filterAgentContext, input: previous.input, initialState: previous.initialState,
           referenceConversation: previous.referenceConversation,
-          state: previous.state, nodes, edges: previous.edges, dispatch: previous.dispatch,
+          state: latest ? undefined : previous.state, nodes, edges: latest ? [] : previous.edges, dispatch: previous.dispatch,
         });
       }
       const cardRequest = events.find(event => event.source === feishuSource && event.type.startsWith("workspace.") &&
@@ -276,6 +278,18 @@ export async function runFlow(options, hooks = {}) {
           const eventAt = new Date().toISOString();
           pending = pending.then(async () => {
             run.nodes ||= {}; run.edges ||= []; run.activeNodes ||= [];
+            if (rewindSource && event.type === "checkpoint" && event.restoredNodes) {
+              const completed = new Set(event.restoredNodes);
+              const pending = new Set(event.next);
+              for (const [id, node] of Object.entries(rewindSource.nodes || {})) {
+                const root = id.split("/")[0];
+                if (completed.has(root) && !pending.has(root) && node.status === "completed" &&
+                    Date.parse(node.startedAt) <= Date.parse(event.createdAt)) run.nodes[id] = node;
+              }
+              run.edges = (rewindSource.edges || []).filter(({ source, target }) =>
+                (source === "__start__" || run.nodes[source]) && (run.nodes[target] || pending.has(target)));
+              rewindSource = undefined;
+            }
             const previous = run.nodes[event.node] || {};
             if (event.type === "node_start") { run.node = event.node; run.activeNodes = [...new Set([...run.activeNodes, event.node])]; run.nodes[event.node] = { status: "running", input: event.input, startedAt: eventAt }; }
             if (["node_end", "node_error", "node_waiting"].includes(event.type)) { run.activeNodes = run.activeNodes.filter(id => id !== event.node); run.nodes[event.node] = { ...previous, status: { node_end: "completed", node_error: "failed", node_waiting: "waiting" }[event.type], output: event.update, error: event.error, durationMs: event.durationMs }; }

@@ -370,8 +370,8 @@ try {
   for (let attempt = 0; attempt < 8 && !await page.locator("#overview-traces").evaluate(element => element.scrollWidth > element.clientWidth + 100); attempt++) await page.locator("#overview-zoom-in").click();
   const panCanvas = await page.locator("#overview-traces").boundingBox();
   const panStart = await page.evaluate(box => {
-    for (let y = box.y + 12; y < box.y + box.height - 12; y += 20) {
-      for (let x = box.x + 200; x < box.x + box.width - 12; x += 20) {
+    for (let y = Math.ceil(box.y + 45); y < box.y + box.height - 24; y += 20) {
+      for (let x = Math.ceil(box.x + 220); x < box.x + box.width - 24; x += 20) {
         const target = document.elementFromPoint(x, y);
         if (target?.closest("#overview-traces") && !target.closest("[data-overview-node], button, select, input")) return { x, y };
       }
@@ -379,9 +379,13 @@ try {
     return null;
   }, panCanvas);
   assert(panStart, "overview pan test needs a blank canvas point");
+  assert(await page.locator("#overview-traces").evaluate(element => element.scrollWidth > element.clientWidth));
   await page.mouse.move(panStart.x, panStart.y); await page.mouse.down();
-  await page.mouse.move(panStart.x - 180, panStart.y, { steps: 8 }); await page.mouse.up();
-  assert(await page.locator("#overview-traces").evaluate(element => element.scrollLeft > 0));
+  try {
+    await page.locator("#overview-traces.panning").waitFor({ timeout: 3000 });
+    await page.mouse.move(panStart.x - 180, panStart.y, { steps: 8 });
+    await page.waitForFunction(() => document.querySelector("#overview-traces").scrollLeft > 0, null, { timeout: 3000 });
+  } finally { await page.mouse.up(); }
   await page.locator("#overview-fit").click();
   assert.equal(await page.locator("#overview-traces").evaluate(element => element.scrollLeft), 0);
   await page.locator("#overview-run").selectOption(`flow:${flowRunId}`);
@@ -709,10 +713,12 @@ try {
   await page.locator('[data-connect-agent="codex"][aria-checked="true"]').waitFor();
   assert.equal(await unconnectedGroup.locator('[data-agent-id="codex"]').count(), 0);
   assert.match(await codexStatus.innerText(), /已接入/);
-  await unconnectedSummary.click();
+  if (await unconnectedGroup.evaluate(element => element.open)) await unconnectedSummary.click();
+  await page.locator("details.unconnected-agents:not([open])").waitFor();
   await codexSwitch.press("Space");
   await unconnectedGroup.locator('[data-connect-agent="codex"][aria-checked="false"]').waitFor({ state: "attached" });
-  assert(await codexSwitch.isHidden());
+  await codexSwitch.waitFor({ state: "hidden" });
+  assert.equal(await unconnectedGroup.getAttribute("open"), null);
   assert.match(await codexStatus.textContent(), /未接入/);
   await page.evaluate(() => localStorage.setItem("autoloop.settings-draft.v1", JSON.stringify({ kind: "router", input: { mode: "agent", agentId: "", instruction: "迁移的未完成设置" } })));
   await page.reload();
@@ -1950,6 +1956,16 @@ c.close()`, path.join(liveDirectory, "checkpoints.sqlite")], { windowsHide: true
   assert(await page.locator('[data-state-field="messages"] > details').evaluate(item => item.open));
   await page.locator("[data-checkpoint]").last().click();
   assert.equal(await page.locator(".checkpoint-snapshot > h3").innerText(), "开始");
+  await page.locator("#resume-checkpoint").waitFor();
+  await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify({ ...liveRecord, testId: "isolated-preview" }));
+  await page.locator("#resume-checkpoint").waitFor({ state: "detached" });
+  assert.equal(await page.locator("[data-checkpoint]").count(), 2, "test checkpoints remain readable");
+  const blockedCheckpoint = await page.evaluate(id => window.desk.call("retryWorkflow", {
+    id, checkpointId: "00000000-0000-0000-0000-000000000001", latest: true,
+  }), liveId);
+  assert.match(blockedCheckpoint.error, /测试/);
+  await writeFile(path.join(liveDirectory, "run.json"), JSON.stringify(liveRecord));
+  await page.locator("#resume-checkpoint").waitFor();
   assert.equal(JSON.parse(await readFile(path.join(liveDirectory, "run.json"))).state.output, "第二步");
   await page.screenshot({ path: "artifacts/live-checkpoints.png" });
   const nextLiveDirectory = path.join(home, "desk/runs/live-next");

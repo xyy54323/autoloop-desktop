@@ -25,10 +25,18 @@ def import_checkpoint(database, retry, build_graph, context, config):
                     copy.execute("DELETE FROM writes WHERE thread_id=? AND checkpoint_id>=?", (retry["thread"], retry["id"]))
                     copy.execute("DELETE FROM checkpoints WHERE thread_id=? AND checkpoint_id>?", (retry["thread"], retry["id"]))
                     copy.commit()
-                graph = build_graph(context, SqliteSaver(copy))
+                saver = SqliteSaver(copy)
+                graph = build_graph(context, saver)
                 saved = graph.get_state(config)
                 if saved.config["configurable"].get("checkpoint_id") != retry["id"] or not set(retry["nodes"]).issubset(saved.next):
                     raise ValueError("检查点已变化，无法继续运行。")
+                if retry.get("trimLatest"):
+                    checkpoint = saver.get_tuple(config).checkpoint
+                    expected = {key.removeprefix("branch:to:") for key in checkpoint["channel_values"] if key.startswith("branch:to:")}
+                    if not saved.next or not expected.issubset(saved.next):
+                        raise ValueError("当前版本没有检查点指定的后续节点，无法继续运行。")
+                    emit({"type": "checkpoint", "id": retry["id"], "createdAt": saved.created_at,
+                          "state": saved.values, "next": saved.next, "restoredNodes": list(checkpoint.get("versions_seen", {}))})
         temporary.replace(database)
     finally:
         temporary.unlink(missing_ok=True)

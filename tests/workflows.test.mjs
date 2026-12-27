@@ -22,6 +22,7 @@ import { workflowApprovalIdentity } from "../shared/workflow-approval.mjs";
 import { unavailableFollowupWorkflow } from "../shared/workflow-status.mjs";
 import { workflowGroup, workflowLibraryChildren } from "../shared/workflow-library.mjs";
 import { workflowFailure } from "../shared/workflow-retry.mjs";
+import { checkpointResumeError } from "../shared/checkpoints.mjs";
 import { translationWorkflow } from "../scripts/paper-translate/install.mjs";
 import { paperProcessingWorkflow } from "../scripts/paper-processing/install.mjs";
 import { paperAnalysisId } from "../scripts/paper-analysis/install.mjs";
@@ -793,6 +794,20 @@ return {"output": state["output"] + "，重试成功"}` },
   assert((await desk.platform.checkpoints({ id: retry.id })).checkpoints.some(item => item.id === failed.checkpointId));
 });
 
+test("checkpoint actions require a current, finished task with an enabled workflow", () => {
+  const current = { id: "run", taskId: 2, workflowId: "flow", state: "done", hasWorkflow: true };
+  const workflows = [{ id: current.workflowId, published: {} }];
+  const reason = fields => checkpointResumeError({ ...current, ...fields }, [current], workflows);
+  assert.equal(reason({}), "");
+  assert.equal(reason({ state: "failed" }), "");
+  assert.match(reason({ test: true }), /测试/);
+  assert.match(reason({ taskId: undefined }), /任务/);
+  assert.match(reason({ state: "running" }), /已结束/);
+  assert.match(reason({ hasWorkflow: false }), /任务/);
+  assert.match(checkpointResumeError(current, [{ ...current, id: "newer" }, current], workflows), /最新/);
+  assert.match(checkpointResumeError(current, [current], [{ ...workflows[0], enabled: false }]), /未启用/);
+});
+
 test("checkpoint resume can use the latest workflow without repeating completed nodes", { skip: !runtimeAvailable }, async t => {
   const f = await fixture(t);
   const previousRun = process.env.AGENT_AUTOLOOP_RUN;
@@ -846,11 +861,62 @@ return {"output": "新版完成"}`;
   assert.equal(result.text, "新版完成", resumed.error || result.error);
   assert.equal(resumed.retryOf, source.id);
   assert.equal(resumed.resumedWithLatest, true);
+  assert.equal(resumed.nodes.process?.status, "completed");
+  assert.equal(resumed.nodes.finish.output.output, "新版完成");
+  assert(f.events.some(event => event.restoredNodes && event.id === beforeFinish.id &&
+    event.next.includes("finish") && event.state.output === "第一阶段"));
   assert.match(resumed.workflow.nodes.at(-1).code, /新版完成/);
   assert.equal(await readFile(path.join(f.home, "resume-prepared.txt"), "utf8"), "x");
   assert.equal(await readFile(path.join(f.home, "resume-finish-old.txt"), "utf8"), "x");
   assert.equal(await readFile(path.join(f.home, "resume-finish-new.txt"), "utf8"), "x");
   assert.equal((await desk.platform.runRecord(source.id)).status, "done");
+});
+
+test("rewinding to an Agent with a changed model cannot return its later cached answer", { skip: !runtimeAvailable }, async t => {
+  const f = await fixture(t, "single");
+  const previous = process.env.AGENT_AUTOLOOP_RUN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENT_AUTOLOOP_RUN;
+    else process.env.AGENT_AUTOLOOP_RUN = previous;
+  });
+  await writeFile(f.agent.launch.args[0], `import { readFileSync } from "node:fs";
+const [{ config }] = JSON.parse(readFileSync(process.argv[process.argv.indexOf("--patch") + 1]));
+console.log(JSON.stringify({ type: "final", text: config.model, reason: { kind: "completed" } }));`);
+  f.agent.model = "provider/first";
+  await f.save();
+  const desk = new DeskService({ home: f.home, root: core, node: process.execPath });
+  process.env.AGENT_AUTOLOOP_RUN = "174";
+  const first = await f.invoke({ session: "old-model" });
+  assert.equal(first.text, "first", first.error);
+  const point = (await desk.workflowCheckpoints({ id: "old-model" })).checkpoints.find(item => item.next.includes("process"));
+  assert(point);
+  f.agent.model = "provider/second";
+  await f.save();
+  assert.deepEqual(await desk.taskFollowups.enqueueRetry({
+    runId: "old-model", checkpointId: point.id, latest: true,
+  }), { queued: true });
+  const [request] = await readdir(path.join(f.home, "desk", "task-followups"));
+  const entry = await desk.taskFollowups.read(request.slice(0, -5));
+  const context = path.join(f.home, "model-resume.json");
+  await writeFile(context, JSON.stringify({
+    events: [{ source: followupSource, type: followupType(entry.workspaceId), subject: entry.id, detail: entry.id }],
+  }));
+  process.env.AGENT_AUTOLOOP_RUN = "175";
+  const resumed = await f.invoke({ session: "new-model", context });
+  assert.equal(resumed.text, "second", resumed.error);
+  assert.equal((await desk.platform.runRecord("old-model")).state.output, "first");
+
+  // A publication may change again between queuing and starting the worker.
+  f.workflow.nodes[0].id = "replacement";
+  f.workflow.edges[0].target = "replacement";
+  f.workflow.edges[1].source = "replacement";
+  await f.save();
+  process.env.AGENT_AUTOLOOP_RUN = "176";
+  await f.invoke({ session: "missing-agent-node", context });
+  const missing = await desk.platform.runRecord("missing-agent-node");
+  assert.equal(missing.status, "failed");
+  assert.match(missing.error, /后续节点/);
+  assert(!missing.state?.output, "do not copy a later answer when the selected step has disappeared");
 });
 
 test("checkpoint lookup before graph startup creates no database and executes no workflow code", { skip: !runtimeAvailable }, async t => {

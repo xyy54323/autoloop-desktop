@@ -1,6 +1,6 @@
 import { pausedScheduleLabel, runVisuals } from "../shared/run-visuals.mjs";
 import { workflowResultFiles } from "./workflow-results.js";
-import { checkpointTitle, checkpointNext } from "../shared/checkpoints.mjs";
+import { checkpointTitle, checkpointNext, checkpointResumeError } from "../shared/checkpoints.mjs";
 import { createStateView } from "./state-view.js";
 import { WorkflowUndo } from "../shared/workflow-undo.mjs";
 import { openContextMenu, closeContextMenu } from "./context-menu.js";
@@ -507,6 +507,8 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     } finally {
       pendingAgentToggle = null;
       if (getView() === "agents" && !loading) {
+        // A rapid toggle can redraw the group before the queued details toggle event fires.
+        showUnconnectedAgents = $(".unconnected-agents")?.open ?? showUnconnectedAgents;
         renderAgents(); sidebar("agents");
         if (restoreFocus) {
           const toggle = $(`[data-connect-agent="${CSS.escape(id)}"]`);
@@ -1062,10 +1064,11 @@ export function createPlatformUI({ call, escape: e, icon, toast, getView, naviga
     const selected = checkpointData.checkpoints.find(item => item.id === checkpointSelected) || checkpointData.checkpoints[0];
     const graph = runDetail?.workflow;
     const nextLabel = selected ? checkpointNext(selected, graph) : "";
+    const canResume = nextLabel && !checkpointResumeError(data.runs.find(run => run.id === activeRun), data.runs, data.workflows);
     const html = `<div class="checkpoint-view"><select id="checkpoint-run" aria-label="检查点所属运行"><option value="">选择运行记录</option>${runOptions()}</select>
       ${checkpointError ? `<p class="error">${e(checkpointError)}</p>` : ""}
       <div class="checkpoint-layout"><div class="checkpoint-timeline">${checkpointData.checkpoints.map(item => `<button class="checkpoint-item ${selected?.id === item.id ? "selected" : ""}" data-checkpoint="${e(item.id)}"><strong>${e(checkpointTitle(item, graph))}</strong><time>${e(item.createdAt ? new Date(item.createdAt).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "")}</time><span>${e(checkpointNext(item, graph) ? `下一步：${checkpointNext(item, graph)}` : "无后续节点")}</span></button>`).join("") || '<p class="small-note">尚无检查点</p>'}${checkpointData.hasMore ? '<button class="button" id="older-checkpoints">加载更早</button>' : ""}</div>
-      <div class="checkpoint-snapshot">${selected ? `<h3>${e(checkpointTitle(selected, graph))}</h3><p class="small-note">下一步：${e(nextLabel || "无")}</p>${nextLabel && ["done", "failed"].includes(runDetail?.status) ? `<div class="form-field"><button class="button primary" id="resume-checkpoint">从此检查点继续</button><div class="help">使用当前已发布的工作流版本，从「${e(nextLabel)}」开始，已完成的步骤不会重跑。</div></div>` : ""}${stateMarkup(selected.state, { changed: selected.changed })}<details class="checkpoint-meta" data-disclosure="checkpoint-meta"><summary>检查点信息</summary><code>${e(selected.id)}</code></details>` : ""}</div></div></div>`;
+      <div class="checkpoint-snapshot">${selected ? `<h3>${e(checkpointTitle(selected, graph))}</h3><p class="small-note">下一步：${e(nextLabel || "无")}</p>${canResume ? `<div class="form-field"><button class="button primary" id="resume-checkpoint">从此检查点继续</button><div class="help">使用当前已发布的工作流版本，从「${e(nextLabel)}」开始，已完成的步骤不会重跑。</div></div>` : ""}${stateMarkup(selected.state, { changed: selected.changed })}<details class="checkpoint-meta" data-disclosure="checkpoint-meta"><summary>检查点信息</summary><code>${e(selected.id)}</code></details>` : ""}</div></div></div>`;
     updateMarkup(target, html);
     $("#checkpoint-run").onchange = event => { if (event.target.value) act(() => chooseRun(event.target.value)); };
     target.querySelectorAll("[data-checkpoint]").forEach(button => button.onclick = () => { checkpointSelected = button.dataset.checkpoint; renderCheckpoints(); });
